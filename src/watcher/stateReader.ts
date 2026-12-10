@@ -52,7 +52,7 @@ export const V4_TIERS: readonly [number, number][] = [
   [10000, 200],
 ];
 
-type Call = { address: Address; abi: readonly unknown[]; functionName: string; args?: readonly unknown[] };
+export type Call = { address: Address; abi: readonly unknown[]; functionName: string; args?: readonly unknown[] };
 
 export interface Reader {
   client: PublicClient;
@@ -74,7 +74,7 @@ const MC3_ABI = parseAbi([
  * Multicall3.aggregate3 in chunks. A call that reverts comes back as { ok: false }; an RPC failure
  * (timeout, rate limit, node error) is retried and then THROWN, never mistaken for "pool absent".
  */
-async function multi(r: Reader, calls: Call[], blockNumber?: bigint): Promise<({ ok: true; v: unknown } | { ok: false })[]> {
+export async function multi(r: Reader, calls: Call[], blockNumber?: bigint): Promise<({ ok: true; v: unknown } | { ok: false })[]> {
   if (calls.length === 0) return [];
   const mc3 = r.client.chain?.contracts?.multicall3?.address;
   if (!mc3) throw new Error('chain has no multicall3 address');

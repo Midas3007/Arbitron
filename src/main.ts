@@ -32,6 +32,7 @@ import { RaceMeter } from './monitoring/raceMeter.js';
 import { formatDaily } from './monitoring/summary.js';
 import { TradeMonitor } from './monitoring/tradeMonitor.js';
 import { createLogger, type Logger } from './utils/logger.js';
+import { LiquidationWorker } from './workers/liquidationWorker.js';
 import { ChainWatcher } from './watcher/chainWatcher.js';
 import { PollFeed, WsFeed, type Feed } from './watcher/feeds.js';
 import { buildUniverse, derivePoolPrices, refreshOraclePrices } from './watcher/universe.js';
@@ -218,8 +219,46 @@ async function startChain(key: ChainKey, env: EngineEnv, log: Logger, alerter: A
       stopExtra.push(() => swaps.stop());
     }
   }
+  // Aave liquidations (off unless STRATEGY_LIQUIDATION=true). Free flash sources only: borrowing
+  // from Aave to liquidate on Aave is avoided on purpose.
+  let liq: LiquidationWorker | undefined;
+  if (env.STRATEGY_LIQUIDATION && protocols.aaveV3) {
+    const liqFlash = new FlashBook(client, FLASH_LOAN_WATERFALL[key], tokens.map((t) => t.address), cfg.wrappedNative, clog, false);
+    await liqFlash.refresh();
+    const t = setInterval(() => void liqFlash.refresh(), env.FLASH_REFRESH_MS);
+    t.unref?.();
+    stopExtra.push(() => clearInterval(t));
+    liq = new LiquidationWorker({
+      chain: key,
+      client,
+      logsClient: env.LIQ_LOGS_RPC_URL ? makePublicClient(key, [env.LIQ_LOGS_RPC_URL], 30_000) : undefined,
+      aave: protocols.aaveV3,
+      tokens,
+      pools: () => watcher.pools.values(),
+      isFresh: (p) => watcher.isFresh(p),
+      flash: liqFlash,
+      submitter: monitor,
+      logger: clog.child({ worker: 'liquidation' }),
+      head: () => watcher.head?.number,
+      stateFile: env.CB_STATE_DIR ? `${env.CB_STATE_DIR}/aave-borrowers-${key}.json` : undefined,
+      cfg: {
+        minProfitUsd: env.MIN_PROFIT_USD,
+        maxTradeUsd: env.MAX_TRADE_USD,
+        hotHf: env.LIQ_HOT_HF,
+        hotSweepMs: env.LIQ_HOT_SWEEP_MS,
+        sweepMs: env.LIQ_SWEEP_MS,
+        lookbackBlocks: BigInt(env.LIQ_LOOKBACK_BLOCKS),
+        logSpan: BigInt(env.LIQ_LOG_SPAN),
+        deadlineSec: env.TX_DEADLINE_SEC,
+      },
+    });
+    const w = liq;
+    stopExtra.push(() => w.stop());
+  }
   engine.start();
   watcher.start();
+  // A liquidation start failure (e.g. an Aave read) must not take arbitrage down with it.
+  if (liq) await liq.start().catch((e) => clog.warn({ err: (e as Error).message.split('\n')[0] }, 'liquidation worker failed to start; arbitrage continues'));
 
   const timers: NodeJS.Timeout[] = [];
   const every = (ms: number, fn: () => unknown) => {
@@ -276,6 +315,7 @@ async function startChain(key: ChainKey, env: EngineEnv, log: Logger, alerter: A
         halted: halt ?? undefined,
         ...monitor.statusFields(),
         ...(race?.statusFields() ?? {}),
+        ...(liq?.statusFields() ?? {}),
         watcher: watcher.stats,
         engine: engine.stats,
       },

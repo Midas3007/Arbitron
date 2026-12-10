@@ -1,0 +1,489 @@
+/**
+ * Aave V3 liquidation worker: Miner + Sentry.
+ *
+ * Miner: finds every address that ever borrowed (the pool's Borrow events, back to a start block,
+ *   cached on disk so restarts only scan new blocks) and keeps the ones with debt.
+ * Sentry: reads each borrower's health factor from the pool (getUserAccountData). Borrowers close
+ *   to the edge (HF < HOT_HF) are re-read every hotSweepMs; everyone else every sweepMs. When a
+ *   health factor drops below 1, it builds a liquidation plan and hands it to the broadcaster.
+ *
+ * The plan (contract strategy LIQUIDATION):
+ *   flash-borrow the debt token (free sources only: v4 / Balancer) -> liquidationCall(collateral,
+ *   debt, user, debtToCover) -> swap the seized collateral back to the debt token through our own
+ *   pools (best of direct or one hub hop, priced with the exact local math) -> repay -> the profit
+ *   goes to the owner in the same transaction. debtToCover is the user's full debt in that token:
+ *   Aave caps it at what may be liquidated, and anything unspent is simply repaid.
+ *
+ * The estimate here only ranks and filters; the broadcaster simulates the exact transaction and
+ * that simulated profit (after gas) decides whether it is sent, as for every other trade.
+ *
+ * Health factors are read from the pool, not recomputed locally from oracle updates (the spec's
+ * ideal). That is exact but adds up to hotSweepMs of delay after a price move; see README.
+ */
+import { existsSync, readFileSync } from 'node:fs';
+import { mkdir, writeFile } from 'node:fs/promises';
+import { dirname } from 'node:path';
+import { encodeEventTopics, getAddress, parseAbi, parseAbiItem, type Address, type Hex, type PublicClient } from 'viem';
+import type { AaveV3Deployment, TokenInfo } from '../config/types.js';
+import { encodeLiquidation, STRATEGY, type Hop, type Plan } from '../core/planCodec.js';
+import type { ExecutionRequest } from '../core/txBroadcaster.js';
+import type { Leg } from '../engine/cycles.js';
+import type { Submitter } from '../engine/engine.js';
+import type { FlashBook } from '../engine/flash.js';
+import type { Logger } from '../utils/logger.js';
+import { amountOut, type Pool } from '../venues/pools.js';
+import { multi } from '../watcher/stateReader.js';
+
+const POOL_ABI = parseAbi([
+  'function getUserAccountData(address) view returns (uint256 totalCollateralBase, uint256 totalDebtBase, uint256 availableBorrowsBase, uint256 currentLiquidationThreshold, uint256 ltv, uint256 healthFactor)',
+  'function getReservesList() view returns (address[])',
+  'function getUserEMode(address) view returns (uint256)',
+]);
+const DP_ABI = parseAbi([
+  'function getUserReserveData(address asset, address user) view returns (uint256 currentATokenBalance, uint256 currentStableDebt, uint256 currentVariableDebt, uint256 principalStableDebt, uint256 scaledVariableDebt, uint256 stableBorrowRate, uint256 liquidityRate, uint40 stableRateLastUpdated, bool usageAsCollateralEnabled)',
+  'function getReserveConfigurationData(address asset) view returns (uint256 decimals, uint256 ltv, uint256 liquidationThreshold, uint256 liquidationBonus, uint256 reserveFactor, bool usageAsCollateralEnabled, bool borrowingEnabled, bool stableBorrowRateEnabled, bool isActive, bool isFrozen)',
+  'function getLiquidationProtocolFee(address asset) view returns (uint256)',
+]);
+const ORACLE_ABI = parseAbi(['function getAssetsPrices(address[]) view returns (uint256[])']);
+// Every pool event that names the position owner in topic 2: anyone who borrows, supplies, repays
+// or withdraws. Free nodes keep only ~10 days of logs, so this catches every *active* borrower;
+// the cache keeps growing while the bot runs.
+const USER_EVENTS = [
+  parseAbiItem('event Borrow(address indexed reserve, address user, address indexed onBehalfOf, uint256 amount, uint8 interestRateMode, uint256 borrowRate, uint16 indexed referralCode)'),
+  parseAbiItem('event Supply(address indexed reserve, address user, address indexed onBehalfOf, uint256 amount, uint16 indexed referralCode)'),
+  parseAbiItem('event Repay(address indexed reserve, address indexed user, address indexed repayer, uint256 amount, bool useATokens)'),
+  parseAbiItem('event Withdraw(address indexed reserve, address indexed user, address indexed to, uint256 amount)'),
+];
+const USER_TOPICS = USER_EVENTS.map((e) => encodeEventTopics({ abi: [e], eventName: e.name } as never)[0]!) as Hex[];
+
+const WAD = 10n ** 18n;
+
+export interface LiquidationConfig {
+  minProfitUsd: number;
+  maxTradeUsd: number;
+  /** Health factor under which a borrower is re-read every hotSweepMs. */
+  hotHf: number;
+  hotSweepMs: number;
+  sweepMs: number;
+  /** How far back to index on first start (free nodes keep ~10 days of logs). */
+  lookbackBlocks: bigint;
+  /** eth_getLogs block span per call; halved automatically on refusal. */
+  logSpan: bigint;
+  deadlineSec: number;
+}
+
+export interface LiquidationWorkerOptions {
+  chain: string;
+  client: PublicClient;
+  aave: AaveV3Deployment;
+  tokens: readonly TokenInfo[];
+  /** Pools available for the collateral -> debt swap (the watcher's tracked pools). */
+  pools: () => Iterable<Pool>;
+  isFresh: (p: Pool) => boolean;
+  flash: FlashBook;
+  submitter: Submitter;
+  logger: Logger;
+  cfg: LiquidationConfig;
+  /** Client for the borrower index (eth_getLogs); defaults to `client`. */
+  logsClient?: PublicClient;
+  /** Borrower cache file (on the volume): { lastBlock, users }. */
+  stateFile?: string;
+  /** Extra borrowers to watch from the start (tests). */
+  seedUsers?: readonly Address[];
+  head: () => bigint | undefined;
+  clock?: () => number;
+}
+
+interface ReserveInfo {
+  asset: Address;
+  decimals: number;
+  bonusBps: number; // e.g. 500 = 5% (Aave stores 10500)
+  protocolFeeBps: number; // share of the bonus kept by the protocol
+}
+
+export interface LiquidationOpportunity {
+  user: Address;
+  hf: number;
+  debt: ReserveInfo;
+  collateral: ReserveInfo;
+  debtToCover: bigint;
+  expectedCovered: bigint;
+  expectedCollateral: bigint;
+  legs: Leg[];
+  expectedOut: bigint;
+  profitUsd: number;
+  plan: Plan;
+}
+
+export class LiquidationWorker {
+  readonly stats = { users: 0, active: 0, hot: 0, liquidatable: 0, sweeps: 0, hotSweeps: 0, lastHfMin: Infinity, scannedTo: 0n, noRoute: 0, noFlash: 0, belowMin: 0, submitted: 0, errors: 0 };
+  private users = new Set<string>();
+  /** user -> last health factor (1e18 = 1.0); users with no debt are dropped after a full sweep. */
+  private readonly hf = new Map<string, bigint>();
+  private reserves = new Map<string, ReserveInfo>();
+  private reserveList: Address[] = [];
+  private lastBlock: bigint | undefined;
+  private span: bigint;
+  private readonly timers: NodeJS.Timeout[] = [];
+  private readonly lastSubmit = new Map<string, number>();
+  private readonly tok: Map<string, TokenInfo>;
+  private readonly clock: () => number;
+  private running = false;
+
+  constructor(private readonly o: LiquidationWorkerOptions) {
+    this.clock = o.clock ?? Date.now;
+    this.tok = new Map(o.tokens.map((t) => [t.address.toLowerCase(), t]));
+    this.span = o.cfg.logSpan;
+    for (const u of o.seedUsers ?? []) this.users.add(u.toLowerCase());
+    if (o.stateFile && existsSync(o.stateFile)) {
+      try {
+        const s = JSON.parse(readFileSync(o.stateFile, 'utf8')) as { lastBlock: string; users: string[] };
+        this.lastBlock = BigInt(s.lastBlock);
+        for (const u of s.users) this.users.add(u.toLowerCase());
+      } catch (e) {
+        o.logger.warn({ err: (e as Error).message }, 'liquidation borrower cache unreadable; rescanning');
+      }
+    }
+  }
+
+  async start(): Promise<void> {
+    this.running = true;
+    await this.loadReserves();
+    // Index in the background; sweeps start with whatever is known and pick up the rest.
+    void this.mine().catch((e) => this.o.logger.warn({ err: (e as Error).message.split('\n')[0] }, 'borrower indexing failed; will retry'));
+    const loop = (ms: number, fn: () => Promise<void>) => {
+      let busy = false;
+      const t = setInterval(() => {
+        if (busy || !this.running) return;
+        busy = true;
+        fn()
+          .catch((e) => {
+            this.stats.errors++;
+            this.o.logger.debug({ err: (e as Error).message.split('\n')[0] }, 'liquidation sweep failed');
+          })
+          .finally(() => (busy = false));
+      }, ms);
+      t.unref?.();
+      this.timers.push(t);
+    };
+    loop(this.o.cfg.sweepMs, () => this.sweep(false));
+    loop(this.o.cfg.hotSweepMs, () => this.sweep(true));
+    loop(Math.max(this.o.cfg.hotSweepMs, 2_000), () => this.mine());
+    await this.sweep(false).catch(() => undefined);
+  }
+
+  stop(): void {
+    this.running = false;
+    for (const t of this.timers) clearInterval(t);
+  }
+
+  // ------------------------------------------------------------------ miner
+
+  private async loadReserves(): Promise<void> {
+    const c = this.o.client;
+    const list = (await c.readContract({ address: this.o.aave.pool, abi: POOL_ABI, functionName: 'getReservesList' })) as Address[];
+    const calls = list.flatMap((a) => [
+      { address: this.o.aave.dataProvider, abi: DP_ABI, functionName: 'getReserveConfigurationData', args: [a] },
+      { address: this.o.aave.dataProvider, abi: DP_ABI, functionName: 'getLiquidationProtocolFee', args: [a] },
+    ]);
+    const res = (await c.multicall({ contracts: calls, allowFailure: true } as never)) as { status: string; result?: unknown }[];
+    this.reserves = new Map();
+    list.forEach((asset, i) => {
+      const cfg = res[2 * i];
+      const fee = res[2 * i + 1];
+      if (cfg?.status !== 'success') return;
+      const r = cfg.result as readonly [bigint, bigint, bigint, bigint];
+      this.reserves.set(asset.toLowerCase(), {
+        asset: getAddress(asset),
+        decimals: Number(r[0]),
+        bonusBps: Number(r[3]) - 10_000,
+        protocolFeeBps: fee?.status === 'success' ? Number(fee.result as bigint) : 0,
+      });
+    });
+    this.reserveList = list.map((a) => getAddress(a));
+    this.o.logger.info({ reserves: this.reserves.size, tradeable: [...this.reserves.keys()].filter((a) => this.tok.has(a)).length }, 'aave reserves loaded');
+  }
+
+  /** Indexes position owners from lastBlock+1 (or head - lookback) to the head. */
+  private async mine(): Promise<void> {
+    const head = this.o.head() ?? (await this.o.client.getBlockNumber());
+    const floor = head > this.o.cfg.lookbackBlocks ? head - this.o.cfg.lookbackBlocks : 0n;
+    const start = this.lastBlock === undefined || this.lastBlock + 1n < floor ? floor : this.lastBlock + 1n;
+    if (start > head) return;
+    const lc = this.o.logsClient ?? this.o.client;
+    const big = head - start > this.span * 4n;
+    if (big) this.o.logger.info({ from: start, to: head, calls: Number((head - start) / this.span) + 1 }, 'indexing Aave borrowers (first run; cached afterwards)');
+    let added = 0;
+    let from = start;
+    while (from <= head && this.running) {
+      const to = from + this.span - 1n < head ? from + this.span - 1n : head;
+      let logs: { topics: Hex[] }[];
+      try {
+        logs = (await lc.request({
+          method: 'eth_getLogs',
+          params: [{ address: this.o.aave.pool, topics: [USER_TOPICS], fromBlock: `0x${from.toString(16)}`, toBlock: `0x${to.toString(16)}` }],
+        } as never)) as { topics: Hex[] }[];
+      } catch (e) {
+        if (this.span > 500n) {
+          this.span /= 2n; // provider range limit: learn it
+          continue;
+        }
+        throw e;
+      }
+      for (const l of logs) {
+        if (!l.topics[2]) continue;
+        const u = `0x${l.topics[2].slice(26)}`.toLowerCase();
+        if (!this.users.has(u)) added++;
+        this.users.add(u);
+      }
+      this.lastBlock = to;
+      this.stats.scannedTo = to;
+      from = to + 1n;
+    }
+    this.stats.users = this.users.size;
+    if (big) this.o.logger.info({ users: this.users.size, span: this.span }, 'Aave borrower index up to date');
+    if (big || added) await this.save();
+  }
+
+  private async save(): Promise<void> {
+    if (!this.o.stateFile) return;
+    try {
+      await mkdir(dirname(this.o.stateFile), { recursive: true });
+      await writeFile(this.o.stateFile, JSON.stringify({ lastBlock: (this.lastBlock ?? 0n).toString(), users: [...this.users] }));
+    } catch (e) {
+      this.o.logger.warn({ err: (e as Error).message }, 'borrower cache write failed');
+    }
+  }
+
+  // ------------------------------------------------------------------ sentry
+
+  private async sweep(hotOnly: boolean): Promise<void> {
+    const hotLine = BigInt(Math.floor(this.o.cfg.hotHf * 1e6)) * 10n ** 12n;
+    const list = hotOnly ? [...this.hf.entries()].filter(([, h]) => h < hotLine).map(([u]) => u) : [...this.users];
+    if (!list.length) return;
+    if (hotOnly) this.stats.hotSweeps++;
+    else this.stats.sweeps++;
+    // Throttled Multicall3 (2 requests in flight): a full sweep must not crowd out trading reads.
+    const raw = await multi(
+      { client: this.o.client, chunkSize: 400, concurrency: 2, retries: 2 },
+      list.map((u) => ({ address: this.o.aave.pool, abi: POOL_ABI, functionName: 'getUserAccountData', args: [u as Address] })),
+    );
+    const res = raw.map((r) => (r.ok ? { status: 'success', result: r.v as readonly bigint[] } : { status: 'failure' }));
+    const under: { user: string; hf: bigint; debtBase: bigint }[] = [];
+    let min = Infinity;
+    list.forEach((u, i) => {
+      const r = res[i];
+      if (r?.status !== 'success') return;
+      const debtBase = r.result![1]!;
+      const h = r.result![5]!;
+      if (debtBase === 0n) {
+        this.hf.delete(u);
+        if (!hotOnly) this.users.delete(u); // no debt: dropped until it borrows again (Borrow event)
+        return;
+      }
+      this.hf.set(u, h);
+      const f = Number(h) / 1e18;
+      if (f < min) min = f;
+      if (h < WAD) under.push({ user: u, hf: h, debtBase });
+    });
+    this.stats.active = this.hf.size;
+    this.stats.hot = [...this.hf.values()].filter((h) => h < hotLine).length;
+    if (!hotOnly) {
+      this.stats.lastHfMin = min;
+      this.stats.users = this.users.size;
+    }
+    this.stats.liquidatable = [...this.hf.values()].filter((h) => h < WAD).length;
+    under.sort((a, b) => (b.debtBase > a.debtBase ? 1 : -1));
+    for (const u of under.slice(0, 5)) {
+      const last = this.lastSubmit.get(u.user) ?? 0;
+      if (this.clock() - last < 2_000) continue; // at most one try per user per ~10 blocks
+      const opp = await this.build(getAddress(u.user), u.hf).catch((e) => {
+        this.stats.errors++;
+        this.o.logger.debug({ user: u.user, err: (e as Error).message.split('\n')[0] }, 'liquidation build failed');
+        return null;
+      });
+      if (!opp) continue;
+      this.lastSubmit.set(u.user, this.clock());
+      this.submit(opp);
+    }
+  }
+
+  /** Builds the most profitable liquidation for `user` (top 2 debts x top 2 collaterals by value). Exposed for tests. */
+  async build(user: Address, hf: bigint): Promise<LiquidationOpportunity | null> {
+    const assets = this.reserveList.filter((a) => this.tok.has(a.toLowerCase()) && this.reserves.has(a.toLowerCase()));
+    if (!assets.length) return null;
+    const c = this.o.client;
+    const [data, prices] = await Promise.all([
+      c.multicall({ contracts: assets.map((a) => ({ address: this.o.aave.dataProvider, abi: DP_ABI, functionName: 'getUserReserveData', args: [a, user] })), allowFailure: true } as never) as Promise<{ status: string; result?: readonly unknown[] }[]>,
+      c.readContract({ address: this.o.aave.oracle, abi: ORACLE_ABI, functionName: 'getAssetsPrices', args: [assets] }) as Promise<readonly bigint[]>,
+    ]);
+    type Pos = { r: ReserveInfo; price: bigint; coll: bigint; debt: bigint; collEnabled: boolean };
+    const pos: Pos[] = [];
+    assets.forEach((a, i) => {
+      const d = data[i];
+      if (d?.status !== 'success') return;
+      const v = d.result as readonly [bigint, bigint, bigint, bigint, bigint, bigint, bigint, number, boolean];
+      pos.push({ r: this.reserves.get(a.toLowerCase())!, price: prices[i]!, coll: v[0], debt: v[1] + v[2], collEnabled: v[8] });
+    });
+    const valueBase = (amt: bigint, p: Pos) => (amt * p.price) / 10n ** BigInt(p.r.decimals);
+    const debts = pos.filter((p) => p.debt > 0n).sort((a, b) => (valueBase(b.debt, b) > valueBase(a.debt, a) ? 1 : -1));
+    const colls = pos.filter((p) => p.coll > 0n && p.collEnabled).sort((a, b) => (valueBase(b.coll, b) > valueBase(a.coll, a) ? 1 : -1));
+    const totalDebtBase = debts.reduce((s, p) => s + valueBase(p.debt, p), 0n);
+    let best: LiquidationOpportunity | null = null;
+    for (const d of debts.slice(0, 2)) {
+      for (const k of colls.slice(0, 2)) {
+        if (d.r.asset === k.r.asset) continue;
+        const opp = this.price(user, hf, d, k, totalDebtBase);
+        if (opp && (!best || opp.profitUsd > best.profitUsd)) best = opp;
+      }
+    }
+    return best;
+  }
+
+  private price(
+    user: Address,
+    hf: bigint,
+    d: { r: ReserveInfo; price: bigint; debt: bigint },
+    k: { r: ReserveInfo; price: bigint; coll: bigint },
+    totalDebtBase: bigint,
+  ): LiquidationOpportunity | null {
+    const debtTok = this.tok.get(d.r.asset.toLowerCase())!;
+    const usdPerDebt = Number(d.price) / 1e8; // Aave V3 base currency: USD, 8 decimals
+    // Cap by MAX_TRADE_USD and by what the free flash sources can lend.
+    let debtToCover = d.debt;
+    const capRaw = BigInt(Math.floor((this.o.cfg.maxTradeUsd / usdPerDebt) * 10 ** d.r.decimals));
+    if (capRaw < debtToCover) debtToCover = capRaw;
+    const avail = (this.o.flash.maxAvailable(d.r.asset) * 99n) / 100n;
+    if (avail < debtToCover) debtToCover = avail;
+    if (debtToCover <= 0n) {
+      this.stats.noFlash++;
+      return null;
+    }
+    // Aave 3.3+: 100% close factor below HF 0.95 or for positions under $2,000; else 50%.
+    const full = hf < (95n * WAD) / 100n || totalDebtBase < 2_000n * 10n ** 8n;
+    let covered = full ? d.debt : d.debt / 2n;
+    if (covered > debtToCover) covered = debtToCover;
+    // Collateral for `covered` incl. bonus; limited by what the user holds.
+    const bonus = 10_000n + BigInt(k.r.bonusBps);
+    const collFor = (amt: bigint) => (amt * d.price * bonus * 10n ** BigInt(k.r.decimals)) / (k.price * 10_000n * 10n ** BigInt(d.r.decimals));
+    if (collFor(covered) > k.coll) covered = (k.coll * k.price * 10_000n * 10n ** BigInt(d.r.decimals)) / (d.price * bonus * 10n ** BigInt(k.r.decimals));
+    const gross = collFor(covered);
+    const fee = ((gross - (gross * 10_000n) / bonus) * BigInt(k.r.protocolFeeBps)) / 10_000n; // protocol's cut of the bonus
+    const received = gross - fee;
+    if (received <= 0n) return null;
+    const route = this.bestRoute(k.r.asset, d.r.asset, received);
+    if (!route) {
+      this.stats.noRoute++;
+      return null;
+    }
+    const profitRaw = route.out - covered;
+    const profitUsd = (Number(profitRaw) / 10 ** debtTok.decimals) * usdPerDebt;
+    if (profitUsd < this.o.cfg.minProfitUsd) {
+      this.stats.belowMin++;
+      return null;
+    }
+    const flash = this.o.flash.choose(d.r.asset, debtToCover, route.legs);
+    if (!flash) {
+      this.stats.noFlash++;
+      return null;
+    }
+    const hops: Hop[] = route.legs.map((l) => ({
+      venue: l.pool.meta.venue,
+      venueKey: l.pool.meta.venueKey,
+      pool: l.pool.meta.address,
+      tokenIn: l.tokenIn,
+      tokenOut: l.tokenOut,
+      minOut: 0n,
+      data: l.pool.meta.hopData,
+    }));
+    const plan: Plan = {
+      flashSource: flash.flashSource,
+      flashNative: flash.flashNative,
+      flashToken: d.r.asset,
+      flashAmount: debtToCover,
+      minProfit: 1n,
+      deadline: BigInt(Math.floor(this.clock() / 1000) + this.o.cfg.deadlineSec),
+      hops,
+      extra: encodeLiquidation({ collateralAsset: k.r.asset, debtAsset: d.r.asset, user, debtToCover }),
+      checks: [],
+    };
+    return { user, hf: Number(hf) / 1e18, debt: d.r, collateral: k.r, debtToCover, expectedCovered: covered, expectedCollateral: received, legs: route.legs, expectedOut: route.out, profitUsd, plan };
+  }
+
+  /** Best collateral -> debt route through tracked, fresh pools: direct, or one hop via any token. */
+  bestRoute(from: Address, to: Address, amountIn: bigint): { legs: Leg[]; out: bigint } | null {
+    const f = from.toLowerCase();
+    const t = to.toLowerCase();
+    const byToken = new Map<string, Pool[]>();
+    for (const p of this.o.pools()) {
+      if (!p.state || !this.o.isFresh(p)) continue;
+      for (const x of [p.meta.token0, p.meta.token1]) {
+        const k = x.toLowerCase();
+        const arr = byToken.get(k) ?? [];
+        arr.push(p);
+        byToken.set(k, arr);
+      }
+    }
+    const leg = (p: Pool, tin: string): Leg => {
+      const zeroForOne = p.meta.token0.toLowerCase() === tin;
+      return { pool: p, zeroForOne, tokenIn: zeroForOne ? p.meta.token0 : p.meta.token1, tokenOut: zeroForOne ? p.meta.token1 : p.meta.token0 };
+    };
+    const other = (p: Pool, x: string) => (p.meta.token0.toLowerCase() === x ? p.meta.token1 : p.meta.token0).toLowerCase();
+    let best: { legs: Leg[]; out: bigint } | null = null;
+    for (const p of byToken.get(f) ?? []) {
+      const mid = other(p, f);
+      const l1 = leg(p, f);
+      const o1 = amountOut(p, l1.zeroForOne, amountIn);
+      if (o1 === null || o1 <= 0n) continue;
+      if (mid === t) {
+        if (!best || o1 > best.out) best = { legs: [l1], out: o1 };
+        continue;
+      }
+      for (const q of byToken.get(mid) ?? []) {
+        if (q === p || other(q, mid) !== t) continue;
+        const l2 = leg(q, mid);
+        const o2 = amountOut(q, l2.zeroForOne, o1);
+        if (o2 !== null && o2 > 0n && (!best || o2 > best.out)) best = { legs: [l1, l2], out: o2 };
+      }
+    }
+    return best;
+  }
+
+  private sym(a: Address): string {
+    return this.tok.get(a.toLowerCase())?.symbol ?? a.slice(0, 8);
+  }
+
+  private submit(o: LiquidationOpportunity): void {
+    const block = this.o.head();
+    const req: ExecutionRequest = {
+      id: `${this.o.chain}:liq:${o.user.slice(2, 10)}:${block ?? 0n}`,
+      strategyId: STRATEGY.LIQUIDATION,
+      plan: o.plan,
+      pickedAt: this.clock(),
+      block,
+      route: `liquidate ${o.user.slice(0, 10)} (HF ${o.hf.toFixed(4)}): ${this.sym(o.collateral.asset)} -> ${o.legs.map((l) => `[${l.pool.meta.kind}]->${this.sym(l.tokenOut)}`).join(' ')}`,
+      amountUsd: undefined,
+    };
+    this.stats.submitted++;
+    this.o.logger.info({ id: req.id, route: req.route, estProfitUsd: Math.round(o.profitUsd * 100) / 100, debtToCover: o.debtToCover }, 'liquidation opportunity');
+    this.o.submitter.submit(req).then(
+      (r) => this.o.logger.info({ id: req.id, status: r.status, reason: r.reason }, 'liquidation result'),
+      (e) => this.o.logger.error({ id: req.id, err: (e as Error).message }, 'liquidation submit threw'),
+    );
+  }
+
+  statusFields(): Record<string, unknown> {
+    return {
+      liquidations: {
+        borrowers: this.stats.users,
+        withDebt: this.stats.active,
+        hot: this.stats.hot,
+        liquidatable: this.stats.liquidatable,
+        minHf: Number.isFinite(this.stats.lastHfMin) ? Math.round(this.stats.lastHfMin * 1e4) / 1e4 : undefined,
+        indexedTo: this.stats.scannedTo,
+        submitted: this.stats.submitted,
+        skipped: { noRoute: this.stats.noRoute, noFlash: this.stats.noFlash, belowMin: this.stats.belowMin },
+      },
+    };
+  }
+}

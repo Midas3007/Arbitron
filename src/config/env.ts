@@ -125,6 +125,15 @@ const engineSchema = z.object({
   HEARTBEAT_MS: z.coerce.number().int().min(10_000).max(3_600_000).default(60_000),
   /** Same alert at most once per this many ms. */
   ALERT_COOLDOWN_MS: z.coerce.number().int().min(60_000).max(86_400_000).default(1_800_000),
+  /** Liquidations (STRATEGY_LIQUIDATION=true): borrowers under this HF are re-read every LIQ_HOT_SWEEP_MS. */
+  LIQ_HOT_HF: z.coerce.number().min(1).max(2).default(1.05),
+  LIQ_HOT_SWEEP_MS: z.coerce.number().int().min(200).max(60_000).default(1_000),
+  LIQ_SWEEP_MS: z.coerce.number().int().min(10_000).max(3_600_000).default(60_000),
+  /** First-run borrower index depth (free nodes keep ~10 days of logs). */
+  LIQ_LOOKBACK_BLOCKS: z.coerce.number().int().min(1_000).max(500_000_000).default(4_000_000),
+  LIQ_LOG_SPAN: z.coerce.number().int().min(100).max(10_000_000).default(50_000),
+  /** Optional separate endpoint for the borrower index (deeper log history, e.g. a free-tier key). */
+  LIQ_LOGS_RPC_URL: z.url().optional(),
   /** Race meter (rival fills, missed gaps). Reads receipts of multi-pool txs on our pools. */
   RACE_METER: bool.default(true),
   /** Receipt reads per minute for the race meter (it never competes with trading beyond this). */

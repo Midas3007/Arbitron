@@ -18,7 +18,8 @@
     "bench:signer": "tsx scripts/bench-signer.ts",
     "forge:build": "forge build --sizes",
     "forge:test": "forge test --no-match-path \"contracts/test/fork/*\"",
-    "forge:test:fork": "forge test --match-path \"contracts/test/fork/*\" -vv"
+    "forge:test:fork": "forge test --match-path \"contracts/test/fork/*\" -vv",
+    "e2e:liquidation": "tsx scripts/e2e-liquidation.ts"
   },
   "repository": {
     "type": "git",

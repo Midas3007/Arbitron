@@ -1,0 +1,255 @@
+import { existsSync, mkdtempSync, readFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { decodeFunctionData, encodeFunctionResult, getAddress, pad, parseAbi, type Address, type Hex, type PublicClient } from 'viem';
+import { describe, expect, it } from 'vitest';
+import { decodeLiquidation, STRATEGY } from '../../src/core/planCodec.js';
+import type { ExecutionRequest } from '../../src/core/txBroadcaster.js';
+import type { FlashBook } from '../../src/engine/flash.js';
+import { nullLogger } from '../../src/utils/logger.js';
+import { amountOut, type Pool } from '../../src/venues/pools.js';
+import { LiquidationWorker, type LiquidationConfig } from '../../src/workers/liquidationWorker.js';
+import { cbBTC, tok, tokens, USDC, v2Pool, WETH } from '../engine/helpers.js';
+
+const AAVE = {
+  pool: '0x00000000000000000000000000000000000a4e01' as Address,
+  addressesProvider: '0x00000000000000000000000000000000000a4e02' as Address,
+  oracle: '0x00000000000000000000000000000000000a4e03' as Address,
+  dataProvider: '0x00000000000000000000000000000000000a4e04' as Address,
+};
+const MC3 = '0xcA11bde05977b3631167028862bE2a173976CA11' as Address;
+const MC3_ABI = parseAbi([
+  'struct Call3 { address target; bool allowFailure; bytes callData; }',
+  'struct Result { bool success; bytes returnData; }',
+  'function aggregate3(Call3[] calls) payable returns (Result[] returnData)',
+]);
+const ACCOUNT_ABI = parseAbi(['function getUserAccountData(address) view returns (uint256,uint256,uint256,uint256,uint256,uint256)']);
+const E18 = 10n ** 18n;
+const ALICE = '0x00000000000000000000000000000000000a11ce' as Address;
+const BOB = '0x0000000000000000000000000000000000000b0b' as Address;
+
+interface Position {
+  coll?: Record<string, bigint>;
+  debt?: Record<string, bigint>;
+  hf: bigint;
+  debtBase: bigint;
+}
+
+/** A fake chain: Aave reserves WETH (5% bonus, 10% protocol fee) / USDC / cbBTC, oracle prices, positions. */
+function fakeClient(o: { positions: Record<string, Position>; logs?: { block: bigint; user: Address }[]; maxSpan?: bigint; head?: bigint }): PublicClient & { spans: bigint[] } {
+  const prices: Record<string, bigint> = { [WETH.toLowerCase()]: 2_000n * 10n ** 8n, [USDC.toLowerCase()]: 10n ** 8n, [cbBTC.toLowerCase()]: 60_000n * 10n ** 8n };
+  const reserves: Record<string, { decimals: bigint; bonus: bigint; fee: bigint }> = {
+    [WETH.toLowerCase()]: { decimals: 18n, bonus: 10_500n, fee: 1_000n },
+    [USDC.toLowerCase()]: { decimals: 6n, bonus: 10_450n, fee: 1_000n },
+    [cbBTC.toLowerCase()]: { decimals: 8n, bonus: 10_750n, fee: 1_000n },
+  };
+  const spans: bigint[] = [];
+  const pos = (u: string) => o.positions[u.toLowerCase()] ?? { hf: 2n ** 255n, debtBase: 0n };
+  const client = {
+    spans,
+    chain: { contracts: { multicall3: { address: MC3 } } },
+    getBlockNumber: async () => o.head ?? 1_000n,
+    readContract: async ({ functionName, args }: { functionName: string; args?: readonly unknown[] }) => {
+      if (functionName === 'getReservesList') return [WETH, USDC, cbBTC];
+      if (functionName === 'getAssetsPrices') return (args![0] as Address[]).map((a) => prices[a.toLowerCase()]!);
+      throw new Error(`readContract ${functionName}`);
+    },
+    multicall: async ({ contracts }: { contracts: { functionName: string; args: readonly unknown[] }[] }) =>
+      contracts.map(({ functionName, args }) => {
+        const a = (args[0] as string).toLowerCase();
+        if (functionName === 'getReserveConfigurationData') return { status: 'success', result: [reserves[a]!.decimals, 8_000n, 8_300n, reserves[a]!.bonus, 1_500n, true, true, false, true, false] };
+        if (functionName === 'getLiquidationProtocolFee') return { status: 'success', result: reserves[a]!.fee };
+        if (functionName === 'getUserReserveData') {
+          const p = pos(args[1] as string);
+          const c = p.coll?.[a] ?? 0n;
+          return { status: 'success', result: [c, 0n, p.debt?.[a] ?? 0n, 0n, 0n, 0n, 0n, 0, c > 0n] };
+        }
+        return { status: 'failure' };
+      }),
+    call: async ({ data }: { data: Hex }) => {
+      const { args } = decodeFunctionData({ abi: MC3_ABI, data });
+      const results = (args[0] as readonly { callData: Hex }[]).map((c) => {
+        const user = (decodeFunctionData({ abi: ACCOUNT_ABI, data: c.callData }).args as readonly [Address])[0];
+        const p = pos(user);
+        return { success: true, returnData: encodeFunctionResult({ abi: ACCOUNT_ABI, functionName: 'getUserAccountData', result: [0n, p.debtBase, 0n, 0n, 0n, p.hf] }) };
+      });
+      return { data: encodeFunctionResult({ abi: MC3_ABI, functionName: 'aggregate3', result: results }) };
+    },
+    request: async ({ method, params }: { method: string; params: [{ fromBlock: Hex; toBlock: Hex }] }) => {
+      if (method !== 'eth_getLogs') throw new Error(method);
+      const from = BigInt(params[0].fromBlock);
+      const to = BigInt(params[0].toBlock);
+      spans.push(to - from + 1n);
+      if (o.maxSpan && to - from + 1n > o.maxSpan) throw new Error('block range too large');
+      return (o.logs ?? []).filter((l) => l.block >= from && l.block <= to).map((l) => ({ topics: ['0x01', pad('0x02'), pad(l.user)] }));
+    },
+  };
+  return client as unknown as PublicClient & { spans: bigint[] };
+}
+
+const flash = { maxAvailable: () => 10n ** 30n, choose: () => ({ flashSource: 1, flashNative: false }) } as unknown as FlashBook;
+const cfg: LiquidationConfig = { minProfitUsd: 1, maxTradeUsd: 1_000_000, hotHf: 1.05, hotSweepMs: 1_000, sweepMs: 60_000, lookbackBlocks: 1_000n, logSpan: 1_000n, deadlineSec: 60 };
+
+function makeWorker(client: PublicClient, pools: Pool[], extra: Partial<ConstructorParameters<typeof LiquidationWorker>[0]> = {}) {
+  const sent: ExecutionRequest[] = [];
+  const w = new LiquidationWorker({
+    chain: 'base',
+    client,
+    aave: AAVE,
+    tokens,
+    pools: () => pools,
+    isFresh: () => true,
+    flash,
+    submitter: { submit: async (req) => (sent.push(req), { status: 'skipped', reason: 'test' }) },
+    logger: nullLogger,
+    cfg,
+    head: () => 1_000n,
+    ...extra,
+  });
+  const priv = w as unknown as { loadReserves(): Promise<void>; mine(): Promise<void>; sweep(hot: boolean): Promise<void>; running: boolean; users: Set<string> };
+  return { w, priv, sent };
+}
+
+const usdc = (n: number) => BigInt(Math.round(n * 1e6));
+
+describe('LiquidationWorker pricing', () => {
+  const wethUsdc = v2Pool(tok('WETH'), tok('USDC'), 2_000, 10_000);
+
+  it('HF between 0.95 and 1 with a large position: 50% close factor, bonus and protocol fee priced exactly', async () => {
+    const client = fakeClient({ positions: { [ALICE.toLowerCase()]: { coll: { [WETH.toLowerCase()]: 6n * E18 }, debt: { [USDC.toLowerCase()]: usdc(10_000) }, hf: 97n * 10n ** 16n, debtBase: 10_000n * 10n ** 8n } } });
+    const { w, priv } = makeWorker(client, [wethUsdc]);
+    await priv.loadReserves();
+    const opp = (await w.build(ALICE, 97n * 10n ** 16n))!;
+    expect(opp).not.toBeNull();
+    expect(opp.expectedCovered).toBe(usdc(5_000)); // half the debt
+    // 5000 USDC at $2000 + 5% bonus = 2.625 WETH; the protocol keeps 10% of the 0.125 bonus
+    expect(opp.expectedCollateral).toBe(2_612_500_000_000_000_000n);
+    const out = amountOut(wethUsdc, wethUsdc.meta.token0.toLowerCase() === WETH.toLowerCase(), opp.expectedCollateral)!;
+    expect(opp.expectedOut).toBe(out);
+    expect(opp.profitUsd).toBeCloseTo(Number(out - usdc(5_000)) / 1e6, 6);
+    // plan: flash the debt token, pass the full debt (Aave caps it), swap collateral -> debt
+    expect(opp.plan.flashToken).toBe(USDC);
+    expect(opp.plan.flashAmount).toBe(usdc(10_000));
+    expect(opp.plan.hops).toHaveLength(1);
+    expect(opp.plan.hops[0]!.tokenIn).toBe(WETH);
+    expect(decodeLiquidation(opp.plan.extra)).toEqual({ collateralAsset: WETH, debtAsset: USDC, user: getAddress(ALICE), debtToCover: usdc(10_000) });
+  });
+
+  it('HF under 0.95: the whole debt is covered', async () => {
+    const client = fakeClient({ positions: { [ALICE.toLowerCase()]: { coll: { [WETH.toLowerCase()]: 6n * E18 }, debt: { [USDC.toLowerCase()]: usdc(10_000) }, hf: 9n * 10n ** 17n, debtBase: 10_000n * 10n ** 8n } } });
+    const { w, priv } = makeWorker(client, [wethUsdc]);
+    await priv.loadReserves();
+    const opp = (await w.build(ALICE, 9n * 10n ** 17n))!;
+    expect(opp.expectedCovered).toBe(usdc(10_000));
+    expect(opp.expectedCollateral).toBe(5_225_000_000_000_000_000n); // 5.25 WETH less 10% of the 0.25 bonus
+  });
+
+  it('small positions (< $2000 debt) are fully liquidatable even near HF 1', async () => {
+    const client = fakeClient({ positions: { [ALICE.toLowerCase()]: { coll: { [WETH.toLowerCase()]: E18 }, debt: { [USDC.toLowerCase()]: usdc(1_500) }, hf: 99n * 10n ** 16n, debtBase: 1_500n * 10n ** 8n } } });
+    const { w, priv } = makeWorker(client, [wethUsdc]);
+    await priv.loadReserves();
+    expect((await w.build(ALICE, 99n * 10n ** 16n))!.expectedCovered).toBe(usdc(1_500));
+  });
+
+  it('caps the covered debt at what the collateral can pay for (bonus included)', async () => {
+    const client = fakeClient({ positions: { [ALICE.toLowerCase()]: { coll: { [WETH.toLowerCase()]: 4n * E18 }, debt: { [USDC.toLowerCase()]: usdc(10_000) }, hf: 8n * 10n ** 17n, debtBase: 10_000n * 10n ** 8n } } });
+    const { w, priv } = makeWorker(client, [wethUsdc]);
+    await priv.loadReserves();
+    const opp = (await w.build(ALICE, 8n * 10n ** 17n))!;
+    expect(opp.expectedCovered).toBe(7_619_047_619n); // 4 WETH * $2000 / 1.05
+    expect(opp.expectedCollateral).toBeLessThanOrEqual(4n * E18);
+  });
+
+  it('caps by MAX_TRADE_USD and by free flash liquidity; no flash means no plan', async () => {
+    const client = fakeClient({ positions: { [ALICE.toLowerCase()]: { coll: { [WETH.toLowerCase()]: 6n * E18 }, debt: { [USDC.toLowerCase()]: usdc(10_000) }, hf: 9n * 10n ** 17n, debtBase: 10_000n * 10n ** 8n } } });
+    const a = makeWorker(client, [wethUsdc], { cfg: { ...cfg, maxTradeUsd: 3_000 } });
+    await a.priv.loadReserves();
+    const oa = (await a.w.build(ALICE, 9n * 10n ** 17n))!;
+    expect(oa.plan.flashAmount).toBe(usdc(3_000));
+    expect(oa.expectedCovered).toBe(usdc(3_000));
+    const b = makeWorker(client, [wethUsdc], { flash: { maxAvailable: () => 0n, choose: () => null } as unknown as FlashBook });
+    await b.priv.loadReserves();
+    expect(await b.w.build(ALICE, 9n * 10n ** 17n)).toBeNull();
+    expect(b.w.stats.noFlash).toBe(1);
+  });
+
+  it('below MIN_PROFIT_USD or without a fresh route: no plan', async () => {
+    const client = fakeClient({ positions: { [ALICE.toLowerCase()]: { coll: { [WETH.toLowerCase()]: 6n * E18 }, debt: { [USDC.toLowerCase()]: usdc(10_000) }, hf: 9n * 10n ** 17n, debtBase: 10_000n * 10n ** 8n } } });
+    const a = makeWorker(client, [wethUsdc], { cfg: { ...cfg, minProfitUsd: 100_000 } });
+    await a.priv.loadReserves();
+    expect(await a.w.build(ALICE, 9n * 10n ** 17n)).toBeNull();
+    expect(a.w.stats.belowMin).toBe(1);
+    const b = makeWorker(client, [wethUsdc], { isFresh: () => false });
+    await b.priv.loadReserves();
+    expect(await b.w.build(ALICE, 9n * 10n ** 17n)).toBeNull();
+    expect(b.w.stats.noRoute).toBe(1);
+  });
+
+  it('picks the most profitable collateral when the user has several', async () => {
+    // cbBTC has a bigger bonus (7.5%) and a deep pool: it should win over WETH
+    const btcUsdc = v2Pool(tok('cbBTC'), tok('USDC'), 60_000, 1_000);
+    const client = fakeClient({
+      positions: { [ALICE.toLowerCase()]: { coll: { [WETH.toLowerCase()]: 6n * E18, [cbBTC.toLowerCase()]: 20_000_000n }, debt: { [USDC.toLowerCase()]: usdc(10_000) }, hf: 9n * 10n ** 17n, debtBase: 10_000n * 10n ** 8n } },
+    });
+    const { w, priv } = makeWorker(client, [wethUsdc, btcUsdc]);
+    await priv.loadReserves();
+    const opp = (await w.build(ALICE, 9n * 10n ** 17n))!;
+    expect(opp.collateral.asset).toBe(cbBTC);
+  });
+});
+
+describe('LiquidationWorker routing', () => {
+  it('takes a two-hop route when it pays more than the direct pool, and skips stale pools', () => {
+    const thin = v2Pool(tok('cbBTC'), tok('USDC'), 60_000, 1); // direct but shallow
+    const btcWeth = v2Pool(tok('cbBTC'), tok('WETH'), 30, 500);
+    const wethUsdc = v2Pool(tok('WETH'), tok('USDC'), 2_000, 10_000);
+    const { w } = makeWorker(fakeClient({ positions: {} }), [thin, btcWeth, wethUsdc]);
+    const r = w.bestRoute(cbBTC, USDC, 50_000_000n)!; // 0.5 cbBTC
+    expect(r.legs.map((l) => l.pool)).toEqual([btcWeth, wethUsdc]);
+    const stale = makeWorker(fakeClient({ positions: {} }), [thin, btcWeth, wethUsdc], { isFresh: (p) => p !== wethUsdc });
+    expect(stale.w.bestRoute(cbBTC, USDC, 50_000_000n)!.legs).toEqual([expect.objectContaining({ pool: thin })]);
+  });
+});
+
+describe('LiquidationWorker miner + sentry', () => {
+  it('learns the provider span limit, indexes users from topic 2 and caches them', async () => {
+    const dir = mkdtempSync(join(tmpdir(), 'liq-'));
+    const stateFile = join(dir, 'borrowers.json');
+    const client = fakeClient({ positions: {}, head: 1_000n, maxSpan: 500n, logs: [{ block: 10n, user: ALICE }, { block: 900n, user: BOB }] });
+    const { priv } = makeWorker(client, [], { stateFile, head: () => 1_000n });
+    priv.running = true;
+    await priv.mine();
+    expect(client.spans.slice(0, 2)).toEqual([1_000n, 500n]); // halved until accepted
+    expect(client.spans.every((s, i) => i === 0 || s <= 500n)).toBe(true);
+    expect([...priv.users].sort()).toEqual([ALICE.toLowerCase(), BOB.toLowerCase()].sort());
+    expect(existsSync(stateFile)).toBe(true);
+    expect(JSON.parse(readFileSync(stateFile, 'utf8')).lastBlock).toBe('1000');
+    // restart: reads the cache, scans only new blocks
+    const c2 = fakeClient({ positions: {}, head: 1_010n });
+    const again = makeWorker(c2, [], { stateFile, head: () => 1_010n });
+    again.priv.running = true;
+    expect(again.priv.users.size).toBe(2);
+    await again.priv.mine();
+    expect(c2.spans).toEqual([10n]);
+  });
+
+  it('a full sweep drops users without debt and submits the underwater one', async () => {
+    const client = fakeClient({
+      positions: {
+        [ALICE.toLowerCase()]: { coll: { [WETH.toLowerCase()]: 6n * E18 }, debt: { [USDC.toLowerCase()]: usdc(10_000) }, hf: 9n * 10n ** 17n, debtBase: 10_000n * 10n ** 8n },
+        [BOB.toLowerCase()]: { hf: 2n ** 255n, debtBase: 0n },
+      },
+    });
+    const { w, priv, sent } = makeWorker(client, [v2Pool(tok('WETH'), tok('USDC'), 2_000, 10_000)], { seedUsers: [ALICE, BOB] });
+    await priv.loadReserves();
+    await priv.sweep(false);
+    expect(priv.users.has(BOB.toLowerCase())).toBe(false);
+    expect(w.stats).toMatchObject({ active: 1, liquidatable: 1, submitted: 1 });
+    expect(sent).toHaveLength(1);
+    expect(sent[0]!.strategyId).toBe(STRATEGY.LIQUIDATION);
+    expect(sent[0]!.expectedProfit).toBeUndefined(); // the broadcaster's simulation decides
+    // the same user is not retried within 2 s
+    await priv.sweep(true);
+    expect(sent).toHaveLength(1);
+  });
+});
