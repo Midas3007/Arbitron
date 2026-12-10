@@ -1,0 +1,433 @@
+/**
+ * Transaction broadcaster: the only path from an opportunity to the chain.
+ *
+ *   breaker gate -> fresh simulation at `latest` -> sanity ceiling -> L2 + L1 cost -> bid
+ *   -> net-profit gate (MIN_PROFIT_USD) -> on-chain minProfit floor = gas cost
+ *   -> DRY_RUN? log theoretical PnL and stop
+ *   -> nonce lock -> signer daemon -> send (private endpoint or fan-out)
+ *   -> track inclusion -> re-simulate + gas-bump replacement, or cancel after the deadline
+ *   -> record outcome in the circuit breaker
+ *
+ * One broadcaster instance per chain. One in-flight tx per chain (see nonceManager.ts).
+ */
+import {
+  decodeEventLog,
+  type Address,
+  type Hex,
+  type PublicClient,
+  type TransactionReceipt,
+} from 'viem';
+import type { ChainConfig, TokenInfo } from '../config/types.js';
+import { getToken } from '../config/registry/tokens.js';
+import type { Simulator } from '../sim/simulator.js';
+import type { Signer } from '../signer/client.js';
+import type { Logger } from '../utils/logger.js';
+import { sleep } from '../utils/mutex.js';
+import { bumpFees, computeBid, type Bid } from './bidding.js';
+import type { CircuitBreaker } from './circuitBreaker.js';
+import { UNIFIED_EXECUTOR_ABI } from './executorAbi.js';
+import { estimateL1Fee } from './gas.js';
+import type { NonceManager } from './nonceManager.js';
+import { encodeExecute, type Plan } from './planCodec.js';
+import { nativeWeiToToken, toUsd, tokenToNativeWei, type PriceSource } from './prices.js';
+import { sendRawTransaction } from './rpc.js';
+
+export interface BroadcasterConfig {
+  dryRun: boolean;
+  minProfitUsd: number;
+  maxProfitShareBps: number;
+  maxPriorityFeePerGas: bigint;
+  minPriorityFeePerGas: bigint;
+  maxFeePerGas: bigint;
+  gasBufferBps: number;
+  deadlineSec: number;
+  replaceAfterMs: number;
+  maxBumps: number;
+  stuckTimeoutMs: number;
+  /** Receipt polling interval; defaults to half the block time (min 100 ms). */
+  pollMs?: number;
+}
+
+export interface BroadcasterDeps {
+  chain: ChainConfig;
+  client: PublicClient;
+  simulator: Simulator;
+  prices: PriceSource;
+  breaker: CircuitBreaker;
+  executor: Address;
+  wallet: Address;
+  cfg: BroadcasterConfig;
+  logger: Logger;
+  /** Required unless dryRun. */
+  signer?: Signer;
+  nonces?: NonceManager;
+  /** Private submission endpoint; when set, txs go ONLY here. */
+  privateTxUrl?: string;
+  /** Otherwise raw txs are fanned out to all of these. */
+  publicTxUrls?: readonly string[];
+  /** Injectable for tests. */
+  send?: (rawTx: Hex) => Promise<Hex>;
+  clock?: () => number;
+}
+
+export interface ExecutionRequest {
+  id: string;
+  strategyId: number;
+  plan: Plan;
+}
+
+export interface Assessment {
+  simProfit: bigint;
+  gasUsed: bigint;
+  baseFee: bigint;
+  l1FeeWei: bigint;
+  bid: Bid;
+  netUsd: number;
+  profitUsd: number;
+  minProfit: bigint;
+  /** Prices used for this assessment (accounting thresholds, not P&L of record). */
+  tokenUsd: number;
+  nativeUsd: number;
+  plan: Plan;
+  data: Hex;
+}
+
+export type ExecutionOutcome =
+  | { status: 'skipped'; reason: string }
+  | { status: 'dry-run'; assessment: Assessment }
+  | { status: 'send-failed'; reason: string; assessment: Assessment }
+  | {
+      status: 'included';
+      hash: Hex;
+      reverted: boolean;
+      cancelled: boolean;
+      bumps: number;
+      gasUsed: bigint;
+      costWei: bigint;
+      realizedProfit: bigint;
+      netUsd: number;
+      assessment: Assessment;
+    }
+  | { status: 'stuck'; reason: string; assessment: Assessment };
+
+const RETRYABLE_SEND = /already known|nonce too low|replacement transaction underpriced|known transaction/i;
+
+export class TxBroadcaster {
+  readonly stats = { submitted: 0, skipped: 0, dryRun: 0, dryRunNetUsd: 0, included: 0, reverted: 0, realizedNetUsd: 0 };
+  private readonly clock: () => number;
+
+  constructor(private readonly d: BroadcasterDeps) {
+    this.clock = d.clock ?? Date.now;
+    if (!d.cfg.dryRun && (!d.signer || !d.nonces)) throw new Error('live mode requires a signer and a nonce manager');
+  }
+
+  private skip(req: ExecutionRequest, reason: string, extra: Record<string, unknown> = {}): ExecutionOutcome {
+    this.stats.skipped++;
+    this.d.logger.debug({ id: req.id, reason, ...extra }, 'opportunity skipped');
+    return { status: 'skipped', reason };
+  }
+
+  async submit(req: ExecutionRequest): Promise<ExecutionOutcome> {
+    const { breaker, logger, cfg } = this.d;
+    this.stats.submitted++;
+
+    const halt = breaker.haltReason();
+    if (halt) return this.skip(req, `circuit breaker: ${halt}`);
+    if (!cfg.dryRun && this.d.nonces!.busy) return this.skip(req, 'tx already in flight');
+
+    const token = getToken(this.d.chain.key, req.plan.flashToken);
+    if (!token) return this.skip(req, `flash token ${req.plan.flashToken} not in registry`);
+
+    let a: Assessment | ExecutionOutcome;
+    try {
+      a = await this.assess(req, token);
+    } catch (e) {
+      return this.skip(req, `assessment failed: ${(e as Error).message}`);
+    }
+    if ('status' in a) return a;
+
+    if (cfg.dryRun) {
+      this.stats.dryRun++;
+      this.stats.dryRunNetUsd += a.netUsd;
+      logger.info(
+        {
+          id: req.id,
+          strategyId: req.strategyId,
+          token: token.symbol,
+          simProfit: a.simProfit,
+          profitUsd: a.profitUsd.toFixed(4),
+          gasUsed: a.gasUsed,
+          l1FeeWei: a.l1FeeWei,
+          tip: a.bid.maxPriorityFeePerGas,
+          costWei: a.bid.expectedCostWei,
+          netUsd: a.netUsd.toFixed(4),
+          dryRunTotalNetUsd: this.stats.dryRunNetUsd.toFixed(4),
+        },
+        'DRY_RUN: would execute',
+      );
+      return { status: 'dry-run', assessment: a };
+    }
+
+    return this.d.nonces!.withNonce((nonce) => this.sendAndTrack(req, token, a as Assessment, nonce));
+  }
+
+  /** Simulation + costing + bidding. Returns an Assessment or a skip outcome. */
+  async assess(req: ExecutionRequest, token: TokenInfo): Promise<Assessment | ExecutionOutcome> {
+    const { client, simulator, prices, breaker, chain, cfg } = this.d;
+    const nowSec = Math.floor(this.clock() / 1000);
+    const draft: Plan = { ...req.plan, deadline: BigInt(nowSec + cfg.deadlineSec) };
+    const draftData = encodeExecute(req.strategyId, draft);
+
+    const [sim, block, tokenUsd, nativeUsd, balance] = await Promise.all([
+      simulator.simulate({ from: this.d.wallet, to: this.d.executor, data: draftData }),
+      client.getBlock({ blockTag: 'latest' }),
+      prices.usd(token.address),
+      prices.usd(chain.wrappedNative),
+      client.getBalance({ address: this.d.wallet }),
+    ]);
+    if (!sim.ok) return this.skip(req, `simulation reverted: ${sim.error}`);
+    if (sim.profit <= 0n) return this.skip(req, 'simulated profit <= 0');
+
+    const insane = breaker.sanityCheck(sim.profit, draft.flashAmount);
+    if (insane) {
+      this.d.logger.warn({ id: req.id, simProfit: sim.profit, flashAmount: draft.flashAmount }, `sanity ceiling: ${insane}`);
+      return this.skip(req, insane);
+    }
+
+    const baseFee = block.baseFeePerGas ?? 0n;
+    const l1FeeWei = await estimateL1Fee(client, chain.l1Fee, {
+      chainId: chain.chainId,
+      to: this.d.executor,
+      data: draftData,
+      nonce: 0,
+      gas: sim.gasUsed,
+      maxFeePerGas: baseFee * 2n,
+      maxPriorityFeePerGas: baseFee,
+    });
+
+    const profitWei = tokenToNativeWei(sim.profit, token.decimals, tokenUsd, nativeUsd);
+    const bid = computeBid({
+      ordering: chain.ordering,
+      profitWei,
+      gasUsed: sim.gasUsed,
+      baseFee,
+      l1FeeWei,
+      maxProfitShareBps: cfg.maxProfitShareBps,
+      maxPriorityFeePerGas: cfg.maxPriorityFeePerGas,
+      minPriorityFeePerGas: cfg.minPriorityFeePerGas,
+      maxFeePerGas: cfg.maxFeePerGas,
+      gasBufferBps: cfg.gasBufferBps,
+    });
+    if (bid.maxFeePerGas < baseFee) return this.skip(req, `base fee ${baseFee} above MAX_FEE cap`);
+
+    const profitUsd = toUsd(sim.profit, token.decimals, tokenUsd);
+    const netUsd = toUsd(bid.expectedNetWei, 18, nativeUsd);
+    if (netUsd < cfg.minProfitUsd) {
+      return this.skip(req, `net $${netUsd.toFixed(4)} < MIN_PROFIT_USD $${cfg.minProfitUsd}`, { simProfit: sim.profit, gasUsed: sim.gasUsed });
+    }
+
+    const worstCaseWei = bid.gasLimit * bid.maxFeePerGas + l1FeeWei;
+    if (balance < worstCaseWei) return this.skip(req, `execution wallet balance ${balance} < worst-case gas ${worstCaseWei}`);
+
+    // On-chain floor: the tx reverts unless the realised profit at least pays for its own gas.
+    // The off-chain gate above already demanded net >= MIN_PROFIT_USD at simulation time.
+    const costInToken = nativeWeiToToken(bid.expectedCostWei, token.decimals, tokenUsd, nativeUsd) + 1n;
+    const minProfit = costInToken > req.plan.minProfit ? costInToken : req.plan.minProfit;
+    if (minProfit > sim.profit) return this.skip(req, 'minProfit floor exceeds simulated profit');
+
+    const plan: Plan = { ...draft, minProfit };
+    return {
+      simProfit: sim.profit,
+      gasUsed: sim.gasUsed,
+      baseFee,
+      l1FeeWei,
+      bid,
+      netUsd,
+      profitUsd,
+      minProfit,
+      tokenUsd,
+      nativeUsd,
+      plan,
+      data: encodeExecute(req.strategyId, plan),
+    };
+  }
+
+  private async broadcast(rawTx: Hex): Promise<Hex> {
+    if (this.d.send) return this.d.send(rawTx);
+    if (this.d.privateTxUrl) return sendRawTransaction(this.d.privateTxUrl, rawTx);
+    const urls = this.d.publicTxUrls ?? [];
+    if (urls.length === 0) throw new Error('no submission endpoint configured');
+    return Promise.any(urls.map((u) => sendRawTransaction(u, rawTx)));
+  }
+
+  private async sendAndTrack(
+    req: ExecutionRequest,
+    token: TokenInfo,
+    a: Assessment,
+    nonce: number,
+  ): Promise<{ consumed: boolean; value: ExecutionOutcome }> {
+    const { signer, logger, cfg, chain } = this.d;
+    const caps = { maxFeePerGas: cfg.maxFeePerGas, maxPriorityFeePerGas: cfg.maxPriorityFeePerGas };
+    const log = logger.child({ id: req.id, nonce });
+
+    const signExecute = (fees: { maxFeePerGas: bigint; maxPriorityFeePerGas: bigint }) =>
+      signer!.sign(
+        { chainId: chain.chainId, to: this.d.executor, data: a.data, nonce, gas: a.bid.gasLimit, ...fees },
+        { kind: 'execute', flashToken: { symbol: token.symbol, decimals: token.decimals }, expectedProfit: a.simProfit, opportunityId: req.id },
+      );
+
+    // --- initial send ---
+    let fees = { maxFeePerGas: a.bid.maxFeePerGas, maxPriorityFeePerGas: a.bid.maxPriorityFeePerGas };
+    const hashes: Hex[] = [];
+    try {
+      const signed = await signExecute(fees);
+      await this.broadcast(signed.rawTx);
+      hashes.push(signed.hash);
+      log.info({ hash: signed.hash, tip: fees.maxPriorityFeePerGas, maxFee: fees.maxFeePerGas, netUsd: a.netUsd.toFixed(4) }, 'tx sent');
+    } catch (e) {
+      const msg = (e as Error).message;
+      if (/nonce too low/i.test(msg)) this.d.nonces!.invalidate();
+      log.warn({ err: msg }, 'send failed');
+      return { consumed: false, value: { status: 'send-failed', reason: msg, assessment: a } };
+    }
+
+    // --- track, bump, cancel ---
+    const started = this.clock();
+    const deadlineMs = Number(a.plan.deadline) * 1000;
+    const pollMs = cfg.pollMs ?? Math.max(100, Math.floor(chain.blockTimeMs / 2));
+    let lastSend = started;
+    let bumps = 0;
+    let cancelled = false;
+
+    for (;;) {
+      const receipt = await this.findReceipt(hashes);
+      if (receipt) return { consumed: true, value: this.settle(a, token, receipt, bumps, log) };
+
+      const now = this.clock();
+      if (now - started > cfg.stuckTimeoutMs) {
+        const reason = `nonce ${nonce} not cleared after ${cfg.stuckTimeoutMs} ms`;
+        this.d.breaker.trip(`stuck nonce on ${chain.key}: ${reason}`);
+        this.d.nonces!.invalidate();
+        log.error({ hashes }, reason);
+        return { consumed: true, value: { status: 'stuck', reason, assessment: a } };
+      }
+
+      if (now - lastSend >= cfg.replaceAfterMs) {
+        const pastDeadline = now >= deadlineMs;
+        const next = bumpFees(fees, caps);
+        try {
+          if (!cancelled && (pastDeadline || bumps >= cfg.maxBumps || !next || !(await this.stillProfitable(a)))) {
+            // Burn the nonce with a 0-value self-transfer so later txs aren't blocked behind it.
+            const cancelFees = next ?? fees;
+            const signed = await signer!.sign(
+              { chainId: chain.chainId, to: this.d.wallet, data: '0x', nonce, gas: await this.cancelGas(), ...cancelFees },
+              { kind: 'cancel', opportunityId: req.id },
+            );
+            await this.broadcast(signed.rawTx).catch((e: Error) => {
+              if (!RETRYABLE_SEND.test(e.message)) throw e;
+            });
+            hashes.push(signed.hash);
+            fees = cancelFees;
+            cancelled = true;
+            log.warn({ hash: signed.hash, pastDeadline, bumps }, 'cancel sent');
+          } else if (!cancelled && next) {
+            const signed = await signExecute(next);
+            await this.broadcast(signed.rawTx).catch((e: Error) => {
+              if (!RETRYABLE_SEND.test(e.message)) throw e;
+            });
+            hashes.push(signed.hash);
+            fees = next;
+            bumps++;
+            log.info({ hash: signed.hash, bump: bumps, tip: next.maxPriorityFeePerGas, maxFee: next.maxFeePerGas }, 'replacement sent');
+          }
+        } catch (e) {
+          log.warn({ err: (e as Error).message }, 'replacement/cancel failed; still tracking');
+        }
+        lastSend = this.clock();
+      }
+      await sleep(pollMs);
+    }
+  }
+
+  private async stillProfitable(a: Assessment): Promise<boolean> {
+    const sim = await this.d.simulator.simulate({ from: this.d.wallet, to: this.d.executor, data: a.data });
+    return sim.ok && sim.profit >= a.minProfit;
+  }
+
+  private async cancelGas(): Promise<bigint> {
+    if (this.d.chain.l1Fee.kind !== 'arbitrum') return 21_000n;
+    // Arbitrum folds L1 calldata cost into gas; estimate and keep under the signer's 100k cancel cap.
+    const est = await this.d.client.estimateGas({ account: this.d.wallet, to: this.d.wallet, value: 0n });
+    const g = (est * 3n) / 2n;
+    return g > 100_000n ? 100_000n : g;
+  }
+
+  private async findReceipt(hashes: readonly Hex[]): Promise<TransactionReceipt | null> {
+    const results = await Promise.all(
+      hashes.map((hash) => this.d.client.getTransactionReceipt({ hash }).catch(() => null)),
+    );
+    return results.find((r) => r !== null) ?? null;
+  }
+
+  private settle(
+    a: Assessment,
+    token: TokenInfo,
+    receipt: TransactionReceipt,
+    bumps: number,
+    log: Logger,
+  ): ExecutionOutcome {
+    const isCancel = receipt.to?.toLowerCase() === this.d.wallet.toLowerCase();
+    const reverted = receipt.status !== 'success';
+    const l1Fee = (receipt as TransactionReceipt & { l1Fee?: bigint | null }).l1Fee ?? 0n;
+    const costWei = receipt.gasUsed * receipt.effectiveGasPrice + l1Fee;
+
+    let realizedProfit = 0n;
+    if (!reverted && !isCancel) {
+      for (const l of receipt.logs) {
+        if (l.address.toLowerCase() !== this.d.executor.toLowerCase()) continue;
+        try {
+          const ev = decodeEventLog({ abi: UNIFIED_EXECUTOR_ABI, data: l.data, topics: l.topics });
+          if (ev.eventName === 'Executed') realizedProfit = (ev.args as { profit: bigint }).profit;
+        } catch {
+          /* other executor events */
+        }
+      }
+    }
+
+    const profitUsd = toUsd(realizedProfit, token.decimals, a.tokenUsd);
+    const gasCostUsd = toUsd(costWei, 18, a.nativeUsd);
+    const netUsd = profitUsd - gasCostUsd;
+
+    this.d.breaker.record({ reverted: reverted || isCancel, gasCostUsd, profitUsd });
+    this.stats.included++;
+    if (reverted) this.stats.reverted++;
+    this.stats.realizedNetUsd += netUsd;
+
+    const fields = {
+      hash: receipt.transactionHash,
+      block: receipt.blockNumber,
+      reverted,
+      cancelled: isCancel,
+      bumps,
+      gasUsed: receipt.gasUsed,
+      costWei,
+      realizedProfit,
+      netUsd: netUsd.toFixed(4),
+    };
+    if (reverted || isCancel) log.warn(fields, 'tx included without profit');
+    else log.info(fields, 'tx included: profit realised');
+
+    return {
+      status: 'included',
+      hash: receipt.transactionHash,
+      reverted,
+      cancelled: isCancel,
+      bumps,
+      gasUsed: receipt.gasUsed,
+      costWei,
+      realizedProfit,
+      netUsd,
+      assessment: a,
+    };
+  }
+}

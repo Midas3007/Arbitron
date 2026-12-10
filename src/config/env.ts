@@ -65,11 +65,26 @@ const engineSchema = z.object({
   SANITY_MAX_PROFIT_BPS: bps.default(1_000),
   QUOTE_TTL_MS: z.coerce.number().int().positive().default(1_000),
 
+  // --- transaction policy (mirrors, and must not exceed, the signer's own caps) ---
+  MAX_PRIORITY_FEE_GWEI: z.coerce.number().nonnegative().default(5),
+  MAX_FEE_GWEI: z.coerce.number().positive().default(50),
+  MIN_PRIORITY_FEE_GWEI: z.coerce.number().nonnegative().default(0),
+  GAS_BUFFER_BPS: bps.default(2_500),
+  /** Plan.deadline = now + this. The signer refuses plans more than SIGNER_MAX_DEADLINE_SEC ahead. */
+  TX_DEADLINE_SEC: z.coerce.number().int().positive().default(10),
+  /** Re-bid (+12.5%) if not included after this long. */
+  TX_REPLACE_AFTER_MS: z.coerce.number().int().positive().default(1_500),
+  TX_MAX_BUMPS: z.coerce.number().int().nonnegative().default(3),
+  /** Give up (and trip the breaker) if the nonce is still not cleared after this long. */
+  TX_STUCK_TIMEOUT_MS: z.coerce.number().int().positive().default(30_000),
+
   // --- circuit breakers ---
   CB_REVERT_RATE_THRESHOLD: z.coerce.number().min(0).max(1).default(0.3),
   CB_REVERT_WINDOW: z.coerce.number().int().positive().default(20),
   CB_DAILY_GAS_CAP_USD: usd.default(50),
   CB_DAILY_DRAWDOWN_CAP_USD: usd.default(100),
+  /** Persist breaker counters across restarts (recommended in production). */
+  CB_STATE_DIR: z.string().optional(),
 
   // --- simulation ---
   SIM_BACKEND: z.enum(['eth_call', 'revm', 'local']).default('eth_call'),

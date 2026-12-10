@@ -21,3 +21,4 @@ broadcast/
 sidecar/**/target/
 
 .DS_Store
+var/

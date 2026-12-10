@@ -1,0 +1,125 @@
+import { describe, expect, it } from 'vitest';
+import { FLASH_SOURCE, STRATEGY, VENUE, encodeLiquidation, hopData } from '../../src/core/planCodec.js';
+import { SignBudget, buildChainPolicy, validateTx } from '../../src/signer/validator.js';
+import { ANVIL_ADDR, EXECUTOR, LIMITS, META, NOW, SLIP_KEY, UNIV3_KEY, USDC, WETH, ZERO, crossDexPlan, executeTx } from './fixtures.js';
+
+const policy = buildChainPolicy('base', EXECUTOR);
+const run = (tx = executeTx(), meta: Parameters<typeof validateTx>[2] = META) => validateTx(policy, tx, meta, ANVIL_ADDR, LIMITS, NOW);
+
+describe('signer validator: accepts', () => {
+  it('a well-formed cross-dex execute', () => {
+    const r = run();
+    expect(r.kind).toBe('execute');
+    expect(r.plan?.hops).toHaveLength(2);
+  });
+
+  it('a liquidation with matching params', () => {
+    const plan = crossDexPlan({
+      flashSource: FLASH_SOURCE.UNIV4,
+      hops: [{ venue: VENUE.UNIV3, venueKey: UNIV3_KEY, pool: ZERO, tokenIn: WETH, tokenOut: USDC, minOut: 1n, data: hopData.v3Fee(500) }],
+      extra: encodeLiquidation({ collateralAsset: WETH, debtAsset: USDC, user: '0x2222222222222222222222222222222222222222', debtToCover: 10n ** 9n }),
+    });
+    expect(run(executeTx(plan, {}, STRATEGY.LIQUIDATION)).strategyId).toBe(STRATEGY.LIQUIDATION);
+  });
+
+  it('a cancel self-transfer', () => {
+    expect(run(executeTx(undefined, { to: ANVIL_ADDR, data: '0x', gas: 21_000n }), { kind: 'cancel' }).kind).toBe('cancel');
+  });
+});
+
+describe('signer validator: rejects', () => {
+  const cases: [string, () => unknown, RegExp][] = [
+    ['wrong target', () => run(executeTx(undefined, { to: '0x3333333333333333333333333333333333333333' })), /not the allowlisted executor/],
+    ['non-zero value', () => run(executeTx(undefined, { value: 1n })), /msg.value/],
+    ['wrong chain', () => run(executeTx(undefined, { chainId: 42161 })), /chainId/],
+    ['gas over cap', () => run(executeTx(undefined, { gas: 3_000_001n })), /gas/],
+    ['tip over cap', () => run(executeTx(undefined, { maxPriorityFeePerGas: 6_000_000_000n, maxFeePerGas: 7_000_000_000n })), /maxPriorityFeePerGas/],
+    ['tip > maxFee', () => run(executeTx(undefined, { maxPriorityFeePerGas: 30_000_000n })), /> maxFeePerGas/],
+    ['arbitrary calldata', () => run(executeTx(undefined, { data: '0xa9059cbb' })), /not a decodable execute/],
+    ['zero minProfit', () => run(executeTx(crossDexPlan({ minProfit: 0n }))), /minProfit must be > 0/],
+    ['expired plan', () => run(executeTx(crossDexPlan({ deadline: BigInt(NOW - 1) }))), /deadline already passed/],
+    ['far-future deadline', () => run(executeTx(crossDexPlan({ deadline: BigInt(NOW + 3600) }))), /more than 120s/],
+    ['unknown flash token', () => run(executeTx(crossDexPlan({ flashToken: '0x4444444444444444444444444444444444444444' }))), /not in registry/],
+    ['decimals mismatch claim', () => run(executeTx(), { ...META, flashToken: { symbol: 'USDC', decimals: 18 } }), /registry USDC\/6/],
+    ['symbol mismatch claim', () => run(executeTx(), { ...META, flashToken: { symbol: 'USDT', decimals: 6 } }), /claim/],
+    [
+      'non-allowlisted intermediate token',
+      () =>
+        run(
+          executeTx(
+            crossDexPlan({
+              hops: [
+                { venue: VENUE.UNIV3, venueKey: UNIV3_KEY, pool: ZERO, tokenIn: USDC, tokenOut: '0x5555555555555555555555555555555555555555', minOut: 1n, data: hopData.v3Fee(500) },
+                { venue: VENUE.UNIV3, venueKey: UNIV3_KEY, pool: ZERO, tokenIn: '0x5555555555555555555555555555555555555555', tokenOut: USDC, minOut: 1n, data: hopData.v3Fee(500) },
+              ],
+            }),
+          ),
+        ),
+      /not allowlisted/,
+    ],
+    [
+      'venue key of the wrong kind',
+      () =>
+        run(
+          executeTx(
+            crossDexPlan({
+              hops: [
+                { venue: VENUE.UNIV3, venueKey: SLIP_KEY, pool: ZERO, tokenIn: USDC, tokenOut: WETH, minOut: 1n, data: hopData.v3Fee(500) },
+                { venue: VENUE.SLIPSTREAM, venueKey: SLIP_KEY, pool: ZERO, tokenIn: WETH, tokenOut: USDC, minOut: 1n, data: hopData.tickSpacing(100) },
+              ],
+            }),
+          ),
+        ),
+      /not allowlisted for kind/,
+    ],
+    [
+      'non-allowlisted v4 hook',
+      () =>
+        run(
+          executeTx(
+            crossDexPlan({
+              hops: [
+                crossDexPlan().hops[0]!,
+                {
+                  venue: VENUE.UNIV4,
+                  venueKey: ZERO,
+                  pool: ZERO,
+                  tokenIn: WETH,
+                  tokenOut: USDC,
+                  minOut: 1n,
+                  data: hopData.v4({ currency0: ZERO, currency1: USDC, fee: 500, tickSpacing: 10, hooks: '0x6666666666666666666666666666666666666666' }),
+                },
+              ],
+            }),
+          ),
+        ),
+      /hook/,
+    ],
+    ['curve pool not allowlisted', () => run(executeTx(crossDexPlan({ hops: [crossDexPlan().hops[0]!, { venue: VENUE.CURVE, venueKey: ZERO, pool: '0x7777777777777777777777777777777777777777', tokenIn: WETH, tokenOut: USDC, minOut: 1n, data: hopData.curve(0, 1) }] }))), /curve pool/],
+    ['broken route', () => run(executeTx(crossDexPlan({ hops: [crossDexPlan().hops[0]!, { ...crossDexPlan().hops[1]!, tokenIn: USDC, tokenOut: WETH }] }))), /tokenIn == tokenOut|broken route/],
+    ['wrong strategy shape', () => run(executeTx(crossDexPlan(), {}, STRATEGY.TRIANGULAR)), /triangular/],
+    ['flashNative without v4', () => run(executeTx(crossDexPlan({ flashSource: FLASH_SOURCE.AAVE_V3, flashNative: true }))), /flashNative/],
+    ['cancel to a third party', () => run(executeTx(undefined, { to: EXECUTOR, data: '0x', gas: 21_000n }), { kind: 'cancel' }), /self-transfer/],
+    ['cancel with calldata', () => run(executeTx(undefined, { to: ANVIL_ADDR, data: '0x01', gas: 21_000n }), { kind: 'cancel' }), /empty calldata/],
+  ];
+  it.each(cases)('%s', (_name, fn, re) => {
+    expect(fn).toThrow(re);
+  });
+});
+
+describe('SignBudget', () => {
+  it('rate limits per minute', () => {
+    const b = new SignBudget(2, 10);
+    b.take(1, 1, 0);
+    b.take(1, 2, 1);
+    expect(() => b.take(1, 3, 2)).toThrow(/rate limit/);
+    expect(() => b.take(1, 3, 60_001)).not.toThrow();
+  });
+  it('caps signatures per nonce', () => {
+    const b = new SignBudget(100, 2);
+    b.take(1, 9);
+    b.take(1, 9);
+    expect(() => b.take(1, 9)).toThrow(/signature cap/);
+    expect(() => b.take(2, 9)).not.toThrow();
+  });
+});

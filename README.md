@@ -2,7 +2,7 @@
 
 Modular multi-chain EVM arbitrage and liquidation engine. Primary chains are **Base** and **Arbitrum**. **Polygon PoS**, **OP Mainnet** and **Avalanche C-Chain** are typed templates you can switch on.
 
-> Status: **Phase 2 done.** `UnifiedExecutor.sol` is fork-tested on Base and Arbitrum (43/43 tests pass). The off-chain engine isn't built yet, so it can't trade.
+> Status: **Phase 3 done.** The executor is fork-tested on Base and Arbitrum, and the signing/broadcast path works end to end on an anvil Base fork (deploy → simulate → bid → isolated signer → mined, profitable tx). There is no opportunity detection yet (Phase 4), so the bot can't find trades by itself.
 
 ## Layout
 
@@ -65,6 +65,16 @@ npm run forge:test
 FORK_BLOCK=<n> npm run forge:test:fork
 ```
 
+```bash
+npm run e2e:anvil
+```
+
+```bash
+SIGNER_ENV_FILE=/etc/arbitron/.env.signer npm run signer
+```
+
+`e2e:anvil` forks Base locally, deploys and seeds the executor, moves a pool with a real swap, and sends the arbitrage through the broadcaster and the signer daemon. It uses only anvil's public dev keys. `npm run signer` starts the signer daemon; run it as its own OS user with a `chmod 600` env file.
+
 The last command needs network access. It uses the `*_HTTP_RPC_URLS` env vars, or public RPCs when those are unset. Add `--strict` to make template chains fail the run too.
 
 ## Registry verification
@@ -85,6 +95,42 @@ The last command needs network access. It uses the `*_HTTP_RPC_URLS` env vars, o
 | GasPriceOracle / ArbGasInfo | The L1 data-fee source responds. |
 
 Last run (2026-12-10): Base 62/62, Arbitrum 52/52, Polygon 31/31, OP 32/32, Avalanche 29/29.
+
+## Phase 3: signing and broadcasting
+
+```
+opportunity ──> TxBroadcaster (engine process, no keys)
+                 1. circuit breaker gate
+                 2. eth_call + eth_estimateGas at `latest` (execute() returns the profit)
+                 3. sanity ceiling (edge > SANITY_MAX_PROFIT_BPS of notional = poisoned pool)
+                 4. L2 gas + L1 data fee (GasPriceOracle.getL1Fee on OP stack)
+                 5. bid: tip = min(cap, share × net edge / gas) on Base/OP; 0 on Arbitrum (FCFS)
+                 6. net ≥ MIN_PROFIT_USD, else skip
+                 7. on-chain minProfit raised to cover the tx's own gas
+                 8. DRY_RUN → log theoretical PnL, stop
+                 9. per-chain nonce lock ─unix socket─> signer daemon (own user, own env file)
+                                                        decodes calldata, checks allowlists,
+                                                        minProfit > 0, value 0, fee caps, rate limit
+                10. send (private endpoint, else fan-out) → track → re-simulate + bump 12.5%,
+                    or cancel with a 0-value self-transfer after the deadline / max bumps
+                11. realised profit from the Executed event → breaker counters
+```
+
+- **One in-flight tx per chain.** The nonce lock is held until the tx is mined, replaced or cancelled. On 200–300 ms chains a stale arbitrage is worthless anyway, and this makes nonce gaps impossible.
+- **The signer trusts nothing from the engine.** It signs only `execute()` on the configured executor (or a self-transfer cancel), with every token and venue in the registry allowlist, the engine's claimed token symbol/decimals matching the registry, a deadline at most 120 s ahead, and at most 8 signatures per nonce. There is no "sign arbitrary data" method.
+- **KMS backend** (AWS KMS, `ECC_SECG_P256K1`): the key never leaves the HSM. DER signatures are normalised to low-s and the recovery id is derived locally. The test suite checks it signs byte-for-byte the same as the raw-key backend.
+- **Circuit breakers** persist to `CB_STATE_DIR` so a restart doesn't reset the daily counters. Revert-rate and stuck-nonce halts stay latched until an operator resets them.
+
+### E2E result (anvil fork of Base, block 68,493,878, UniV3 WETH/USDC moved ~150 bps)
+
+| step | result |
+|---|---|
+| sizing (real simulator) | 2k → 26.7, 5k → 60.2, 10k → 98.2, **20k → 104.7 USDC**; 40k+ reverts (`RepaymentShortfall`) |
+| DRY_RUN | net $100.31 projected, nothing signed |
+| live | signed by the daemon, mined, 540,072 gas, **104.67 USDC realised**, ≈ $4.0 gas (tip capped at 5 gwei), net ≈ $100.66 |
+| signer refusal | arbitrary calldata to the executor → `REJECTED` |
+
+That profit comes from a dislocation we created ourselves on a fork. It shows the pipeline works. It says nothing about how often real opportunities of that size appear or how many we'd win against other bots.
 
 ## Design notes from Phase 1
 

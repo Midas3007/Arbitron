@@ -177,13 +177,15 @@ contract UnifiedExecutor is Ownable2Step, IUnlockCallback {
 
         IERC20 token = IERC20(plan.flashToken);
         uint256 balanceBefore = token.balanceOf(address(this));
-        bytes memory data = abi.encode(strategyId, plan);
+        // Callback data is the original payload prefixed with the strategy id: the plan is never
+        // re-encoded, and each callback decodes it straight from calldata exactly once.
+        bytes memory data = abi.encodePacked(strategyId, payload);
         uint8 src = plan.flashSource;
 
         if (src == FlashSource.NONE) {
-            _runWithFunds(strategyId, plan, usesV4);
+            _runWithFunds(strategyId, plan, usesV4, data);
         } else if (src == FlashSource.UNIV4) {
-            bytes memory unlockData = abi.encode(MODE_V4_FLASH, data);
+            bytes memory unlockData = abi.encodePacked(MODE_V4_FLASH, data);
             _arm(poolManager, unlockData);
             IPoolManager(poolManager).unlock(unlockData);
         } else if (src == FlashSource.BALANCER_V2) {
@@ -217,8 +219,9 @@ contract UnifiedExecutor is Ownable2Step, IUnlockCallback {
     /// @notice Uniswap v4 PoolManager unlock callback (flash source and/or v4 hops).
     function unlockCallback(bytes calldata data) external returns (bytes memory) {
         _consumeArm(data);
-        (uint8 mode, bytes memory inner) = abi.decode(data, (uint8, bytes));
-        (uint8 strategyId, Plan memory plan) = abi.decode(inner, (uint8, Plan));
+        uint8 mode = uint8(data[0]);
+        uint8 strategyId = uint8(data[1]);
+        Plan memory plan = abi.decode(data[2:], (Plan));
 
         if (mode == MODE_V4_FLASH) {
             // The borrowed amount starts life as a positive delta inside the PoolManager: if the
@@ -241,11 +244,11 @@ contract UnifiedExecutor is Ownable2Step, IUnlockCallback {
         bytes calldata userData
     ) external {
         _consumeArm(userData);
-        (uint8 strategyId, Plan memory plan) = abi.decode(userData, (uint8, Plan));
+        (uint8 strategyId, Plan memory plan) = _decodeFlashData(userData);
         if (tokens.length != 1 || tokens[0] != plan.flashToken || amounts[0] != plan.flashAmount) {
             revert UnauthorizedCallback();
         }
-        _runWithFunds(strategyId, plan, _hasV4Hop(plan));
+        _runWithFunds(strategyId, plan, _hasV4Hop(plan), userData);
         _ensureBalance(tokens[0], amounts[0] + feeAmounts[0]);
         IERC20(tokens[0]).safeTransfer(balancerV2Vault, amounts[0] + feeAmounts[0]);
     }
@@ -253,9 +256,9 @@ contract UnifiedExecutor is Ownable2Step, IUnlockCallback {
     /// @notice Balancer V3 Vault.unlock() target.
     function balancerV3Callback(bytes calldata data) external {
         _consumeArm(data);
-        (uint8 strategyId, Plan memory plan) = abi.decode(data, (uint8, Plan));
+        (uint8 strategyId, Plan memory plan) = _decodeFlashData(data);
         IBalancerV3Vault(balancerV3Vault).sendTo(plan.flashToken, address(this), plan.flashAmount);
-        _runWithFunds(strategyId, plan, _hasV4Hop(plan));
+        _runWithFunds(strategyId, plan, _hasV4Hop(plan), data);
         _ensureBalance(plan.flashToken, plan.flashAmount);
         IERC20(plan.flashToken).safeTransfer(balancerV3Vault, plan.flashAmount);
         IBalancerV3Vault(balancerV3Vault).settle(plan.flashToken, plan.flashAmount);
@@ -268,9 +271,9 @@ contract UnifiedExecutor is Ownable2Step, IUnlockCallback {
     {
         _consumeArm(params);
         if (initiator != address(this)) revert UnauthorizedCallback();
-        (uint8 strategyId, Plan memory plan) = abi.decode(params, (uint8, Plan));
+        (uint8 strategyId, Plan memory plan) = _decodeFlashData(params);
         if (asset != plan.flashToken || amount != plan.flashAmount) revert UnauthorizedCallback();
-        _runWithFunds(strategyId, plan, _hasV4Hop(plan));
+        _runWithFunds(strategyId, plan, _hasV4Hop(plan), params);
         _ensureBalance(asset, amount + premium);
         _approveExact(asset, aavePool, amount + premium);
         return true;
@@ -297,9 +300,10 @@ contract UnifiedExecutor is Ownable2Step, IUnlockCallback {
     // ===================================================================== strategy core
 
     /// @dev Funds for plan.flashAmount of plan.flashToken are now held by the executor.
-    function _runWithFunds(uint8 strategyId, Plan memory plan, bool usesV4) internal {
+    /// @dev `data` = abi.encodePacked(strategyId, payload), forwarded to a nested v4 unlock as-is.
+    function _runWithFunds(uint8 strategyId, Plan memory plan, bool usesV4, bytes memory data) internal {
         if (usesV4) {
-            bytes memory unlockData = abi.encode(MODE_V4_HOPS, abi.encode(strategyId, plan));
+            bytes memory unlockData = abi.encodePacked(MODE_V4_HOPS, data);
             _arm(poolManager, unlockData);
             IPoolManager(poolManager).unlock(unlockData);
         } else {
@@ -626,6 +630,11 @@ contract UnifiedExecutor is Ownable2Step, IUnlockCallback {
         if (src == FlashSource.BALANCER_V2) return balancerV2Vault;
         if (src == FlashSource.BALANCER_V3) return balancerV3Vault;
         return aavePool;
+    }
+
+    function _decodeFlashData(bytes calldata data) internal pure returns (uint8 strategyId, Plan memory plan) {
+        strategyId = uint8(data[0]);
+        plan = abi.decode(data[1:], (Plan));
     }
 
     function _hasV4Hop(Plan memory plan) internal pure returns (bool) {

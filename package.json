@@ -7,6 +7,9 @@
     "test": "vitest run",
     "verify:registry": "tsx scripts/verify-registry.ts",
     "gen:allowlist": "tsx scripts/gen-allowlist.ts",
+    "gen:abi": "tsx scripts/gen-abi.ts",
+    "signer": "tsx src/signer/signerDaemon.ts",
+    "e2e:anvil": "tsx scripts/e2e-anvil.ts",
     "forge:build": "forge build --sizes",
     "forge:test": "forge test --no-match-path \"contracts/test/fork/*\"",
     "forge:test:fork": "forge test --match-path \"contracts/test/fork/*\" -vv"
@@ -21,6 +24,8 @@
   },
   "homepage": "https://github.com/Midas3007/Arbitron#readme",
   "dependencies": {
+    "@aws-sdk/client-kms": "^3.1188.0",
+    "@noble/curves": "^1.9.1",
     "dotenv": "^18.0.10",
     "pino": "^10.4.0",
     "viem": "^2.58.10",
