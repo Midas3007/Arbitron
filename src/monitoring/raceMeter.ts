@@ -24,9 +24,8 @@ import type { Logger } from '../utils/logger.js';
 import type { Pool } from '../venues/pools.js';
 import type { Head, RawLog } from '../watcher/feeds.js';
 import { TOPIC } from '../watcher/chainWatcher.js';
+import { appendCsv } from './csv.js';
 import { Rolling } from './rolling.js';
-import { appendFile, mkdir } from 'node:fs/promises';
-import { existsSync } from 'node:fs';
 import { join } from 'node:path';
 import { keccak256, toHex } from 'viem';
 
@@ -540,9 +539,7 @@ export class RaceMeter {
     ].join(',');
     const file = join(this.o.dir, `fills-${day}.csv`);
     try {
-      await mkdir(this.o.dir, { recursive: true });
-      const header = existsSync(file) ? '' : 'time,chain,block,tx,operator,contract,who,grossUsd,costUsd,tipUsd,costPctGross,tipGwei,gasUsed,swaps,missedReason,detail\n';
-      await appendFile(file, `${header}${row}\n`);
+      await appendCsv(file, 'time,chain,block,tx,operator,contract,who,grossUsd,costUsd,tipUsd,costPctGross,tipGwei,gasUsed,swaps,missedReason,detail', `${row}\n`);
     } catch (e) {
       this.o.logger.warn({ err: (e as Error).message }, 'fills ledger write failed');
     }

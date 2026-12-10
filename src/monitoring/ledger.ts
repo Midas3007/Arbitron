@@ -3,8 +3,7 @@
  * one file per UTC day under LEDGER_DIR. This file drives tuning: gross, base gas, tip, L1 fee,
  * net, cost as % of gross, gwei bid, route, revert class and the timing breakdown.
  */
-import { appendFile, mkdir } from 'node:fs/promises';
-import { existsSync } from 'node:fs';
+import { appendCsv } from './csv.js';
 import { join } from 'node:path';
 
 export const LEDGER_COLUMNS = [
@@ -70,9 +69,7 @@ export class TradeLedger {
     const file = this.fileFor(at);
     this.chain = this.chain
       .then(async () => {
-        await mkdir(this.dir, { recursive: true });
-        const header = existsSync(file) ? '' : LEDGER_COLUMNS.join(',') + '\n';
-        await appendFile(file, header + toCsvLine({ time: at.toISOString(), ...row }));
+        await appendCsv(file, LEDGER_COLUMNS.join(','), toCsvLine({ time: at.toISOString(), ...row }));
       })
       .catch((e: Error) => this.onError(e));
     return this.chain;

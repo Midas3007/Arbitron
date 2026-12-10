@@ -164,7 +164,30 @@ That profit comes from a dislocation we created ourselves on a fork. It shows th
 | Live on Base, HTTP polling instead of WebSocket | about 0.9 s behind the chain; 0 mismatches |
 | Launcher on a server (two OS users) | The engine process cannot read the key: not in its environment, and not readable from the signer's or launcher's memory |
 
-**Not built yet (Phase 5).** Aave flash loans as a fallback; Curve, Balancer and Aerodrome-stable pools as trade venues; liquidations; Telegram alerts; the race meter and missed-gap records from the field notes.
+## Phase 5: knowing what happened, more ways to earn
+
+**What was added.**
+
+1. **Aave flash fallback.** When the free flash sources (Uniswap V4, Balancer) can't lend enough, Aave V3 can, for a 0.05% fee. The fee is priced into the sizing, so it's only used when profit after the fee beats the smaller free-only trade. Example: a $100k trade at 0.3% edge earns $300 gross; Aave takes $50. If free sources could only lend $20k (earning $60), Aave wins.
+2. **Trade ledger.** One CSV row per try (`trades-YYYY-MM-DD.csv` on the volume): gross, base gas, tip, L1 fee, net, cost as % of gross, and how long each step took.
+3. **Plain revert reasons.** A revert under 100k gas is `beaten-at-check` (cost about 2 cents). A bigger one is `reverted-after-swap`, the kind to worry about. The exact contract error is replayed and logged.
+4. **Telegram / webhook alerts** for start, stop, crash, halt, stale data, low gas, plus a daily summary at UTC midnight. Alerts only: nothing can be sent to the bot. Optional heartbeat ping.
+5. **Race meter.** Watches every swap on the chain and records each rival arbitrage on our pools: their profit, gas, tip, contract, and why we didn't get it. It answers "are we too slow, too picky, or not looking?" in money, not guesses.
+6. **Aave liquidations** (off by default). See `src/workers/README.md`.
+7. **Aerodrome stable pools** as a venue (USDC/USDT, cbETH/WETH and similar). A line-by-line port of the pool's own math.
+8. **Both chains at once.** `ENABLED_CHAINS=base,arbitrum` runs both in one service, with one owner and one execution wallet.
+
+**Measured results.**
+
+| Check | Result |
+|---|---|
+| Fork: liquidation of a borrower at HF 0.995 (Base) | Profit to owner **$1,047.13** vs estimate $1,047.12; 540k gas; zero float |
+| Fork: arbitrage with Aave as the only flash source | Realised = expected to the wei; fee 5 bps |
+| Aerodrome stable math vs the pools' own `getAmountOut` (Base, 18 pools, both directions, dust to 30% of reserve) | **527 / 527 exact**; cases the contract reverts on return "no quote" locally too |
+| Live, Base + Arbitrum together, watch-only, public nodes, 2.5 min | Base 65 pools, about 0.3 s behind; Arbitrum 47 pools, about 0.7 s behind; 0 self-check mismatches on either |
+| Unit tests | 223 pass; typecheck clean |
+
+**Deferred.** Curve and Balancer pools as trade venues, and the optional revm simulator. Both are more speed and coverage, not correctness; they're listed for a later phase.
 
 ## Field notes applied (lessons from a live bot)
 

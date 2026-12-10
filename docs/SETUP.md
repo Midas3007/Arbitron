@@ -162,8 +162,26 @@ The contract keeps **zero balance** between trades. Profit goes to the owner wal
 
 ---
 
+## Optional: alerts on your phone
+
+1. In Telegram, message **@BotFather**, send `/newbot`, and follow the steps. It gives you a **token**.
+2. Send any message to your new bot, then open `https://api.telegram.org/bot<token>/getUpdates` in a browser and find `"chat":{"id":...}`. That number is your **chat id**.
+3. In Railway Variables add `TELEGRAM_BOT_TOKEN` (seal it like the private key) and `TELEGRAM_CHAT_ID`.
+
+You'll get start, stop, crash, halt, stale-data and low-gas alerts, and a summary every day at midnight UTC. The bot only sends messages. It ignores anything you send it.
+
+Optional dead-man's switch: make a free check at healthchecks.io and put its ping URL in `HEARTBEAT_URL`. If the bot stops pinging, healthchecks.io emails you.
+
+## Your records
+
+On the `/data` volume:
+
+- `ledger/trades-YYYY-MM-DD.csv`: every trade try, with its profit and each cost.
+- `ledger/fills-YYYY-MM-DD.csv`: rival trades on our pools, and why we didn't get them.
+
 ## Things to know
 
 - **Every redeploy restarts the bot.** Changing a variable or pushing code restarts it. A restart takes about a minute, during which it isn't trading. Avoid doing this during your busy hours.
 - **Public RPC limits.** publicnode occasionally throttles. The bot retries and falls back, but a free-tier private key makes it steadier.
+- **Liquidations** are off. Turn them on later with `STRATEGY_LIQUIDATION=true` once arbitrage is running well.
 - **One key, two chains.** The single sealed `EXECUTOR_PRIVATE_KEY` signs for both chains. The signer only signs a Base transaction to your Base executor and an Arbitrum transaction to your Arbitrum executor, and checks the chain id on every one.
