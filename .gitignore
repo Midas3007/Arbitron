@@ -1,0 +1,23 @@
+node_modules/
+dist/
+coverage/
+*.log
+
+# secrets — never commit
+.env
+.env.*
+!.env.example
+!.env.signer.example
+*.pem
+*.key
+keystore/
+
+# foundry
+contracts/out/
+contracts/cache/
+broadcast/
+
+# rust sidecar
+sidecar/**/target/
+
+.DS_Store

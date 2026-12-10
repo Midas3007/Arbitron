@@ -1,0 +1,23 @@
+[profile.default]
+src = "contracts/src"
+test = "contracts/test"
+script = "contracts/script"
+out = "contracts/out"
+cache_path = "contracts/cache"
+libs = ["contracts/lib"]
+solc_version = "0.8.28"   # >= 0.8.26 required; 0.8.28 adds the `transient` keyword
+evm_version = "cancun"    # EIP-1153 TSTORE/TLOAD
+optimizer = true
+optimizer_runs = 1_000_000
+via_ir = true
+bytecode_hash = "none"
+
+[profile.default.fuzz]
+runs = 512
+
+[rpc_endpoints]
+base = "${BASE_FORK_RPC_URL}"
+arbitrum = "${ARBITRUM_FORK_RPC_URL}"
+
+[fmt]
+line_length = 120

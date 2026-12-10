@@ -1,0 +1,308 @@
+/**
+ * Venue / protocol allowlist registry and flash-loan waterfall.
+ *
+ * Execution model: the UnifiedExecutor swaps against *pools* directly (V2 pair.swap,
+ * V3/Slipstream/Pancake pool.swap with callback, v4 PoolManager.swap inside unlock()).
+ * Pools are authenticated on-chain by recomputing their CREATE2 address from the
+ * allowlisted factory/deployer + init-code hash below (or factory.getPool() for clone
+ * factories like Aerodrome/Slipstream). Routers and quoters are kept for off-chain
+ * quoting, simulation and fallback paths only.
+ */
+import type { Address } from 'viem';
+import { addr, CANONICAL } from '../address.js';
+import type { ChainKey, ChainProtocols, Erc4626Vault, FlashLoanSource } from '../types.js';
+
+/** Uniswap V2 pair init code hash (shared by the official V2 deployments on L2s). */
+const UNI_V2_INIT_HASH = '0x96e8ac4277198ff8b6f785478aa9a39f403cb768dd02cbee326c3e7da348845f';
+/** Uniswap V3 pool init code hash. */
+const UNI_V3_INIT_HASH = '0xe34f199b19b2b4f47f68442619d555527d244f78a3297ea89325f843f87b8b54';
+/** PancakeSwap V3 pool init code hash (pools deployed by PancakeV3PoolDeployer). */
+const PCS_V3_INIT_HASH = '0x6ce8eb472fa82df5469c6ab6d485f17c3ad13c8cd7af59b3d4a8026c5ce0f7e2';
+
+const UNI_V3_FEE_TIERS = { 100: 1, 500: 10, 3000: 60, 10000: 200 } as const;
+const PCS_V3_FEE_TIERS = { 100: 1, 500: 10, 2500: 50, 10000: 200 } as const;
+
+/** Uniswap V3 core is at the same addresses on Arbitrum, OP and Polygon. */
+const UNI_V3_LEGACY = {
+  factory: addr('0x1F98431c8aD98523631AE4a59f267346ea31F984'),
+  swapRouter: addr('0x68b3465833fb72A70ecDF485E0e4C7bD8665Fc45'),
+  quoterV2: addr('0x61fFE014bA17989E743c5F6cB21bF9697530B21e'),
+  poolDeployer: addr('0x1F98431c8aD98523631AE4a59f267346ea31F984'),
+  poolInitCodeHash: UNI_V3_INIT_HASH,
+  feeTiers: UNI_V3_FEE_TIERS,
+} as const;
+
+/** PancakeSwap V3 factory + deployer share addresses across Base / Arbitrum. */
+const PCS_FACTORY = addr('0x0BFbCF9fa4f9C56B0F40a671Ad40E0805A091865');
+const PCS_DEPLOYER = addr('0x41ff9AA7e16B8B1a8a8dc4f0eFacd93D02d071c9');
+const PCS_QUOTER_V2 = addr('0xB048Bbc1Ee6b733FFfCFb9e9CeF7375518e25997');
+
+const AAVE_V3_LEGACY = {
+  // Arbitrum / OP / Polygon / Avalanche share these addresses.
+  pool: addr('0x794a61358D6845594F94dc1DB02A252b5b4814aD'),
+  addressesProvider: addr('0xa97684ead0e402dC232d5A977953DF7ECBaB3CDb'),
+} as const;
+
+export const PROTOCOLS = {
+  base: {
+    uniswapV2: {
+      factory: addr('0x8909Dc15e40173Ff4699343b6eB8132c65e18eC6'),
+      router: addr('0x4752ba5DBc23f44D87826276BF6Fd6b1C372aD24'),
+      pairInitCodeHash: UNI_V2_INIT_HASH,
+      feeBps: 30,
+    },
+    uniswapV3: {
+      factory: addr('0x33128a8fC17869897dcE68Ed026d694621f6FDfD'),
+      swapRouter: addr('0x2626664c2603336E57B271c5C0b26F421741e481'),
+      quoterV2: addr('0x3d4e44Eb1374240CE5F1B871ab261CD16335B76a'),
+      poolDeployer: addr('0x33128a8fC17869897dcE68Ed026d694621f6FDfD'),
+      poolInitCodeHash: UNI_V3_INIT_HASH,
+      feeTiers: UNI_V3_FEE_TIERS,
+    },
+    uniswapV4: {
+      poolManager: addr('0x498581fF718922c3f8e6A244956aF099B2652b2b'),
+      stateView: addr('0xA3c0c9b65baD0b08107Aa264b0f3dB444b867A71'),
+      quoter: addr('0x0d5e0F971ED27FBfF6c2837bf31316121532048D'),
+      universalRouter: addr('0x6fF5693b99212Da76ad316178A184AB56D299b43'),
+    },
+    pancakeV3: {
+      factory: PCS_FACTORY,
+      swapRouter: addr('0x678Aa4bF4E210cf2166753e054d5b7c31cc7fa86'),
+      quoterV2: PCS_QUOTER_V2,
+      poolDeployer: PCS_DEPLOYER,
+      poolInitCodeHash: PCS_V3_INIT_HASH,
+      feeTiers: PCS_V3_FEE_TIERS,
+    },
+    aerodromeV2: {
+      router: addr('0xcF77a3Ba9A5CA399B7c97c74d54e5b1Beb874E43'),
+      poolFactory: addr('0x420DD381b31aEf6683db6B902084cB0FFECe40Da'),
+    },
+    slipstream: {
+      factories: [
+        addr('0x5e7BB104d84c7CB9B682AaC2F3d509f5F406809A'), // original CL factory (router/quoter below bind to this one)
+        addr('0xaDe65c38CD4849aDBA595a4323a8C7DdfE89716a'), // second CL factory
+      ],
+      swapRouter: addr('0xBE6D8f0d05cC4be24d5167a3eF062215bE6D18a5'),
+      quoter: addr('0x254cF9E1E6e233aa1AC962CB9B05b2cfeAaE15b0'),
+      tickSpacings: [1, 50, 100, 200, 2000],
+    },
+    balancerV2: { vault: CANONICAL.balancerV2Vault },
+    balancerV3: { vault: CANONICAL.balancerV3Vault },
+    curve: {
+      pools: [
+        {
+          address: addr('0xf6C5F01C7F3148891ad0e19DF78743D31E390D1f'),
+          name: '4pool (USDC/USDbC/axlUSDC/crvUSD)',
+          coins: [
+            addr('0x833589fCD6eDb6E08f4c7C32D4f71b54bdA02913'),
+            addr('0xd9aAEc86B65D86f6A7B5B1b0c42FFA531710b6CA'),
+            addr('0xEB466342C4d449BC9f53A865D5Cb90586f405215'),
+            addr('0x417Ac0e078398C154EdFadD9Ef675d30Be60Af93'),
+          ],
+          kind: 'stableswap',
+        },
+      ],
+    },
+    aaveV3: {
+      pool: addr('0xA238Dd80C259a72e81d7e4664a9801593F98d1c5'),
+      addressesProvider: addr('0xe20fCBdBfFC4Dd138cE8b2E6FBb6CB49777ad64D'),
+      oracle: addr('0x2Cc0Fc26eD4563A5ce5e8bdcfe1A2878676Ae156'),
+      dataProvider: addr('0x0F43731EB8d45A581f4a36DD74F5f358bc90C73A'),
+    },
+    erc4626: [
+      { address: addr('0xc1256Ae5FF1cf2719D4937adb3bbCCab2E00A2Ca'), symbol: 'mwUSDC', asset: addr('0x833589fCD6eDb6E08f4c7C32D4f71b54bdA02913'), decimals: 18, protocol: 'metamorpho' },
+      { address: addr('0x7BfA7C4f149E7415b73bdeDfe609237e29CBF34A'), symbol: 'sparkUSDC', asset: addr('0x833589fCD6eDb6E08f4c7C32D4f71b54bdA02913'), decimals: 18, protocol: 'metamorpho' },
+      { address: addr('0xeE8F4eC5672F09119b96Ab6fB59C27E1b7e44b61'), symbol: 'gtUSDCp', asset: addr('0x833589fCD6eDb6E08f4c7C32D4f71b54bdA02913'), decimals: 18, protocol: 'metamorpho' },
+      { address: addr('0xbeeF010f9cb27031ad51e3333f9aF9C6B1228183'), symbol: 'steakUSDC', asset: addr('0x833589fCD6eDb6E08f4c7C32D4f71b54bdA02913'), decimals: 18, protocol: 'metamorpho' },
+      { address: addr('0xa0E430870c4604CcfC7B38Ca7845B1FF653D0ff1'), symbol: 'mwETH', asset: addr('0x4200000000000000000000000000000000000006'), decimals: 18, protocol: 'metamorpho' },
+      { address: addr('0xA2Cac0023a4797b4729Db94783405189a4203AFc'), symbol: 'Re7WETH', asset: addr('0x4200000000000000000000000000000000000006'), decimals: 18, protocol: 'metamorpho' },
+      { address: addr('0xf42f5795D9ac7e9D757dB633D693cD548Cfd9169'), symbol: 'fUSDC', asset: addr('0x833589fCD6eDb6E08f4c7C32D4f71b54bdA02913'), decimals: 6, protocol: 'fluid' },
+    ],
+  },
+
+  arbitrum: {
+    uniswapV2: {
+      factory: addr('0xf1D7CC64Fb4452F05c498126312eBE29f30Fbcf9'),
+      router: addr('0x4752ba5DBc23f44D87826276BF6Fd6b1C372aD24'),
+      pairInitCodeHash: UNI_V2_INIT_HASH,
+      feeBps: 30,
+    },
+    uniswapV3: UNI_V3_LEGACY,
+    uniswapV4: {
+      poolManager: addr('0x360E68faCcca8cA495c1B759Fd9EEe466db9FB32'),
+      stateView: addr('0x76Fd297e2D437cd7f76d50F01AfE6160f86e9990'),
+      quoter: addr('0x3972C00f7ed4885e145823eb7C655375d275A1C5'),
+      universalRouter: addr('0xA51afAFe0263b40EdaEf0Df8781eA9aa03E381a3'),
+    },
+    pancakeV3: {
+      factory: PCS_FACTORY,
+      swapRouter: addr('0x32226588378236Fd0c7c4053999F88aC0e5cAc77'),
+      quoterV2: PCS_QUOTER_V2,
+      poolDeployer: PCS_DEPLOYER,
+      poolInitCodeHash: PCS_V3_INIT_HASH,
+      feeTiers: PCS_V3_FEE_TIERS,
+    },
+    balancerV2: { vault: CANONICAL.balancerV2Vault },
+    balancerV3: { vault: CANONICAL.balancerV3Vault },
+    curve: {
+      pools: [
+        {
+          address: addr('0x7f90122BF0700F9E7e1F688fe926940E8839F353'),
+          name: '2pool (USDC.e/USDT0)',
+          coins: [
+            addr('0xFF970A61A04b1cA14834A43f5dE4533eBDDB5CC8'),
+            addr('0xFd086bC7CD5C481DCC9C85ebE478A1C0b69FCbb9'),
+          ],
+          kind: 'stableswap',
+        },
+      ],
+    },
+    aaveV3: {
+      ...AAVE_V3_LEGACY,
+      oracle: addr('0xb56c2F0B653B2e0b10C9b928C8580Ac5Df02C7C7'),
+      dataProvider: addr('0x243Aa95cAC2a25651eda86e80bEe66114413c43b'),
+    },
+    erc4626: [
+      { address: addr('0x1A996cb54bb95462040408C06122D45D6Cdb6096'), symbol: 'fUSDC', asset: addr('0xaf88d065e77c8cC2239327C5EDb3A432268e5831'), decimals: 6, protocol: 'fluid' },
+      { address: addr('0x4A03F37e7d3fC243e3f99341d36f4b829BEe5E03'), symbol: 'fUSDT', asset: addr('0xFd086bC7CD5C481DCC9C85ebE478A1C0b69FCbb9'), decimals: 6, protocol: 'fluid' },
+      { address: addr('0x45Df0656F8aDf017590009d2f1898eeca4F0a205'), symbol: 'fWETH', asset: addr('0x82aF49447D8a07e3bd95BD0d56f35241523fBab1'), decimals: 18, protocol: 'fluid' },
+    ],
+  },
+
+  // ------------------------------- templates -------------------------------
+  // Populated and spot-checked on-chain, but still disabled: each must pass
+  // `npm run verify:registry -- --strict <chain>` and get its own venue/vault
+  // review before `enabled` is flipped.
+
+  polygon: {
+    uniswapV3: UNI_V3_LEGACY,
+    uniswapV4: {
+      poolManager: addr('0x67366782805870060151383F4BbFF9daB53e5cD6'),
+      stateView: addr('0x5eA1bD7974c8A611cBAB0bDCAFcB1D9CC9b3BA5a'),
+      quoter: addr('0xb3d5c3dfc3a7aebff71895a7191796bffc2c81b9'),
+      universalRouter: addr('0x1095692A6237d83C6a72F3F5eFEdb9A670C49223'),
+    },
+    balancerV2: { vault: CANONICAL.balancerV2Vault },
+    aaveV3: {
+      ...AAVE_V3_LEGACY,
+      oracle: addr('0xb023e699F5a33916Ea823A16485e259257cA8Bd1'),
+      dataProvider: addr('0x243Aa95cAC2a25651eda86e80bEe66114413c43b'),
+    },
+  },
+
+  optimism: {
+    uniswapV3: UNI_V3_LEGACY,
+    uniswapV4: {
+      poolManager: addr('0x9a13F98Cb987694C9F086b1F5eB990EeA8264Ec3'),
+      stateView: addr('0xc18a3169788F4F75A170290584ECA6395C75Ecdb'),
+      quoter: addr('0x1f3131a13296fb91c90870043742c3cdbff1a8d7'),
+      universalRouter: addr('0x851116D9223fabED8E56C0E6b8Ad0c31d98B3507'),
+    },
+    balancerV2: { vault: CANONICAL.balancerV2Vault },
+    aaveV3: {
+      ...AAVE_V3_LEGACY,
+      oracle: addr('0xD81eb3728a631871a7eBBaD631b5f424909f0c77'),
+      dataProvider: addr('0x243Aa95cAC2a25651eda86e80bEe66114413c43b'),
+    },
+  },
+
+  avalanche: {
+    uniswapV3: {
+      factory: addr('0x740b1c1de25031C31FF4fC9A62f554A55cdC1baD'),
+      swapRouter: addr('0xbb00FF08d01D300023C629E8fFfFcb65A5a578cE'),
+      quoterV2: addr('0xbe0F5544EC67e9B3b2D979aaA43f18Fd87E6257F'),
+      poolDeployer: addr('0x740b1c1de25031C31FF4fC9A62f554A55cdC1baD'),
+      poolInitCodeHash: UNI_V3_INIT_HASH,
+      feeTiers: UNI_V3_FEE_TIERS,
+    },
+    uniswapV4: {
+      poolManager: addr('0x06380C0e0912312B5150364B9DC4542BA0DbBc85'),
+      stateView: addr('0xc3c9e198c735a4b97e3e683f391ccbdd60b69286'),
+      quoter: addr('0xbe40675bb704506a3c2ccfb762dcfd1e979845c2'),
+      universalRouter: addr('0x94b75331AE8d42C1b61065089B7d48FE14aA73b7'),
+    },
+    balancerV2: { vault: CANONICAL.balancerV2Vault },
+    aaveV3: {
+      ...AAVE_V3_LEGACY,
+      oracle: addr('0xEBd36016B3eD09D4693Ed4251c67Bd858c3c7C9C'),
+      dataProvider: addr('0x243Aa95cAC2a25651eda86e80bEe66114413c43b'),
+    },
+  },
+} as const satisfies Record<ChainKey, ChainProtocols>;
+
+/**
+ * Flash-loan waterfall, in priority order. The strategy layer picks the first source
+ * that (a) has enough liquidity of the borrowed token and (b) does not conflict with
+ * the route (e.g. you cannot borrow from Balancer V2 and swap through a Balancer V2
+ * pool in the same call while the vault is locked; same for v4 PoolManager — in that
+ * case the v4 legs are simply settled inside the same unlock()).
+ *
+ *   1. Uniswap v4 PoolManager — unlock() -> take() -> ... -> settle(); 0 fee, and v4
+ *      hops net out via flash accounting with no intermediate transfers.
+ *   2. Balancer V2 Vault — flashLoan(); 0 fee (protocol flash fee is governance-set,
+ *      re-checked at boot).
+ *   3. Balancer V3 Vault — unlock() + sendTo()/settle(); 0 fee.
+ *   4. Aave V3 Pool — flashLoanSimple(); FLASHLOAN_PREMIUM_TOTAL (5 bps at time of writing).
+ */
+export const FLASH_LOAN_WATERFALL: Record<ChainKey, readonly FlashLoanSource[]> = {
+  base: [
+    { kind: 'uniswapV4', address: PROTOCOLS.base.uniswapV4.poolManager, expectedFeeBps: 0 },
+    { kind: 'balancerV2', address: CANONICAL.balancerV2Vault, expectedFeeBps: 0 },
+    { kind: 'balancerV3', address: CANONICAL.balancerV3Vault, expectedFeeBps: 0 },
+    { kind: 'aaveV3', address: PROTOCOLS.base.aaveV3.pool, expectedFeeBps: 5 },
+  ],
+  arbitrum: [
+    { kind: 'uniswapV4', address: PROTOCOLS.arbitrum.uniswapV4.poolManager, expectedFeeBps: 0 },
+    { kind: 'balancerV2', address: CANONICAL.balancerV2Vault, expectedFeeBps: 0 },
+    { kind: 'balancerV3', address: CANONICAL.balancerV3Vault, expectedFeeBps: 0 },
+    { kind: 'aaveV3', address: PROTOCOLS.arbitrum.aaveV3.pool, expectedFeeBps: 5 },
+  ],
+  polygon: [
+    { kind: 'uniswapV4', address: PROTOCOLS.polygon.uniswapV4.poolManager, expectedFeeBps: 0 },
+    { kind: 'balancerV2', address: CANONICAL.balancerV2Vault, expectedFeeBps: 0 },
+    { kind: 'aaveV3', address: PROTOCOLS.polygon.aaveV3.pool, expectedFeeBps: 5 },
+  ],
+  optimism: [
+    { kind: 'uniswapV4', address: PROTOCOLS.optimism.uniswapV4.poolManager, expectedFeeBps: 0 },
+    { kind: 'balancerV2', address: CANONICAL.balancerV2Vault, expectedFeeBps: 0 },
+    { kind: 'aaveV3', address: PROTOCOLS.optimism.aaveV3.pool, expectedFeeBps: 5 },
+  ],
+  avalanche: [
+    { kind: 'uniswapV4', address: PROTOCOLS.avalanche.uniswapV4.poolManager, expectedFeeBps: 0 },
+    { kind: 'balancerV2', address: CANONICAL.balancerV2Vault, expectedFeeBps: 0 },
+    { kind: 'aaveV3', address: PROTOCOLS.avalanche.aaveV3.pool, expectedFeeBps: 5 },
+  ],
+};
+
+export function getProtocols(chain: ChainKey): ChainProtocols {
+  return PROTOCOLS[chain];
+}
+
+export function getVaults(chain: ChainKey): readonly Erc4626Vault[] {
+  return (PROTOCOLS[chain] as ChainProtocols).erc4626 ?? [];
+}
+
+/**
+ * Every contract address the executor is allowed to touch on a chain (venues, flash
+ * sources, vaults). This is the seed for the on-chain venue allowlist and for the
+ * signer daemon's independent `to`/target checks.
+ */
+export function venueAllowlist(chain: ChainKey): Address[] {
+  const p = PROTOCOLS[chain] as ChainProtocols;
+  const out = new Set<Address>();
+  const add = (a?: Address) => a && a !== '0x0000000000000000000000000000000000000000' && out.add(a);
+  add(p.uniswapV2?.factory);
+  add(p.uniswapV3?.factory);
+  add(p.uniswapV3?.poolDeployer);
+  add(p.pancakeV3?.factory);
+  add(p.pancakeV3?.poolDeployer);
+  add(p.uniswapV4?.poolManager);
+  add(p.aerodromeV2?.poolFactory);
+  p.slipstream?.factories.forEach(add);
+  add(p.balancerV2?.vault);
+  add(p.balancerV3?.vault);
+  p.curve?.pools.forEach((c) => add(c.address));
+  add(p.aaveV3?.pool);
+  p.erc4626?.forEach((v) => add(v.address));
+  return [...out];
+}

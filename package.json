@@ -1,0 +1,41 @@
+{
+  "name": "arbitron",
+  "version": "0.1.0",
+  "description": "Modular multi-chain EVM arbitrage & liquidation engine",
+  "scripts": {
+    "typecheck": "tsc --noEmit",
+    "test": "vitest run",
+    "verify:registry": "tsx scripts/verify-registry.ts",
+    "forge:build": "forge build",
+    "forge:test": "forge test -vvv"
+  },
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/Midas3007/Arbitron.git"
+  },
+  "license": "UNLICENSED",
+  "bugs": {
+    "url": "https://github.com/Midas3007/Arbitron/issues"
+  },
+  "homepage": "https://github.com/Midas3007/Arbitron#readme",
+  "dependencies": {
+    "dotenv": "^18.0.10",
+    "pino": "^10.4.0",
+    "viem": "^2.58.10",
+    "ws": "^8.23.2",
+    "zod": "^4.6.7"
+  },
+  "devDependencies": {
+    "@types/node": "^26.6.11",
+    "@types/ws": "^8.18.2",
+    "pino-pretty": "^13.2.0",
+    "tsx": "^4.23.15",
+    "typescript": "^7.0.2",
+    "vitest": "^5.1.2"
+  },
+  "private": true,
+  "type": "module",
+  "engines": {
+    "node": ">=22"
+  }
+}
