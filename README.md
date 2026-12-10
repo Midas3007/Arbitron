@@ -2,15 +2,19 @@
 
 Modular multi-chain EVM arbitrage and liquidation engine. Primary chains are **Base** and **Arbitrum**. **Polygon PoS**, **OP Mainnet** and **Avalanche C-Chain** are typed templates you can switch on.
 
-> Status: **Phase 1** (structure, config, allowlist registry). Not yet able to trade.
+> Status: **Phase 2 done.** `UnifiedExecutor.sol` is fork-tested on Base and Arbitrum (43/43 tests pass). The off-chain engine isn't built yet, so it can't trade.
 
 ## Layout
 
 ```
-contracts/                Foundry project (Phase 2): UnifiedExecutor.sol + fork tests
-  src/ test/ script/ lib/
+contracts/                Foundry project — see contracts/README.md (calldata spec, security properties, fork results)
+  src/                    UnifiedExecutor.sol, ExecutorTypes.sol, IExternal.sol
+  script/                 Deploy.s.sol, AllowlistSeeder.sol, allowlist/<chain>.json (generated)
+  test/                   unit + fork/ (Base, Arbitrum)
+  lib/                    forge-std, openzeppelin-contracts v5.4.0 (submodules)
 scripts/
   verify-registry.ts      On-chain verification of every registry address
+  gen-allowlist.ts        Registry -> contracts/script/allowlist/<chain>.json
 sidecar/revm-sim/         Optional Rust revm simulator (Phase 5)
 src/
   config/
@@ -51,6 +55,14 @@ npm test
 
 ```bash
 npm run verify:registry
+```
+
+```bash
+npm run forge:test
+```
+
+```bash
+FORK_BLOCK=<n> npm run forge:test:fork
 ```
 
 The last command needs network access. It uses the `*_HTTP_RPC_URLS` env vars, or public RPCs when those are unset. Add `--strict` to make template chains fail the run too.

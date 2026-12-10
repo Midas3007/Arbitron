@@ -1,0 +1,152 @@
+{
+  "chainId": 42161,
+  "wrappedNative": "0x82aF49447D8a07e3bd95BD0d56f35241523fBab1",
+  "poolManager": "0x360E68faCcca8cA495c1B759Fd9EEe466db9FB32",
+  "balancerV2Vault": "0xBA12222222228d8Ba445958a75a0704d566BF2C8",
+  "balancerV3Vault": "0xbA1333333333a1BA1108E8412f11850A5C319bA9",
+  "aavePool": "0x794a61358D6845594F94dc1DB02A252b5b4814aD",
+  "tokens": [
+    "0x82aF49447D8a07e3bd95BD0d56f35241523fBab1",
+    "0xaf88d065e77c8cC2239327C5EDb3A432268e5831",
+    "0xFd086bC7CD5C481DCC9C85ebE478A1C0b69FCbb9",
+    "0xFF970A61A04b1cA14834A43f5dE4533eBDDB5CC8",
+    "0xDA10009cBd5D07dd0CeCc66161FC93D7c9000da1",
+    "0x5d3a1Ff2b6BAb83b63cd9AD0787074081a52ef34",
+    "0x211Cc4DD073734dA055fbF44a2b4667d5E5fE5d2",
+    "0x2f2a2543B76A4166549F7aaB2e75Bef0aefC5B0f",
+    "0x5979D7b546E38E414F7E9822514be443A4800529",
+    "0x35751007a407ca6FEFfE80b3cB397736D2cf4dbe",
+    "0x912CE59144191C1204E64559FE8253a0e49E6548",
+    "0x1A996cb54bb95462040408C06122D45D6Cdb6096",
+    "0x4A03F37e7d3fC243e3f99341d36f4b829BEe5E03",
+    "0x45Df0656F8aDf017590009d2f1898eeca4F0a205"
+  ],
+  "directPools": [
+    "0x7f90122BF0700F9E7e1F688fe926940E8839F353",
+    "0x1A996cb54bb95462040408C06122D45D6Cdb6096",
+    "0x4A03F37e7d3fC243e3f99341d36f4b829BEe5E03",
+    "0x45Df0656F8aDf017590009d2f1898eeca4F0a205"
+  ],
+  "v4Hooks": [],
+  "venues": [
+    {
+      "feeBps": 30,
+      "initCodeHash": "0x96e8ac4277198ff8b6f785478aa9a39f403cb768dd02cbee326c3e7da348845f",
+      "key": "0xf1D7CC64Fb4452F05c498126312eBE29f30Fbcf9",
+      "kind": 1
+    },
+    {
+      "feeBps": 0,
+      "initCodeHash": "0xe34f199b19b2b4f47f68442619d555527d244f78a3297ea89325f843f87b8b54",
+      "key": "0x1F98431c8aD98523631AE4a59f267346ea31F984",
+      "kind": 3
+    },
+    {
+      "feeBps": 0,
+      "initCodeHash": "0x6ce8eb472fa82df5469c6ab6d485f17c3ad13c8cd7af59b3d4a8026c5ce0f7e2",
+      "key": "0x41ff9AA7e16B8B1a8a8dc4f0eFacd93D02d071c9",
+      "kind": 4
+    }
+  ],
+  "tokenMap": {
+    "WETH": "0x82aF49447D8a07e3bd95BD0d56f35241523fBab1",
+    "USDC": "0xaf88d065e77c8cC2239327C5EDb3A432268e5831",
+    "USDT0": "0xFd086bC7CD5C481DCC9C85ebE478A1C0b69FCbb9",
+    "USDC_e": "0xFF970A61A04b1cA14834A43f5dE4533eBDDB5CC8",
+    "DAI": "0xDA10009cBd5D07dd0CeCc66161FC93D7c9000da1",
+    "USDe": "0x5d3a1Ff2b6BAb83b63cd9AD0787074081a52ef34",
+    "sUSDe": "0x211Cc4DD073734dA055fbF44a2b4667d5E5fE5d2",
+    "WBTC": "0x2f2a2543B76A4166549F7aaB2e75Bef0aefC5B0f",
+    "wstETH": "0x5979D7b546E38E414F7E9822514be443A4800529",
+    "weETH": "0x35751007a407ca6FEFfE80b3cB397736D2cf4dbe",
+    "ARB": "0x912CE59144191C1204E64559FE8253a0e49E6548"
+  },
+  "protocols": {
+    "uniswapV2": {
+      "factory": "0xf1D7CC64Fb4452F05c498126312eBE29f30Fbcf9",
+      "router": "0x4752ba5DBc23f44D87826276BF6Fd6b1C372aD24",
+      "pairInitCodeHash": "0x96e8ac4277198ff8b6f785478aa9a39f403cb768dd02cbee326c3e7da348845f",
+      "feeBps": 30
+    },
+    "uniswapV3": {
+      "factory": "0x1F98431c8aD98523631AE4a59f267346ea31F984",
+      "swapRouter": "0x68b3465833fb72A70ecDF485E0e4C7bD8665Fc45",
+      "quoterV2": "0x61fFE014bA17989E743c5F6cB21bF9697530B21e",
+      "poolDeployer": "0x1F98431c8aD98523631AE4a59f267346ea31F984",
+      "poolInitCodeHash": "0xe34f199b19b2b4f47f68442619d555527d244f78a3297ea89325f843f87b8b54",
+      "feeTiers": {
+        "100": 1,
+        "500": 10,
+        "3000": 60,
+        "10000": 200
+      }
+    },
+    "uniswapV4": {
+      "poolManager": "0x360E68faCcca8cA495c1B759Fd9EEe466db9FB32",
+      "stateView": "0x76Fd297e2D437cd7f76d50F01AfE6160f86e9990",
+      "quoter": "0x3972C00f7ed4885e145823eb7C655375d275A1C5",
+      "universalRouter": "0xA51afAFe0263b40EdaEf0Df8781eA9aa03E381a3"
+    },
+    "pancakeV3": {
+      "factory": "0x0BFbCF9fa4f9C56B0F40a671Ad40E0805A091865",
+      "swapRouter": "0x32226588378236Fd0c7c4053999F88aC0e5cAc77",
+      "quoterV2": "0xB048Bbc1Ee6b733FFfCFb9e9CeF7375518e25997",
+      "poolDeployer": "0x41ff9AA7e16B8B1a8a8dc4f0eFacd93D02d071c9",
+      "poolInitCodeHash": "0x6ce8eb472fa82df5469c6ab6d485f17c3ad13c8cd7af59b3d4a8026c5ce0f7e2",
+      "feeTiers": {
+        "100": 1,
+        "500": 10,
+        "2500": 50,
+        "10000": 200
+      }
+    },
+    "balancerV2": {
+      "vault": "0xBA12222222228d8Ba445958a75a0704d566BF2C8"
+    },
+    "balancerV3": {
+      "vault": "0xbA1333333333a1BA1108E8412f11850A5C319bA9"
+    },
+    "curve": {
+      "pools": [
+        {
+          "address": "0x7f90122BF0700F9E7e1F688fe926940E8839F353",
+          "name": "2pool (USDC.e/USDT0)",
+          "coins": [
+            "0xFF970A61A04b1cA14834A43f5dE4533eBDDB5CC8",
+            "0xFd086bC7CD5C481DCC9C85ebE478A1C0b69FCbb9"
+          ],
+          "kind": "stableswap"
+        }
+      ]
+    },
+    "aaveV3": {
+      "pool": "0x794a61358D6845594F94dc1DB02A252b5b4814aD",
+      "addressesProvider": "0xa97684ead0e402dC232d5A977953DF7ECBaB3CDb",
+      "oracle": "0xb56c2F0B653B2e0b10C9b928C8580Ac5Df02C7C7",
+      "dataProvider": "0x243Aa95cAC2a25651eda86e80bEe66114413c43b"
+    },
+    "erc4626": [
+      {
+        "address": "0x1A996cb54bb95462040408C06122D45D6Cdb6096",
+        "symbol": "fUSDC",
+        "asset": "0xaf88d065e77c8cC2239327C5EDb3A432268e5831",
+        "decimals": 6,
+        "protocol": "fluid"
+      },
+      {
+        "address": "0x4A03F37e7d3fC243e3f99341d36f4b829BEe5E03",
+        "symbol": "fUSDT",
+        "asset": "0xFd086bC7CD5C481DCC9C85ebE478A1C0b69FCbb9",
+        "decimals": 6,
+        "protocol": "fluid"
+      },
+      {
+        "address": "0x45Df0656F8aDf017590009d2f1898eeca4F0a205",
+        "symbol": "fWETH",
+        "asset": "0x82aF49447D8a07e3bd95BD0d56f35241523fBab1",
+        "decimals": 18,
+        "protocol": "fluid"
+      }
+    ]
+  }
+}

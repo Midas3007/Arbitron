@@ -6,8 +6,10 @@
     "typecheck": "tsc --noEmit",
     "test": "vitest run",
     "verify:registry": "tsx scripts/verify-registry.ts",
-    "forge:build": "forge build",
-    "forge:test": "forge test -vvv"
+    "gen:allowlist": "tsx scripts/gen-allowlist.ts",
+    "forge:build": "forge build --sizes",
+    "forge:test": "forge test --no-match-path \"contracts/test/fork/*\"",
+    "forge:test:fork": "forge test --match-path \"contracts/test/fork/*\" -vv"
   },
   "repository": {
     "type": "git",

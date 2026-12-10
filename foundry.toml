@@ -8,9 +8,11 @@ libs = ["contracts/lib"]
 solc_version = "0.8.28"   # >= 0.8.26 required; 0.8.28 adds the `transient` keyword
 evm_version = "cancun"    # EIP-1153 TSTORE/TLOAD
 optimizer = true
-optimizer_runs = 1_000_000
+optimizer_runs = 10_000    # 1e6 exceeds EIP-170 (27.7 KB); 10k = 23.3 KB
 via_ir = true
 bytecode_hash = "none"
+# Deploy script and fork tests read the generated allowlist JSON.
+fs_permissions = [{ access = "read", path = "./contracts/script/allowlist" }]
 
 [profile.default.fuzz]
 runs = 512
