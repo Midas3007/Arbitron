@@ -125,6 +125,12 @@ const engineSchema = z.object({
   HEARTBEAT_MS: z.coerce.number().int().min(10_000).max(3_600_000).default(60_000),
   /** Same alert at most once per this many ms. */
   ALERT_COOLDOWN_MS: z.coerce.number().int().min(60_000).max(86_400_000).default(1_800_000),
+  /** Race meter (rival fills, missed gaps). Reads receipts of multi-pool txs on our pools. */
+  RACE_METER: bool.default(true),
+  /** Receipt reads per minute for the race meter (it never competes with trading beyond this). */
+  RACE_MAX_RECEIPTS_PER_MIN: z.coerce.number().int().min(1).max(3_000).default(120),
+  /** Rival fills at or above this gross USD get a missed-gap record. */
+  RACE_MISSED_MIN_USD: z.coerce.number().min(0).max(1_000_000).default(1),
   /** Head older than this many ms triggers a "data stale" alert. */
   ALERT_STALE_MS: z.coerce.number().int().min(10_000).max(3_600_000).default(60_000),
   METRICS_PORT: z.coerce.number().int().positive().default(9464),

@@ -72,8 +72,19 @@ export interface TradeMonitorOptions {
   clock?: () => number;
 }
 
+export interface Attempt {
+  block?: bigint;
+  pools: string[];
+  status: string;
+  /** Skip bucket, or revert class for an included-but-reverted trade. */
+  detail?: string;
+  at: number;
+}
+
 export class TradeMonitor implements Submitter {
   today: DayTotals;
+  /** Recent tries (newest last), for the race meter's missed-gap reasons. */
+  private readonly attempts: Attempt[] = [];
   lastEnd?: { reason: EndReason; text: string; at: number };
   readonly timing = {
     dataAgeMs: new Rolling(),
@@ -119,12 +130,31 @@ export class TradeMonitor implements Submitter {
     return `${STRATEGY_NAME[req.strategyId] ?? req.strategyId}:${req.plan.hops.map((h) => h.venue).join('-')}`;
   }
 
+  /** The most relevant recent try through any of `pools` priced on a block in [from, to]. */
+  attempt(pools: readonly string[], from: bigint, to: bigint): Attempt | undefined {
+    const want = new Set(pools.map((p) => p.toLowerCase()));
+    const rank = (a: Attempt) => (a.status === 'included' ? 3 : a.status === 'skipped' ? 1 : 2);
+    let best: Attempt | undefined;
+    for (const a of this.attempts) {
+      if (a.block === undefined || a.block < from || a.block > to) continue;
+      if (!a.pools.some((p) => want.has(p))) continue;
+      if (!best || rank(a) >= rank(best)) best = a;
+    }
+    return best;
+  }
+
+  private remember(req: ExecutionRequest, status: string, detail?: string): void {
+    this.attempts.push({ block: req.block, pools: req.plan.hops.map((h) => h.pool.toLowerCase()), status, detail, at: this.clock() });
+    if (this.attempts.length > 500) this.attempts.shift();
+  }
+
   async record(req: ExecutionRequest, out: ExecutionOutcome): Promise<void> {
     this.rollover();
     const t = this.today;
     t.tries++;
     if (out.status === 'skipped') {
       const r = classifyEnd(out.reason);
+      this.remember(req, 'skipped', r);
       t.ended[r] = (t.ended[r] ?? 0) + 1;
       this.lastEnd = { reason: r, text: out.reason, at: this.clock() };
       return;
@@ -162,6 +192,7 @@ export class TradeMonitor implements Submitter {
       tipGwei: formatGwei(a.bid.maxPriorityFeePerGas),
     };
 
+    this.remember(req, out.status, out.status === 'included' && (out.reverted || out.cancelled) ? classifyRevert(out.gasUsed, out.cancelled) : undefined);
     if (out.status === 'dry-run') {
       t.dryRuns++;
       t.dryRunNetUsd += a.netUsd;

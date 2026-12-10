@@ -103,6 +103,13 @@ export class ChainWatcher {
     (p as Pool & { lastLogIndex?: number }).lastLogIndex = FETCHED;
   }
 
+  private readonly taps: { log?: (pool: Pool, l: RawLog) => void; head?: (h: Head) => void }[] = [];
+
+  /** Observers (race meter): every first-seen head, and every first-seen log routed to a pool. */
+  tap(t: { log?: (pool: Pool, l: RawLog) => void; head?: (h: Head) => void }): void {
+    this.taps.push(t);
+  }
+
   onUpdate(cb: UpdateListener): void {
     this.listeners.push(cb);
   }
@@ -179,6 +186,7 @@ export class ChainWatcher {
     if (h.timestamp > 0n) this.headLag.push(h.receivedAt - Number(h.timestamp) * 1000);
     if (this.seenHeads.size > 4_096) this.seenHeads.clear();
     this.stats.heads++;
+    for (const t of this.taps) t.head?.(h);
     const prev = this.head;
     const knownParent = this.hashes.get(h.number - 1n);
     const reorg = (knownParent !== undefined && knownParent.toLowerCase() !== h.parentHash.toLowerCase()) || (prev !== undefined && h.number <= prev.number);
@@ -219,9 +227,11 @@ export class ChainWatcher {
     set.add(pool.meta.id);
     if (l.removed) return this.refetch([pool.meta.id]);
     this.apply(pool, l);
+    for (const t of this.taps) t.log?.(pool, l);
   }
 
-  private route(l: RawLog): Pool | undefined {
+  /** The tracked pool a log belongs to (v4: by pool id), if any. */
+  route(l: Pick<RawLog, 'address' | 'topics'>): Pool | undefined {
     const a = l.address.toLowerCase();
     if (this.o.protocols.uniswapV4 && a === this.o.protocols.uniswapV4.poolManager.toLowerCase()) {
       return l.topics[1] ? this.byV4.get(l.topics[1].toLowerCase()) : undefined;

@@ -36,7 +36,8 @@ export interface RawLog {
 }
 
 export interface LogFilter {
-  address: Address | Address[];
+  /** Omitted only for topic-wide WebSocket subscriptions (race meter); HTTP getLogs needs it. */
+  address?: Address | Address[];
   topics?: (Hex | Hex[] | null)[];
 }
 
@@ -91,6 +92,7 @@ export function parseLog(r: Record<string, unknown>, feed: string): RawLog {
 const learnedChunk = new WeakMap<PublicClient, number>();
 
 export async function getLogsChunked(client: PublicClient, f: LogFilter, from: bigint, to: bigint): Promise<Record<string, unknown>[]> {
+  if (!f.address) throw new Error('getLogsChunked needs an address filter');
   const addrs = Array.isArray(f.address) ? f.address : [f.address];
   const chunk = learnedChunk.get(client) ?? 10;
   const out: Record<string, unknown>[] = [];

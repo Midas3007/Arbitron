@@ -38,6 +38,12 @@ export interface EngineConfig {
   maxSubmitPerUpdate: number;
 }
 
+interface Sighting {
+  block: bigint;
+  stale: boolean;
+  bestNetUsd: number | undefined;
+}
+
 export interface Submitter {
   submit(req: ExecutionRequest): Promise<{ status: string; reason?: string }>;
 }
@@ -107,6 +113,45 @@ export class Engine {
   }
 
   /** Evaluates the loops through `changed` pools; returns the opportunities found (best first). */
+  /** Per pool, what the engine saw in recent blocks (for missed-gap reasons). */
+  private readonly sightings = new Map<string, Sighting[]>();
+
+  private note(c: Cycle, block: bigint, netUsd: number | undefined, stale: boolean): void {
+    for (const l of c.legs) {
+      const id = l.pool.meta.id;
+      let arr = this.sightings.get(id);
+      if (!arr) this.sightings.set(id, (arr = []));
+      let s = arr[arr.length - 1];
+      if (!s || s.block !== block) {
+        s = { block, stale: false, bestNetUsd: undefined };
+        arr.push(s);
+        if (arr.length > 32) arr.shift();
+      }
+      if (stale) s.stale = true;
+      if (netUsd !== undefined && (s.bestNetUsd === undefined || netUsd > s.bestNetUsd)) s.bestNetUsd = netUsd;
+    }
+  }
+
+  /**
+   * What the engine saw for loops through any of `poolIds` in blocks [from, to]: whether any of
+   * them was stale, the best net USD it priced (undefined = checked, no gap at spot), and whether
+   * it looked at all.
+   */
+  sight(poolIds: readonly string[], from: bigint, to: bigint): { looked: boolean; stale: boolean; bestNetUsd?: number } {
+    let looked = false;
+    let stale = false;
+    let best: number | undefined;
+    for (const id of poolIds) {
+      for (const s of this.sightings.get(id) ?? []) {
+        if (s.block < from || s.block > to) continue;
+        looked = true;
+        if (s.stale) stale = true;
+        if (s.bestNetUsd !== undefined && (best === undefined || s.bestNetUsd > best)) best = s.bestNetUsd;
+      }
+    }
+    return { looked, stale, bestNetUsd: best };
+  }
+
   evaluate(changed: Iterable<string>, head: Head): Opportunity[] {
     const idx = new Set<number>();
     for (const id of changed) for (const i of this.index.byPool.get(id) ?? []) idx.add(i);
@@ -116,11 +161,15 @@ export class Engine {
       this.stats.cyclesChecked++;
       if (!c.legs.every((l) => this.o.watcher.isFresh(l.pool))) {
         this.stats.staleSkips++;
+        this.note(c, head.number, undefined, true);
         continue;
       }
       let rate = 1;
       for (const l of c.legs) rate *= spotRate(l.pool, l.zeroForOne);
-      if (!(rate > 1)) continue;
+      if (!(rate > 1)) {
+        this.note(c, head.number, undefined, false);
+        continue;
+      }
       this.stats.screened++;
       const opp = this.price(c, head);
       if (opp) opps.push(opp);
@@ -159,6 +208,7 @@ export class Engine {
       pickedAt,
       dataAgeMs: opp.dataAgeMs,
       expectedProfit: opp.expectedProfit,
+      block: opp.block,
       route: opp.cycle.legs.map((l) => `${this.sym(l.tokenIn)}-[${l.pool.meta.kind}]->${this.sym(l.tokenOut)}`).join(' '),
       amountUsd: opp.amountUsd,
     };
@@ -215,12 +265,16 @@ export class Engine {
       }
     }
     this.stats.sized++;
-    if (!r) return null;
+    if (!r) {
+      this.note(c, head.number, undefined, false);
+      return null;
+    }
     const amountUsd = (Number(r.amountIn) / unit) * px;
     const profitUsd = (Number(r.profit) / unit) * px;
     const gas = this.o.cfg.gasBase + this.o.cfg.gasPerHop * c.legs.length;
     const gasUsd = ((gas * Number(head.baseFeePerGas)) / 1e18) * ethUsd;
     const netUsd = profitUsd - gasUsd;
+    this.note(c, head.number, netUsd, false);
     if (netUsd > this.stats.bestNetUsd) this.stats.bestNetUsd = netUsd;
     if (netUsd < this.o.cfg.minProfitUsd) {
       this.stats.belowMin++;

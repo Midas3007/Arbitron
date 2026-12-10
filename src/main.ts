@@ -28,6 +28,7 @@ import { SignerClient } from './signer/client.js';
 import { EthCallSimulator } from './sim/simulator.js';
 import { Alerter, redact, startHeartbeat } from './monitoring/alerts.js';
 import { TradeLedger } from './monitoring/ledger.js';
+import { RaceMeter } from './monitoring/raceMeter.js';
 import { formatDaily } from './monitoring/summary.js';
 import { TradeMonitor } from './monitoring/tradeMonitor.js';
 import { createLogger, type Logger } from './utils/logger.js';
@@ -143,6 +144,8 @@ async function startChain(key: ChainKey, env: EngineEnv, log: Logger, alerter: A
   // Every try passes through the monitor: outcome counts, ledger, timing medians, daily totals.
   const ledgerDir = env.LEDGER_DIR ?? (env.CB_STATE_DIR ? `${env.CB_STATE_DIR}/ledger` : undefined);
   let walletEth: number | undefined;
+  let race: RaceMeter | undefined;
+  const stopExtra: (() => void)[] = [];
   const monitor = new TradeMonitor({
     chain: key,
     inner: submitter,
@@ -152,7 +155,10 @@ async function startChain(key: ChainKey, env: EngineEnv, log: Logger, alerter: A
     ledger: ledgerDir ? new TradeLedger(ledgerDir, (e) => clog.warn({ err: e.message }, 'ledger write failed')) : undefined,
     logger: clog,
     headLagMs: () => watcher.headLagMs(),
-    onDayEnd: (d) => alerter.send(`daily:${key}:${d.day}`, 'info', formatDaily(key, mode, d, { walletEth }), { force: true }),
+    onDayEnd: (d) => {
+      alerter.send(`daily:${key}:${d.day}`, 'info', formatDaily(key, mode, d, { walletEth, race: race?.summary() }), { force: true });
+      race?.rollover();
+    },
   });
 
   const engine = new Engine({
@@ -176,6 +182,42 @@ async function startChain(key: ChainKey, env: EngineEnv, log: Logger, alerter: A
       maxSubmitPerUpdate: env.MAX_IN_FLIGHT,
     },
   });
+  if (env.RACE_METER) {
+    race = new RaceMeter({
+      chain: key,
+      client,
+      route: (l) => watcher.route(l),
+      poolManager: protocols.uniswapV4?.poolManager,
+      tokens,
+      price: (t) => prices.get(t),
+      nativeUsd: () => prices.get(cfg.wrappedNative),
+      ourWallets: rt.executionWallet ? [rt.executionWallet] : [],
+      minProfitUsd: env.MIN_PROFIT_USD,
+      missedMinUsd: env.RACE_MISSED_MIN_USD,
+      maxReceiptsPerMin: env.RACE_MAX_RECEIPTS_PER_MIN,
+      dir: ledgerDir,
+      logger: clog,
+      sight: (ids, from, to) => engine.sight(ids, from, to),
+      attempt: (pools, from, to) => monitor.attempt(pools, from, to),
+    });
+    const r = race;
+    watcher.tap({ log: (pool, l) => r.onLog(pool, l), head: (h) => r.onHead(h) });
+    // Chain-wide swap stream on its own socket (one subscription, pushed by the node, no polling).
+    // Without a WebSocket URL the meter falls back to receipts of txs touching 2+ of our pools.
+    if (rt.wsUrls[0]) {
+      r.attachSwapStream();
+      const swaps = new WsFeed({
+        url: rt.wsUrls[0],
+        label: 'race-swaps',
+        logger: clog,
+        staleMs: 60_000,
+        handlers: { onHead: () => undefined, onLog: (l) => r.onSwapLog(l), onConnected: () => undefined, onDisconnected: () => undefined },
+      });
+      swaps.setFilters([RaceMeter.swapFilter()]);
+      swaps.start();
+      stopExtra.push(() => swaps.stop());
+    }
+  }
   engine.start();
   watcher.start();
 
@@ -233,6 +275,7 @@ async function startChain(key: ChainKey, env: EngineEnv, log: Logger, alerter: A
         walletEth: walletEth === undefined ? undefined : Math.round(walletEth * 1e5) / 1e5,
         halted: halt ?? undefined,
         ...monitor.statusFields(),
+        ...(race?.statusFields() ?? {}),
         watcher: watcher.stats,
         engine: engine.stats,
       },
@@ -248,6 +291,7 @@ async function startChain(key: ChainKey, env: EngineEnv, log: Logger, alerter: A
     healthy: () => Number.isFinite(watcher.headAgeMs()) && watcher.headAgeMs() < env.ALERT_STALE_MS,
     stop: () => {
       for (const t of timers) clearInterval(t);
+      for (const f of stopExtra) f();
       watcher.stop();
     },
   };

@@ -103,6 +103,8 @@ export interface ExecutionRequest {
   route?: string;
   /** Trade size in USD at pick time. */
   amountUsd?: number;
+  /** Block whose state the opportunity was priced on. */
+  block?: bigint;
 }
 
 /** Field notes §4: where the milliseconds go, per trade. */
