@@ -36,6 +36,7 @@ export const AERO_FACTORY_ABI = parseAbi([
   'function getPool(address,address,bool) view returns (address)',
   'function getFee(address,bool) view returns (uint256)',
 ]);
+export const AERO_POOL_ABI = parseAbi(['function metadata() view returns (uint256 dec0, uint256 dec1, uint256 r0, uint256 r1, bool st, address t0, address t1)']);
 export const SLIP_FACTORY_ABI = parseAbi(['function getPool(address,address,int24) view returns (address)']);
 export const STATE_VIEW_ABI = parseAbi([
   'function getSlot0(bytes32) view returns (uint160 sqrtPriceX96, int24 tick, uint24 protocolFee, uint24 lpFee)',
@@ -178,7 +179,12 @@ export async function discoverPools(r: Reader, p: ChainProtocols, tokens: readon
       const [t0, t1] = sortTokens(tokens[i]!, tokens[j]!);
       if (p.aerodromeV2) {
         const f = p.aerodromeV2.poolFactory;
-        factoryCalls.push({ call: { address: f, abi: AERO_FACTORY_ABI, functionName: 'getPool', args: [t0, t1, false] }, build: (pool) => ({ kind: 'aeroV2', address: pool, token0: t0, token1: t1, venueKey: f, hopData: hopData.aerodrome(false), feeTier: 0 }) });
+        for (const stable of [false, true]) {
+          factoryCalls.push({
+            call: { address: f, abi: AERO_FACTORY_ABI, functionName: 'getPool', args: [t0, t1, stable] },
+            build: (pool) => ({ kind: 'aeroV2', address: pool, token0: t0, token1: t1, venueKey: f, hopData: hopData.aerodrome(stable), feeTier: 0, ...(stable ? { stable: true } : {}) }),
+          });
+        }
       }
       for (const f of p.slipstream?.factories ?? []) {
         for (const ts of p.slipstream!.tickSpacings) {
@@ -226,8 +232,9 @@ export async function fetchStates(r: Reader, p: ChainProtocols, pools: readonly 
     idx.push(calls.length);
     if (m.kind === 'uniV2') calls.push({ address: m.address, abi: V2_ABI, functionName: 'getReserves' });
     else if (m.kind === 'aeroV2') {
-      calls.push({ address: m.address, abi: V2_ABI, functionName: 'getReserves' });
-      calls.push({ address: m.venueKey, abi: AERO_FACTORY_ABI, functionName: 'getFee', args: [m.address, false] });
+      // stable pools: metadata() gives the token decimals the curve needs along with the reserves
+      calls.push(m.stable ? { address: m.address, abi: AERO_POOL_ABI, functionName: 'metadata' } : { address: m.address, abi: V2_ABI, functionName: 'getReserves' });
+      calls.push({ address: m.venueKey, abi: AERO_FACTORY_ABI, functionName: 'getFee', args: [m.address, !!m.stable] });
     } else if (m.kind === 'uniV4') {
       calls.push({ address: sv!, abi: STATE_VIEW_ABI, functionName: 'getSlot0', args: [m.v4!.poolId] });
       calls.push({ address: sv!, abi: STATE_VIEW_ABI, functionName: 'getLiquidity', args: [m.v4!.poolId] });
@@ -247,12 +254,17 @@ export async function fetchStates(r: Reader, p: ChainProtocols, pools: readonly 
     const b = h[i + 1];
     if (!a.ok) return out.set(m.id, null);
     if (m.kind === 'uniV2' || m.kind === 'aeroV2') {
-      const [r0, r1] = a.v as [bigint, bigint];
       let fee = BigInt(m.feeTier);
       if (m.kind === 'aeroV2') {
         if (!b?.ok) return out.set(m.id, null);
         fee = b.v as bigint;
       }
+      if (m.stable) {
+        const [dec0, dec1, r0, r1, st] = a.v as [bigint, bigint, bigint, bigint, boolean];
+        if (!st) return out.set(m.id, null);
+        return out.set(m.id, { type: 'v2', reserve0: r0, reserve1: r1, fee, stable: { dec0, dec1 } });
+      }
+      const [r0, r1] = a.v as [bigint, bigint];
       return out.set(m.id, { type: 'v2', reserve0: r0, reserve1: r1, fee });
     }
     if (!b?.ok) return out.set(m.id, null);

@@ -6,7 +6,7 @@
  */
 import type { Address, Hex } from 'viem';
 import { hopData, VENUE, type V4PoolKey } from '../core/planCodec.js';
-import { aerodromeVolatileOut, v2AmountOut } from './math/v2math.js';
+import { aerodromeStableOut, aerodromeStableSpot, aerodromeVolatileOut, v2AmountOut } from './math/v2math.js';
 import { swapExactIn, v4SwapFee, type ConcentratedState } from './math/v3math.js';
 
 export type PoolKind = 'uniV2' | 'aeroV2' | 'uniV3' | 'pancakeV3' | 'slipstream' | 'uniV4';
@@ -26,6 +26,8 @@ export interface PoolMeta {
   venue: number;
   venueKey: Address;
   hopData: Hex;
+  /** Aerodrome only: a stable (x^3y + xy^3) pool rather than a volatile one. */
+  stable?: boolean;
   /** Fee tier (pips) for V3-likes and v4, bps for V2; informational. */
   feeTier: number;
   tickSpacing?: number;
@@ -38,6 +40,8 @@ export interface V2State {
   reserve1: bigint;
   /** Uniswap V2: fee bps. Aerodrome: factory.getFee() units (denominator 10_000). */
   fee: bigint;
+  /** Aerodrome stable pools only: 10**decimals of token0 / token1 (curve x^3y + xy^3). */
+  stable?: { dec0: bigint; dec1: bigint };
 }
 
 export interface ClState extends ConcentratedState {
@@ -73,6 +77,7 @@ export function amountOut(pool: Pool, zeroForOne: boolean, amountIn: bigint): bi
   const s = pool.state;
   if (!s) return null;
   if (s.type === 'v2') {
+    if (s.stable) return aerodromeStableOut(amountIn, zeroForOne, s.reserve0, s.reserve1, s.stable.dec0, s.stable.dec1, s.fee);
     const [rin, rout] = zeroForOne ? [s.reserve0, s.reserve1] : [s.reserve1, s.reserve0];
     return pool.meta.kind === 'aeroV2' ? aerodromeVolatileOut(amountIn, rin, rout, s.fee) : v2AmountOut(amountIn, rin, rout, s.fee);
   }
@@ -87,8 +92,9 @@ export function spotRate(pool: Pool, zeroForOne: boolean): number {
   if (!s) return 0;
   if (s.type === 'v2') {
     if (s.reserve0 === 0n || s.reserve1 === 0n) return 0;
-    const r = Number(s.reserve1) / Number(s.reserve0);
     const keep = 1 - Number(s.fee) / 10_000;
+    if (s.stable) return aerodromeStableSpot(zeroForOne, s.reserve0, s.reserve1, s.stable.dec0, s.stable.dec1) * keep;
+    const r = Number(s.reserve1) / Number(s.reserve0);
     return (zeroForOne ? r : 1 / r) * keep;
   }
   if (s.liquidity === 0n) return 0;
