@@ -1,0 +1,252 @@
+/**
+ * Opportunity engine: re-prices the loops through pools that just changed, sizes the ones that
+ * pay, and hands the best (non-overlapping) ones to the broadcaster.
+ *
+ *   net = output - input - gas (L2 execution; L1 data fee is ~0 on Base, and the broadcaster
+ *         re-checks everything with a real simulation, the L1 fee and the bid before sending)
+ *
+ * Hard rejections here: stale or dirty pools, no price for the start token, size below $1,
+ * state that can't answer (ticks not loaded), net below MIN_PROFIT_USD, implausible profit
+ * (poisoned pool), no free flash source big enough.
+ */
+import { keccak256, toHex, type Address } from 'viem';
+import type { ChainConfig, TokenInfo } from '../config/types.js';
+import type { ExecutionRequest } from '../core/txBroadcaster.js';
+import type { Plan, Hop } from '../core/planCodec.js';
+import type { Logger } from '../utils/logger.js';
+import type { ChainWatcher } from '../watcher/chainWatcher.js';
+import type { Head } from '../watcher/feeds.js';
+import type { PriceBook } from '../watcher/universe.js';
+import { spotRate } from '../venues/pools.js';
+import { enumerateCycles, type Cycle, type CycleIndex } from './cycles.js';
+import type { FlashBook } from './flash.js';
+import { sizeCycle } from './sizing.js';
+
+export interface EngineConfig {
+  minProfitUsd: number;
+  maxTradeUsd: number;
+  crossDex: boolean;
+  triangular: boolean;
+  maxCycles: number;
+  deadlineSec: number;
+  /** Rough gas for screening (the broadcaster uses measured gas): base + per hop. */
+  gasBase: number;
+  gasPerHop: number;
+  /** Profit above this many bps of the trade size is treated as a poisoned/broken pool. */
+  sanityMaxProfitBps: number;
+  /** Submit at most this many non-overlapping trades per update. */
+  maxSubmitPerUpdate: number;
+}
+
+export interface Submitter {
+  submit(req: ExecutionRequest): Promise<{ status: string; reason?: string }>;
+}
+
+export interface Opportunity {
+  cycle: Cycle;
+  plan: Plan;
+  amountUsd: number;
+  profitUsd: number;
+  gasUsd: number;
+  netUsd: number;
+  block: bigint;
+  dataAgeMs: number;
+  /** Exact predicted profit in flash-token units at the state we hold. */
+  expectedProfit: bigint;
+}
+
+export interface EngineStats {
+  updates: number;
+  cyclesChecked: number;
+  staleSkips: number;
+  screened: number;
+  sized: number;
+  belowMin: number;
+  insane: number;
+  noFlash: number;
+  noPrice: number;
+  opportunities: number;
+  submitted: number;
+  lastEvalMs: number;
+  bestNetUsd: number;
+}
+
+export interface EngineOptions {
+  chain: ChainConfig;
+  watcher: ChainWatcher;
+  prices: PriceBook;
+  tokens: readonly TokenInfo[];
+  flash: FlashBook;
+  submitter: Submitter;
+  logger: Logger;
+  cfg: EngineConfig;
+  clock?: () => number;
+}
+
+export class Engine {
+  index: CycleIndex;
+  readonly stats: EngineStats = { updates: 0, cyclesChecked: 0, staleSkips: 0, screened: 0, sized: 0, belowMin: 0, insane: 0, noFlash: 0, noPrice: 0, opportunities: 0, submitted: 0, lastEvalMs: 0, bestNetUsd: 0 };
+  private readonly tok: Map<string, TokenInfo>;
+  private readonly submitted = new Set<string>();
+
+  constructor(private readonly o: EngineOptions) {
+    this.tok = new Map(o.tokens.map((t) => [t.address.toLowerCase(), t]));
+    const starts = o.tokens.filter((t) => t.hub).map((t) => t.address);
+    this.index = enumerateCycles([...o.watcher.pools.values()], starts, { crossDex: o.cfg.crossDex, triangular: o.cfg.triangular, maxCycles: o.cfg.maxCycles });
+    o.logger.info({ cycles: this.index.cycles.length, pools: o.watcher.pools.size, starts: starts.length }, 'route index built');
+  }
+
+  private now(): number {
+    return (this.o.clock ?? Date.now)();
+  }
+
+  start(): void {
+    this.o.watcher.onUpdate((changed, head) => this.onUpdate(changed, head));
+  }
+
+  /** Evaluates the loops through `changed` pools; returns the opportunities found (best first). */
+  evaluate(changed: Iterable<string>, head: Head): Opportunity[] {
+    const idx = new Set<number>();
+    for (const id of changed) for (const i of this.index.byPool.get(id) ?? []) idx.add(i);
+    const opps: Opportunity[] = [];
+    for (const i of idx) {
+      const c = this.index.cycles[i]!;
+      this.stats.cyclesChecked++;
+      if (!c.legs.every((l) => this.o.watcher.isFresh(l.pool))) {
+        this.stats.staleSkips++;
+        continue;
+      }
+      let rate = 1;
+      for (const l of c.legs) rate *= spotRate(l.pool, l.zeroForOne);
+      if (!(rate > 1)) continue;
+      this.stats.screened++;
+      const opp = this.price(c, head);
+      if (opp) opps.push(opp);
+    }
+    return opps.sort((a, b) => b.netUsd - a.netUsd);
+  }
+
+  private onUpdate(changed: ReadonlySet<string>, head: Head | undefined): void {
+    if (!head || changed.size === 0) return;
+    this.stats.updates++;
+    const t0 = this.now();
+    const opps = this.evaluate(changed, head);
+    this.stats.lastEvalMs = this.now() - t0;
+    const used = new Set<string>();
+    let sent = 0;
+    for (const opp of opps) {
+      if (sent >= this.o.cfg.maxSubmitPerUpdate) break;
+      const pools = opp.cycle.legs.map((l) => l.pool.meta.id);
+      if (pools.some((p) => used.has(p))) continue;
+      const key = `${opp.cycle.key}@${opp.block}`;
+      if (this.submitted.has(key)) continue;
+      this.submitted.add(key);
+      if (this.submitted.size > 10_000) this.submitted.clear();
+      for (const p of pools) used.add(p);
+      sent++;
+      this.stats.submitted++;
+      this.submit(opp, t0);
+    }
+  }
+
+  private submit(opp: Opportunity, pickedAt: number): void {
+    const req: ExecutionRequest = {
+      id: `${this.o.chain.key}:${opp.block}:${keccak256(toHex(opp.cycle.key)).slice(2, 10)}`,
+      strategyId: opp.cycle.strategyId,
+      plan: opp.plan,
+      pickedAt,
+      dataAgeMs: opp.dataAgeMs,
+      expectedProfit: opp.expectedProfit,
+    };
+    this.o.logger.info(
+      {
+        chain: this.o.chain.key,
+        id: req.id,
+        route: opp.cycle.legs.map((l) => `${this.sym(l.tokenIn)}-[${l.pool.meta.kind}]->${this.sym(l.tokenOut)}`).join(' '),
+        sizeUsd: round(opp.amountUsd),
+        grossUsd: round(opp.profitUsd),
+        gasUsd: round(opp.gasUsd),
+        netUsd: round(opp.netUsd),
+        dataAgeMs: opp.dataAgeMs,
+      },
+      'opportunity',
+    );
+    this.o.submitter.submit(req).then(
+      (r) => this.o.logger.debug({ id: req.id, status: r.status, reason: r.reason }, 'broadcaster result'),
+      (e) => this.o.logger.error({ id: req.id, err: (e as Error).message }, 'broadcaster threw'),
+    );
+  }
+
+  private sym(a: Address): string {
+    return this.tok.get(a.toLowerCase())?.symbol ?? a.slice(0, 8);
+  }
+
+  private price(c: Cycle, head: Head): Opportunity | null {
+    const t = this.tok.get(c.start.toLowerCase());
+    const px = this.o.prices.get(c.start);
+    const ethUsd = this.o.prices.get(this.o.chain.wrappedNative);
+    if (!t || px === undefined || ethUsd === undefined) {
+      this.stats.noPrice++;
+      return null;
+    }
+    const unit = 10 ** t.decimals;
+    const lo = BigInt(Math.ceil((1 / px) * unit));
+    let hi = BigInt(Math.floor((Math.min(this.o.cfg.maxTradeUsd, t.maxTradeUsd) / px) * unit));
+    const avail = this.o.flash.maxAvailable(c.start);
+    const cap = (avail * 99n) / 100n;
+    if (cap < hi) hi = cap;
+    if (hi <= lo) {
+      this.stats.noFlash++;
+      return null;
+    }
+    const r = sizeCycle(c, lo, hi);
+    this.stats.sized++;
+    if (!r) return null;
+    const amountUsd = (Number(r.amountIn) / unit) * px;
+    const profitUsd = (Number(r.profit) / unit) * px;
+    const gas = this.o.cfg.gasBase + this.o.cfg.gasPerHop * c.legs.length;
+    const gasUsd = ((gas * Number(head.baseFeePerGas)) / 1e18) * ethUsd;
+    const netUsd = profitUsd - gasUsd;
+    if (netUsd > this.stats.bestNetUsd) this.stats.bestNetUsd = netUsd;
+    if (netUsd < this.o.cfg.minProfitUsd) {
+      this.stats.belowMin++;
+      return null;
+    }
+    if (amountUsd > 0 && (profitUsd / amountUsd) * 10_000 > this.o.cfg.sanityMaxProfitBps) {
+      this.stats.insane++;
+      this.o.logger.warn({ route: c.key, amountUsd: round(amountUsd), profitUsd: round(profitUsd) }, 'implausible profit; pool treated as poisoned');
+      return null;
+    }
+    const flash = this.o.flash.choose(c.start, r.amountIn, c.legs);
+    if (!flash) {
+      this.stats.noFlash++;
+      return null;
+    }
+    const hops: Hop[] = c.legs.map((l) => ({
+      venue: l.pool.meta.venue,
+      venueKey: l.pool.meta.venueKey,
+      pool: l.pool.meta.address,
+      tokenIn: l.tokenIn,
+      tokenOut: l.tokenOut,
+      minOut: 0n, // the on-chain minProfit check after repayment is the guard
+      data: l.pool.meta.hopData,
+    }));
+    const plan: Plan = {
+      flashSource: flash.flashSource,
+      flashNative: flash.flashNative,
+      flashToken: c.start,
+      flashAmount: r.amountIn,
+      minProfit: 1n, // raised by the broadcaster to cover gas
+      deadline: BigInt(Math.floor(this.now() / 1000) + this.o.cfg.deadlineSec),
+      hops,
+      extra: '0x',
+      checks: [], // attached by the broadcaster from slot0
+    };
+    let newest = 0;
+    for (const l of c.legs) newest = Math.max(newest, l.pool.updatedAtMs);
+    this.stats.opportunities++;
+    return { cycle: c, plan, amountUsd, profitUsd, gasUsd, netUsd, block: head.number, dataAgeMs: this.now() - newest, expectedProfit: r.profit };
+  }
+}
+
+const round = (x: number) => Math.round(x * 100) / 100;

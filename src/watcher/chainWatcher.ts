@@ -1,0 +1,414 @@
+/**
+ * Keeps every tracked pool's state current, block by block.
+ *
+ *  - Swap / Sync events carry the new price, liquidity and tick (or reserves), so they are applied
+ *    straight away: no extra RPC round trip before the engine can react.
+ *  - Liquidity changes (Mint/Burn, v4 ModifyLiquidity), removed (re-orged) logs, a price that walks
+ *    to the edge of the loaded tick words, and parent-hash mismatches mark the pool dirty and trigger
+ *    a full re-read through Multicall3. Dirty pools are not traded.
+ *  - Every reconcileMs the whole universe is re-read; disagreements with the event-applied state are
+ *    counted and logged (they should be zero).
+ *  - On (re)connect of a feed, logs since the last head are back-filled with eth_getLogs.
+ *
+ * Freshness gate: the engine only trades pools that are not dirty while the head is younger than
+ * maxHeadAgeMs.
+ */
+import { keccak256, toHex, type Address, type Hex, type PublicClient } from 'viem';
+import type { ChainConfig, ChainProtocols } from '../config/types.js';
+import type { Logger } from '../utils/logger.js';
+import { compress } from '../venues/math/v3math.js';
+import type { ClState, Pool, PoolState } from '../venues/pools.js';
+import { getLogsChunked, parseLog, type Feed, type FeedHandlers, type Head, type LogFilter, type RawLog } from './feeds.js';
+import { fetchStates } from './stateReader.js';
+
+const sig = (s: string): Hex => keccak256(toHex(s));
+export const TOPIC = {
+  UNIV2_SYNC: sig('Sync(uint112,uint112)'),
+  AERO_SYNC: sig('Sync(uint256,uint256)'),
+  V3_SWAP: sig('Swap(address,address,int256,int256,uint160,uint128,int24)'),
+  PCS_SWAP: sig('Swap(address,address,int256,int256,uint160,uint128,int24,uint128,uint128)'),
+  V4_SWAP: sig('Swap(bytes32,address,int128,int128,uint160,uint128,int24,uint24)'),
+  V4_MODIFY: sig('ModifyLiquidity(bytes32,address,int24,int24,int256,bytes32)'),
+} as const;
+
+const word = (data: Hex, i: number): bigint => BigInt(`0x${data.slice(2 + 64 * i, 2 + 64 * (i + 1)) || '0'}`);
+const FETCHED = Number.MAX_SAFE_INTEGER;
+
+export interface WatcherStats {
+  heads: number;
+  logs: number;
+  dupLogs: number;
+  applied: number;
+  refetches: number;
+  reorgs: number;
+  backfills: number;
+  reconciles: number;
+  reconcileMismatches: number;
+  feedsUp: number;
+}
+
+export interface ChainWatcherOptions {
+  chain: ChainConfig;
+  client: PublicClient;
+  protocols: ChainProtocols;
+  pools: Pool[];
+  /** Builds the feeds; receives the watcher's handlers. */
+  makeFeeds: (h: FeedHandlers) => Feed[];
+  logger: Logger;
+  windowWords: number;
+  reconcileMs: number;
+  /** Back-fill at most this many blocks with eth_getLogs; beyond that, re-read everything. */
+  maxBackfillBlocks?: bigint;
+  /** Multicall chunking/retry overrides. */
+  reader?: { chunkSize?: number; concurrency?: number; retries?: number };
+  clock?: () => number;
+}
+
+type UpdateListener = (changed: ReadonlySet<string>, head: Head | undefined) => void;
+
+export class ChainWatcher {
+  readonly pools = new Map<string, Pool>();
+  head?: Head;
+  readonly stats: WatcherStats = { heads: 0, logs: 0, dupLogs: 0, applied: 0, refetches: 0, reorgs: 0, backfills: 0, reconciles: 0, reconcileMismatches: 0, feedsUp: 0 };
+
+  private readonly byAddr = new Map<string, Pool>();
+  private readonly byV4 = new Map<string, Pool>();
+  private readonly hashes = new Map<bigint, Hex>();
+  private readonly touched = new Map<bigint, Set<string>>();
+  private readonly seenLogs = new Set<string>();
+  private readonly seenHeads = new Set<string>();
+  private readonly listeners: UpdateListener[] = [];
+  private changed = new Set<string>();
+  private flushPending = false;
+  private readonly refetchQueue = new Set<string>();
+  private refetching = false;
+  private feeds: Feed[] = [];
+  private readonly upFeeds = new Set<string>();
+  private reconcileTimer?: NodeJS.Timeout;
+  private stopped = false;
+
+  constructor(private readonly o: ChainWatcherOptions) {
+    for (const p of o.pools) this.addPool(p);
+  }
+
+  private now(): number {
+    return (this.o.clock ?? Date.now)();
+  }
+
+  private addPool(p: Pool): void {
+    this.pools.set(p.meta.id, p);
+    if (p.meta.v4) this.byV4.set(p.meta.v4.poolId.toLowerCase(), p);
+    else this.byAddr.set(p.meta.address.toLowerCase(), p);
+    (p as Pool & { lastLogIndex?: number }).lastLogIndex = FETCHED;
+  }
+
+  onUpdate(cb: UpdateListener): void {
+    this.listeners.push(cb);
+  }
+
+  filters(): LogFilter[] {
+    const out: LogFilter[] = [];
+    const addrs = [...this.byAddr.values()].map((p) => p.meta.address);
+    if (addrs.length) out.push({ address: addrs });
+    const ids = [...this.byV4.values()].map((p) => p.meta.v4!.poolId);
+    if (ids.length && this.o.protocols.uniswapV4) {
+      out.push({ address: this.o.protocols.uniswapV4.poolManager, topics: [[TOPIC.V4_SWAP, TOPIC.V4_MODIFY], ids] });
+    }
+    return out;
+  }
+
+  start(): void {
+    this.stopped = false;
+    const handlers: FeedHandlers = {
+      onHead: (h) => this.onHead(h),
+      onLog: (l) => this.onLog(l),
+      onConnected: (f) => {
+        this.upFeeds.add(f);
+        this.stats.feedsUp = this.upFeeds.size;
+        void this.backfill(f);
+      },
+      onDisconnected: (f, reason) => {
+        this.upFeeds.delete(f);
+        this.stats.feedsUp = this.upFeeds.size;
+        this.o.logger.warn({ feed: f, reason }, 'feed down');
+      },
+    };
+    this.feeds = this.o.makeFeeds(handlers);
+    const f = this.filters();
+    for (const feed of this.feeds) {
+      feed.setFilters(f);
+      feed.start();
+    }
+    if (this.o.reconcileMs > 0) {
+      this.reconcileTimer = setInterval(() => void this.reconcile(), this.o.reconcileMs);
+      this.reconcileTimer.unref?.();
+    }
+  }
+
+  stop(): void {
+    this.stopped = true;
+    clearInterval(this.reconcileTimer);
+    for (const f of this.feeds) f.stop();
+  }
+
+  headAgeMs(): number {
+    return this.head ? this.now() - this.head.receivedAt : Number.POSITIVE_INFINITY;
+  }
+
+  isFresh(p: Pool): boolean {
+    return !p.dirty && p.state !== null && this.headAgeMs() <= this.o.chain.maxHeadAgeMs;
+  }
+
+  // ------------------------------------------------------------------ heads
+
+  onHead(h: Head): void {
+    const key = h.hash.toLowerCase();
+    if (this.seenHeads.has(key)) return;
+    this.seenHeads.add(key);
+    if (this.seenHeads.size > 4_096) this.seenHeads.clear();
+    this.stats.heads++;
+    const prev = this.head;
+    const knownParent = this.hashes.get(h.number - 1n);
+    const reorg = (knownParent !== undefined && knownParent.toLowerCase() !== h.parentHash.toLowerCase()) || (prev !== undefined && h.number <= prev.number);
+    if (reorg) {
+      this.stats.reorgs++;
+      const ids = new Set<string>();
+      const from = h.number - BigInt(this.o.chain.reorgSafetyDepth);
+      for (const [b, set] of this.touched) if (b >= from) for (const id of set) ids.add(id);
+      for (const b of [...this.hashes.keys()]) if (b >= h.number) this.hashes.delete(b);
+      this.o.logger.warn({ at: h.number, pools: ids.size }, 'reorg detected; re-reading touched pools');
+      this.head = h; // re-read at the new head, not the orphaned one
+      this.refetch(ids);
+    }
+    if (!prev || h.number >= prev.number || reorg) this.head = h;
+    this.hashes.set(h.number, h.hash);
+    const floor = h.number - BigInt(this.o.chain.reorgSafetyDepth);
+    for (const b of this.hashes.keys()) if (b < floor) this.hashes.delete(b);
+    for (const b of this.touched.keys()) if (b < floor) this.touched.delete(b);
+    if (prev && h.number > prev.number + 1n && this.upFeeds.size === 0) void this.backfill('gap');
+    this.scheduleFlush();
+  }
+
+  // ------------------------------------------------------------------ logs
+
+  onLog(l: RawLog): void {
+    const key = `${l.blockHash.toLowerCase()}:${l.logIndex}:${l.removed ? 1 : 0}`;
+    if (this.seenLogs.has(key)) {
+      this.stats.dupLogs++;
+      return;
+    }
+    this.seenLogs.add(key);
+    if (this.seenLogs.size > 50_000) this.seenLogs.clear();
+    this.stats.logs++;
+    const pool = this.route(l);
+    if (!pool) return;
+    let set = this.touched.get(l.blockNumber);
+    if (!set) this.touched.set(l.blockNumber, (set = new Set()));
+    set.add(pool.meta.id);
+    if (l.removed) return this.refetch([pool.meta.id]);
+    this.apply(pool, l);
+  }
+
+  private route(l: RawLog): Pool | undefined {
+    const a = l.address.toLowerCase();
+    if (this.o.protocols.uniswapV4 && a === this.o.protocols.uniswapV4.poolManager.toLowerCase()) {
+      return l.topics[1] ? this.byV4.get(l.topics[1].toLowerCase()) : undefined;
+    }
+    return this.byAddr.get(a);
+  }
+
+  private apply(pool: Pool, l: RawLog): void {
+    const p = pool as Pool & { lastLogIndex: number };
+    if (l.blockNumber < p.block || (l.blockNumber === p.block && l.logIndex <= p.lastLogIndex)) return; // already reflected
+    const t0 = l.topics[0]?.toLowerCase();
+    const s = p.state;
+    let next: PoolState | null = null;
+    let needsRefetch = false;
+    switch (p.meta.kind) {
+      case 'uniV2':
+      case 'aeroV2': {
+        const want = p.meta.kind === 'uniV2' ? TOPIC.UNIV2_SYNC : TOPIC.AERO_SYNC;
+        if (t0 !== want.toLowerCase()) return; // Swap/Mint/Burn are followed by Sync in the same tx
+        if (s?.type !== 'v2') return this.refetch([p.meta.id]);
+        next = { ...s, reserve0: word(l.data, 0), reserve1: word(l.data, 1) };
+        break;
+      }
+      case 'uniV3':
+      case 'slipstream':
+      case 'pancakeV3': {
+        const swapTopic = p.meta.kind === 'pancakeV3' ? TOPIC.PCS_SWAP : TOPIC.V3_SWAP;
+        if (t0 === swapTopic.toLowerCase() && s?.type === 'cl') {
+          next = this.withSwap(s, word(l.data, 2), word(l.data, 3), word(l.data, 4));
+          needsRefetch = this.nearWindowEdge(next as ClState);
+        } else needsRefetch = true; // Mint / Burn / anything else: re-read ticks
+        break;
+      }
+      case 'uniV4': {
+        if (t0 === TOPIC.V4_SWAP.toLowerCase() && s?.type === 'cl') {
+          next = this.withSwap(s, word(l.data, 2), word(l.data, 3), word(l.data, 4));
+          needsRefetch = this.nearWindowEdge(next as ClState);
+        } else needsRefetch = true;
+        break;
+      }
+    }
+    if (next) {
+      p.state = next;
+      p.block = l.blockNumber;
+      p.lastLogIndex = l.logIndex;
+      p.updatedAtMs = this.now();
+      this.stats.applied++;
+      this.changed.add(p.meta.id);
+      this.scheduleFlush();
+    }
+    if (needsRefetch) this.refetch([p.meta.id]);
+  }
+
+  private withSwap(s: ClState, sqrt: bigint, liq: bigint, tickWord: bigint): ClState {
+    return { ...s, sqrtPriceX96: sqrt, liquidity: liq, tick: Number(BigInt.asIntN(256, tickWord)) };
+  }
+
+  private nearWindowEdge(s: ClState): boolean {
+    const w = compress(s.tick, s.tickSpacing) >> 8;
+    return w <= s.wordLo || w >= s.wordHi;
+  }
+
+  // ------------------------------------------------------------------ re-reads
+
+  refetch(ids: Iterable<string>): void {
+    for (const id of ids) {
+      const p = this.pools.get(id);
+      if (!p) continue;
+      p.dirty = true;
+      this.refetchQueue.add(id);
+      this.changed.add(id);
+    }
+    if (!this.refetching) void this.runRefetch();
+  }
+
+  private async runRefetch(): Promise<void> {
+    if (this.refetching || this.stopped) return;
+    this.refetching = true;
+    try {
+      while (this.refetchQueue.size > 0 && !this.stopped) {
+        const ids = [...this.refetchQueue];
+        this.refetchQueue.clear();
+        const at = this.head?.number ?? (await this.o.client.getBlockNumber());
+        const pools = ids.map((id) => this.pools.get(id)!).filter(Boolean);
+        this.stats.refetches += pools.length;
+        let states: Map<string, PoolState | null>;
+        try {
+          states = await fetchStates({ client: this.o.client, ...this.o.reader }, this.o.protocols, pools.map((p) => p.meta), at, this.o.windowWords);
+        } catch (e) {
+          this.o.logger.warn({ err: (e as Error).message.split('\n')[0], pools: ids.length }, 're-read failed; retrying');
+          for (const id of ids) this.refetchQueue.add(id);
+          await new Promise((r) => setTimeout(r, 250));
+          continue;
+        }
+        for (const p of pools) {
+          const st = states.get(p.meta.id);
+          if (p.block > at) {
+            this.refetchQueue.add(p.meta.id); // a newer log landed while we were reading
+            continue;
+          }
+          p.state = st ?? null;
+          p.block = at;
+          (p as Pool & { lastLogIndex: number }).lastLogIndex = FETCHED;
+          p.updatedAtMs = this.now();
+          p.dirty = st === null || st === undefined;
+          this.changed.add(p.meta.id);
+        }
+        this.scheduleFlush();
+      }
+    } finally {
+      this.refetching = false;
+    }
+  }
+
+  private async backfill(reason: string): Promise<void> {
+    if (!this.head || this.stopped) return;
+    const from = this.head.number > 2n ? this.head.number - 2n : 0n;
+    try {
+      const latest = await this.o.client.getBlockNumber();
+      if (latest - from > (this.o.maxBackfillBlocks ?? 1_000n)) {
+        this.o.logger.warn({ from, latest }, 'gap too large to back-fill; re-reading all pools');
+        return this.refetch(this.pools.keys());
+      }
+      this.stats.backfills++;
+      for (const f of this.filters()) {
+        for (const l of await getLogsChunked(this.o.client, f, from, latest)) this.onLog(parseLog(l, `backfill:${reason}`));
+      }
+    } catch (e) {
+      this.o.logger.warn({ err: (e as Error).message.split('\n')[0] }, 'back-fill failed; re-reading all pools');
+      this.refetch(this.pools.keys());
+    }
+  }
+
+  /** Re-reads every pool and counts disagreements with the event-applied state. */
+  async reconcile(): Promise<number> {
+    if (this.stopped) return 0;
+    const at = this.head?.number ?? (await this.o.client.getBlockNumber());
+    const pools = [...this.pools.values()];
+    let states: Map<string, PoolState | null>;
+    try {
+      states = await fetchStates({ client: this.o.client, ...this.o.reader }, this.o.protocols, pools.map((p) => p.meta), at, this.o.windowWords);
+    } catch (e) {
+      this.o.logger.warn({ err: (e as Error).message.split('\n')[0] }, 'reconcile read failed');
+      return 0;
+    }
+    this.stats.reconciles++;
+    const mismatched: string[] = [];
+    for (const p of pools) {
+      if (p.block > at || p.dirty) continue;
+      const fresh = states.get(p.meta.id) ?? null;
+      if (p.block === at && !sameState(p.state, fresh)) mismatched.push(p.meta.id);
+      p.state = fresh;
+      p.block = at;
+      (p as Pool & { lastLogIndex: number }).lastLogIndex = FETCHED;
+      p.updatedAtMs = this.now();
+      p.dirty = fresh === null;
+      this.changed.add(p.meta.id);
+    }
+    if (mismatched.length) {
+      this.stats.reconcileMismatches += mismatched.length;
+      this.o.logger.warn({ at, pools: mismatched.slice(0, 10), count: mismatched.length }, 'reconcile: event-applied state disagreed with chain');
+    }
+    this.scheduleFlush();
+    return mismatched.length;
+  }
+
+  private scheduleFlush(): void {
+    if (this.flushPending) return;
+    this.flushPending = true;
+    setImmediate(() => {
+      this.flushPending = false;
+      const changed = this.changed;
+      this.changed = new Set();
+      for (const cb of this.listeners) {
+        try {
+          cb(changed, this.head);
+        } catch (e) {
+          this.o.logger.error({ err: (e as Error).message }, 'watcher listener threw');
+        }
+      }
+    });
+  }
+
+  poolByAddress(a: Address): Pool | undefined {
+    return this.byAddr.get(a.toLowerCase());
+  }
+}
+
+/** Compares the parts of a state the swap math uses. */
+export function sameState(a: PoolState | null, b: PoolState | null): boolean {
+  if (!a || !b) return a === b;
+  if (a.type === 'v2' && b.type === 'v2') return a.reserve0 === b.reserve0 && a.reserve1 === b.reserve1 && a.fee === b.fee;
+  if (a.type === 'cl' && b.type === 'cl') {
+    if (a.sqrtPriceX96 !== b.sqrtPriceX96 || a.liquidity !== b.liquidity || a.tick !== b.tick || a.fee0to1 !== b.fee0to1 || a.fee1to0 !== b.fee1to0) return false;
+    for (const [t, net] of b.ticks) {
+      const mine = a.ticks.get(t);
+      if (mine !== undefined && mine !== net) return false;
+    }
+    return true;
+  }
+  return false;
+}

@@ -13,7 +13,7 @@ import { fileURLToPath } from 'node:url';
 import { keccak256, type Address } from 'viem';
 import { createLogger, type Logger } from '../utils/logger.js';
 import { EnvKeySigner, KmsSigner, type SignerBackend } from './backends.js';
-import { loadSignerEnv, type SignerEnv } from './env.js';
+import { loadSignerEnv, parseSignerEnv, type SignerEnv } from './env.js';
 import {
   LineDecoder,
   PROTOCOL_VERSION,
@@ -198,10 +198,18 @@ export function createBackend(env: SignerEnv): SignerBackend {
   return new EnvKeySigner(env.privateKey!);
 }
 
+async function readStdin(): Promise<string> {
+  const chunks: Buffer[] = [];
+  for await (const c of process.stdin) chunks.push(c as Buffer);
+  return Buffer.concat(chunks).toString('utf8');
+}
+
 async function main(): Promise<void> {
   const logger = createLogger('signer');
-  const env = loadSignerEnv();
-  if (env.backend === 'env') logger.warn('raw-key backend in use: development/anvil only, use kms in production');
+  // SIGNER_ENV_FROM=stdin: the launcher (src/launch.ts) pipes the settings in as JSON, so the key is
+  // never in any process environment or on disk. Otherwise: the chmod-600 .env.signer file.
+  const env = process.env.SIGNER_ENV_FROM === 'stdin' ? parseSignerEnv(JSON.parse(await readStdin()) as Record<string, string>) : loadSignerEnv();
+  if (env.backend === 'env') logger.info('local-key backend: the key lives only in this process\'s memory');
   const daemon = new SignerDaemon({ env, backend: createBackend(env), logger });
   await daemon.start();
   const shutdown = async (sig: string) => {

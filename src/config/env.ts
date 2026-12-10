@@ -119,6 +119,25 @@ const engineSchema = z.object({
   ALERT_WEBHOOK_URL: z.url().optional(),
   LOW_GAS_BALANCE_ETH: z.coerce.number().positive().default(0.02),
   METRICS_PORT: z.coerce.number().int().positive().default(9464),
+
+  // --- Phase 4: watcher / engine ---
+  /** Pools need at least this much USD depth for a 1% price move to be tracked. */
+  MIN_POOL_DEPTH_USD: z.coerce.number().min(0).max(10_000_000).default(1_000),
+  /** Deepest N pools per chain are tracked. */
+  MAX_POOLS: z.coerce.number().int().min(2).max(1_000).default(150),
+  /** Tick bitmap words loaded each side of the price (1 word = 256 tick spacings). */
+  TICK_WINDOW_WORDS: z.coerce.number().int().min(1).max(4).default(2),
+  /** Full re-read of every pool, to catch any drift from event-applied state. */
+  RECONCILE_MS: z.coerce.number().int().min(5_000).max(600_000).default(30_000),
+  /** HTTP polling interval when a chain has no WebSocket URL. 0 = the chain's block time. */
+  POLL_MS: z.coerce.number().int().min(0).max(60_000).default(0),
+  FLASH_REFRESH_MS: z.coerce.number().int().min(5_000).max(3_600_000).default(60_000),
+  PRICE_REFRESH_MS: z.coerce.number().int().min(5_000).max(3_600_000).default(60_000),
+  STATUS_EVERY_MS: z.coerce.number().int().min(1_000).max(3_600_000).default(30_000),
+  MAX_CYCLES: z.coerce.number().int().min(1).max(200_000).default(20_000),
+  /** Screening gas estimate (the broadcaster uses measured gas): base + per hop. */
+  ENGINE_GAS_BASE: z.coerce.number().int().min(21_000).max(2_000_000).default(150_000),
+  ENGINE_GAS_PER_HOP: z.coerce.number().int().min(10_000).max(1_000_000).default(130_000),
 });
 
 export type EngineEnv = z.infer<typeof engineSchema> & {
@@ -127,7 +146,8 @@ export type EngineEnv = z.infer<typeof engineSchema> & {
 
 export interface ChainRuntimeEnv {
   httpUrls: string[];
-  wsUrl: string;
+  /** Zero or more WebSocket feeds; first copy of each head/log wins. Empty = HTTP polling. */
+  wsUrls: string[];
   privateTxUrl?: string;
   /** Deployed UnifiedExecutor address (set after Phase 2 deployment). */
   executor?: `0x${string}`;
@@ -160,7 +180,11 @@ export function loadEngineEnv(env: NodeJS.ProcessEnv = process.env): EngineEnv {
     const parsed = z
       .object({
         http: urlList,
-        ws: z.string().regex(/^wss?:\/\//, 'must be a ws:// or wss:// URL'),
+        ws: z
+          .string()
+          .default('')
+          .transform((v) => v.split(',').map((x) => x.trim()).filter(Boolean))
+          .pipe(z.array(z.string().regex(/^wss?:\/\//, 'must be a ws:// or wss:// URL'))),
         priv: z.url().optional(),
         executor: address.optional(),
         wallet: address.optional(),
@@ -174,7 +198,7 @@ export function loadEngineEnv(env: NodeJS.ProcessEnv = process.env): EngineEnv {
       });
     chains[key] = {
       httpUrls: parsed.http,
-      wsUrl: parsed.ws,
+      wsUrls: parsed.ws,
       privateTxUrl: parsed.priv,
       executor: parsed.executor as `0x${string}` | undefined,
       executionWallet: parsed.wallet as `0x${string}` | undefined,

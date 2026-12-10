@@ -1,0 +1,17 @@
+node_modules
+dist
+.git
+.env
+.env.*
+!.env.example
+var
+broadcast
+cache
+out
+contracts
+lib
+sidecar
+test
+scripts
+assets
+*.log

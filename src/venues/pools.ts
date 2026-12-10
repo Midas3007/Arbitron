@@ -1,0 +1,124 @@
+/**
+ * Pool model shared by the watcher (which keeps state fresh) and the engine (which prices routes).
+ *
+ * Every pool is a pair of directed edges token0->token1 / token1->token0. A v4 pool whose currency
+ * is native ETH is modelled with WETH as the token, matching the executor (it wraps/unwraps).
+ */
+import type { Address, Hex } from 'viem';
+import { hopData, VENUE, type V4PoolKey } from '../core/planCodec.js';
+import { aerodromeVolatileOut, v2AmountOut } from './math/v2math.js';
+import { swapExactIn, v4SwapFee, type ConcentratedState } from './math/v3math.js';
+
+export type PoolKind = 'uniV2' | 'aeroV2' | 'uniV3' | 'pancakeV3' | 'slipstream' | 'uniV4';
+
+export const CL_KINDS: readonly PoolKind[] = ['uniV3', 'pancakeV3', 'slipstream', 'uniV4'];
+export const isCl = (k: PoolKind): boolean => CL_KINDS.includes(k);
+
+export interface PoolMeta {
+  /** Lower-cased unique id: pool address, or the v4 pseudo-address (last 20 bytes of the pool id). */
+  id: string;
+  kind: PoolKind;
+  /** Address used in Hop.pool (v4: the pseudo-address; the executor ignores it for v4 hops). */
+  address: Address;
+  token0: Address;
+  token1: Address;
+  /** Executor venue id and venue key (factory / CREATE2 deployer / PoolManager). */
+  venue: number;
+  venueKey: Address;
+  hopData: Hex;
+  /** Fee tier (pips) for V3-likes and v4, bps for V2; informational. */
+  feeTier: number;
+  tickSpacing?: number;
+  v4?: { poolId: Hex; key: V4PoolKey };
+}
+
+export interface V2State {
+  type: 'v2';
+  reserve0: bigint;
+  reserve1: bigint;
+  /** Uniswap V2: fee bps. Aerodrome: factory.getFee() units (denominator 10_000). */
+  fee: bigint;
+}
+
+export interface ClState extends ConcentratedState {
+  type: 'cl';
+  /** Direction-specific fee (v4 protocol fee is directional); equal for V3-likes. */
+  fee0to1: bigint;
+  fee1to0: bigint;
+  /** v4 only: raw fee fields from StateView, kept for reconciliation. */
+  protocolFee?: number;
+  lpFee?: number;
+}
+
+export type PoolState = V2State | ClState;
+
+export interface Pool {
+  meta: PoolMeta;
+  state: PoolState | null;
+  /** Block the state is valid at. */
+  block: bigint;
+  updatedAtMs: number;
+  /** True while a refetch is pending (state may be behind the chain). */
+  dirty: boolean;
+}
+
+export function directionOf(meta: PoolMeta, tokenIn: Address): boolean {
+  if (tokenIn.toLowerCase() === meta.token0.toLowerCase()) return true;
+  if (tokenIn.toLowerCase() === meta.token1.toLowerCase()) return false;
+  throw new Error(`${tokenIn} is not in pool ${meta.id}`);
+}
+
+/** Exact output for an exact input, or null when the loaded state can't answer it. */
+export function amountOut(pool: Pool, zeroForOne: boolean, amountIn: bigint): bigint | null {
+  const s = pool.state;
+  if (!s) return null;
+  if (s.type === 'v2') {
+    const [rin, rout] = zeroForOne ? [s.reserve0, s.reserve1] : [s.reserve1, s.reserve0];
+    return pool.meta.kind === 'aeroV2' ? aerodromeVolatileOut(amountIn, rin, rout, s.fee) : v2AmountOut(amountIn, rin, rout, s.fee);
+  }
+  return swapExactIn(s, zeroForOne, amountIn, zeroForOne ? s.fee0to1 : s.fee1to0);
+}
+
+const TWO96 = 2 ** 96;
+
+/** Marginal output per unit input after fee, in raw units (float; for screening only). */
+export function spotRate(pool: Pool, zeroForOne: boolean): number {
+  const s = pool.state;
+  if (!s) return 0;
+  if (s.type === 'v2') {
+    if (s.reserve0 === 0n || s.reserve1 === 0n) return 0;
+    const r = Number(s.reserve1) / Number(s.reserve0);
+    const keep = 1 - Number(s.fee) / 10_000;
+    return (zeroForOne ? r : 1 / r) * keep;
+  }
+  if (s.liquidity === 0n) return 0;
+  const sp = Number(s.sqrtPriceX96) / TWO96;
+  const p = sp * sp;
+  const keep = 1 - Number(zeroForOne ? s.fee0to1 : s.fee1to0) / 1e6;
+  return (zeroForOne ? p : 1 / p) * keep;
+}
+
+export function makeClState(fields: Omit<ClState, 'type' | 'fee' | 'sortedTicks'> & { fee?: bigint }): ClState {
+  const sortedTicks = [...fields.ticks.keys()].sort((a, b) => a - b);
+  return { ...fields, type: 'cl', fee: fields.fee ?? fields.fee0to1, sortedTicks };
+}
+
+export function v4State(base: Omit<ClState, 'type' | 'fee' | 'fee0to1' | 'fee1to0' | 'sortedTicks'> & { protocolFee: number; lpFee: number }): ClState {
+  return makeClState({ ...base, fee0to1: v4SwapFee(base.protocolFee, base.lpFee, true), fee1to0: v4SwapFee(base.protocolFee, base.lpFee, false) });
+}
+
+export const VENUE_OF: Record<PoolKind, number> = {
+  uniV2: VENUE.UNIV2,
+  aeroV2: VENUE.AERODROME_V2,
+  uniV3: VENUE.UNIV3,
+  pancakeV3: VENUE.PANCAKE_V3,
+  slipstream: VENUE.SLIPSTREAM,
+  uniV4: VENUE.UNIV4,
+};
+
+export const hopDataFor = {
+  v3: (fee: number): Hex => hopData.v3Fee(fee),
+  slipstream: (ts: number): Hex => hopData.tickSpacing(ts),
+  aero: (): Hex => hopData.aerodrome(false),
+  none: (): Hex => hopData.none,
+};

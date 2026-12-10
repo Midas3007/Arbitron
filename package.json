@@ -3,6 +3,11 @@
   "version": "0.1.0",
   "description": "Modular multi-chain EVM arbitrage & liquidation engine",
   "scripts": {
+    "build": "tsc -p tsconfig.build.json",
+    "start": "tsx src/main.ts",
+    "launch": "node dist/launch.js",
+    "verify:math": "tsx scripts/verify-math.ts",
+    "e2e:engine": "tsx scripts/e2e-engine.ts",
     "typecheck": "tsc --noEmit",
     "test": "vitest run",
     "verify:registry": "tsx scripts/verify-registry.ts",

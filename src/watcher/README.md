@@ -1,8 +1,8 @@
 # watcher/ — Phase 4
 
-Hybrid transport: WS `newHeads` + `logs` for live updates, HTTP + Multicall3 for bootstrap and recovery.
-Tracks head number/timestamp, detects stale heads and dead sockets, reconnects with exponential backoff, back-fills
-gaps with `eth_getLogs`, and keeps `reorgSafetyDepth` blocks of state snapshots for rollback.
-Freshness gate: a snapshot reaches the engine only when complete, reconciled and younger than `maxHeadAgeMs`.
+- `stateReader.ts`: discovers pools (CREATE2 / factory lookups, V4 hookless tiers) and reads their state with Multicall3 `aggregate3`. An RPC failure throws; a contract revert is a per-call failure. So a flaky node can never be mistaken for an empty pool.
+- `universe.ts`: picks the pools to watch (depth filter, cap), and prices tokens from the Aave oracle, then from the deepest pool to an already-priced token.
+- `feeds.ts`: `WsFeed` (`newHeads` + `logs`, backoff 250 ms → 10 s, quiet-socket watchdog) and `PollFeed` (HTTP). `getLogsChunked` splits address lists to suit each provider's limit.
+- `chainWatcher.ts`: merges all feeds and dedupes by block hash or log id. It applies V2 `Sync` and CL `Swap` events in place. Anything else (mint/burn, removed logs, a swap near the edge of the loaded ticks) triggers a re-read of that pool at the current head. It handles reorgs by re-reading pools touched within `reorgSafetyDepth`, back-fills on reconnect, and reconciles everything every `RECONCILE_MS`.
 
-Normalized quote: `{ venue, tokenIn, tokenOut, inputAmount, expectedOutputAmount, blockNumber, timestampMs, expiresAtMs }`.
+A pool is tradeable only when `isFresh`: it has state, isn't dirty, and the head is younger than `maxHeadAgeMs`.

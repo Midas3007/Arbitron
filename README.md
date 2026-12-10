@@ -4,7 +4,9 @@
 
 Modular multi-chain EVM arbitrage and liquidation engine. Primary chains are **Base** and **Arbitrum**. **Polygon PoS**, **OP Mainnet** and **Avalanche C-Chain** are typed templates you can switch on.
 
-> Status: **Phase 3 done.** The executor is fork-tested on Base and Arbitrum, and the signing/broadcast path works end to end on an anvil Base fork (deploy → simulate → bid → isolated signer → mined, profitable tx). There is no opportunity detection yet (Phase 4), so the bot can't find trades by itself.
+> Status: **Phase 4 done.** The bot now watches the market live, finds price gaps between pools, sizes each trade exactly, and sends it through the Phase 3 safety path. `DRY_RUN=true` is the default: nothing trades until you switch it off.
+>
+> **New here? Read [docs/SETUP.md](docs/SETUP.md)** for step-by-step setup on Railway. No API keys are needed.
 
 ## Layout
 
@@ -42,6 +44,8 @@ test/config/              Offline registry + env consistency tests
 ```
 
 ## Commands
+
+Run the bot locally with `npm start` (reads `.env`). On a server, use `npm run build` and then `npm run launch`, which starts the isolated signer and the engine as separate users. That is what the Dockerfile does.
 
 ```bash
 npm install
@@ -133,6 +137,34 @@ opportunity ──> TxBroadcaster (engine process, no keys)
 | signer refusal | arbitrary calldata to the executor → `REJECTED` |
 
 That profit comes from a dislocation we created ourselves on a fork. It shows the pipeline works. It says nothing about how often real opportunities of that size appear or how many we'd win against other bots.
+
+## Phase 4: watching the market and finding trades
+
+**What it does.** For each chain:
+
+1. It finds every pool among the allowlisted tokens on 6 kinds of exchange: Uniswap V2/V3/V4, PancakeSwap V3, Aerodrome (volatile) and Aerodrome Slipstream.
+2. It keeps the deepest ones. Pools where a 1% move costs under $1,000 are skipped, because thin pools are where traps live.
+3. It keeps a live copy of each pool's state, updated from every Swap/Sync event as it arrives over WebSocket. You can list several providers; the first to deliver wins.
+4. On every update, it checks the 2-hop (cross-exchange) and 3-hop (triangular) loops through the changed pools. It does the exact on-chain swap math locally, finds the trade size with the most profit, and subtracts gas.
+5. A profitable loop becomes a plan for the executor, funded by a zero-fee flash loan (Uniswap V4 / Balancer). The Phase 3 broadcaster then simulates it, bids, and sends it through the isolated signer.
+
+**Safety.**
+
+- **The data has to be fresh.** A pool is skipped if a newer block arrived and its state hasn't caught up, if its last re-read failed, or if the newest block is more than a few seconds old.
+- **Reorgs and reconnects.** Reorgs (parent-hash mismatch) re-read every touched pool. After a reconnect, it back-fills missed events with `eth_getLogs`.
+- **Self-check.** Every 30 s it re-reads all pools from scratch and counts any mismatch with its live copy.
+- **Model drift.** The broadcaster logs `engine model drift` if the simulation disagrees with the engine's predicted profit.
+
+**Measured results.**
+
+| Check | Result |
+|---|---|
+| Local swap math vs the exchanges' own on-chain quoters (Base, 138 pools, both directions, $50 / $5k / $100k) | **0 mismatches**: 465 exact matches. The rest were trades too big for the loaded price range, which the engine refuses rather than guesses. |
+| Live on Base, public WebSocket node, 60 s watch-only | 66 pools, 4,714 loops; about **150 ms** behind the chain; 0 self-check mismatches; under 1 ms to evaluate an update |
+| Live on Base, HTTP polling instead of WebSocket | about 0.9 s behind the chain; 0 mismatches |
+| Launcher on a server (two OS users) | The engine process cannot read the key: not in its environment, and not readable from the signer's or launcher's memory |
+
+**Not built yet (Phase 5).** Aave flash loans as a fallback; Curve, Balancer and Aerodrome-stable pools as trade venues; liquidations; Telegram alerts; the race meter and missed-gap records from the field notes.
 
 ## Field notes applied (lessons from a live bot)
 

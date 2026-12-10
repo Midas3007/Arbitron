@@ -97,6 +97,8 @@ export interface ExecutionRequest {
   pickedAt?: number;
   /** Age of the price data at pick time (ms), if the engine knows it. */
   dataAgeMs?: number;
+  /** The engine's own profit prediction (flash-token units), compared with the simulation. */
+  expectedProfit?: bigint;
 }
 
 /** Field notes §4: where the milliseconds go, per trade. */
@@ -258,6 +260,12 @@ export class TxBroadcaster {
       req.plan.checks.length > 0 ? Promise.resolve(req.plan.checks) : this.autoPriceChecks(req.plan),
     ]);
     if (!sim.ok) return this.skip(req, `simulation reverted: ${sim.error}`);
+    if (req.expectedProfit !== undefined && req.expectedProfit > 0n) {
+      // Engine model vs the real execution. Non-zero drift means the watcher's state was behind
+      // the chain (or the math is off): worth seeing, not a reason to skip on its own.
+      const driftBps = Number(((sim.profit - req.expectedProfit) * 10_000n) / req.expectedProfit);
+      if (driftBps !== 0) this.d.logger.info({ id: req.id, expected: req.expectedProfit, simulated: sim.profit, driftBps }, 'engine model drift');
+    }
     if (sim.profit <= 0n) return this.skip(req, 'simulated profit <= 0');
 
     const insane = breaker.sanityCheck(sim.profit, draft.flashAmount);
