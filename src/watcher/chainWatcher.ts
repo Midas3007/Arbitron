@@ -13,6 +13,7 @@
  * Freshness gate: the engine only trades pools that are not dirty while the head is younger than
  * maxHeadAgeMs.
  */
+import { Rolling } from '../monitoring/rolling.js';
 import { keccak256, toHex, type Address, type Hex, type PublicClient } from 'viem';
 import type { ChainConfig, ChainProtocols } from '../config/types.js';
 import type { Logger } from '../utils/logger.js';
@@ -161,10 +162,21 @@ export class ChainWatcher {
 
   // ------------------------------------------------------------------ heads
 
+  private readonly headLag = new Rolling(100);
+
+  /** Median of (receive time - block timestamp) over the last 100 heads, ms. */
+  headLagMs(): number | undefined {
+    const m = this.headLag.median();
+    return m === undefined ? undefined : Math.round(m);
+  }
+
   onHead(h: Head): void {
     const key = h.hash.toLowerCase();
     if (this.seenHeads.has(key)) return;
     this.seenHeads.add(key);
+    // Field notes §4.8: when the node delivered the block vs when it was made (first copy only).
+    // Block timestamps are whole seconds, so single values are coarse; the median is what counts.
+    if (h.timestamp > 0n) this.headLag.push(h.receivedAt - Number(h.timestamp) * 1000);
     if (this.seenHeads.size > 4_096) this.seenHeads.clear();
     this.stats.heads++;
     const prev = this.head;

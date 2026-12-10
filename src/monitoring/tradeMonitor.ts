@@ -1,0 +1,290 @@
+/**
+ * Wraps the broadcaster: every try passes through here on its way out, so this is where tries are
+ * counted by how they ended, trades are written to the ledger, and the day's totals and timing
+ * medians for the status line and the daily summary are kept (field notes §4, §6).
+ *
+ * Nothing here is on the hot path: the trade is already decided and sent when record() runs, and
+ * the extra RPC reads (receipt, block base fee, revert replay) happen after it lands.
+ */
+import { decodeErrorResult, formatGwei, type Address, type Hex, type PublicClient } from 'viem';
+import type { ExecutionOutcome, ExecutionRequest } from '../core/txBroadcaster.js';
+import type { Submitter } from '../engine/engine.js';
+import { UNIFIED_EXECUTOR_ABI } from '../core/executorAbi.js';
+import type { Logger } from '../utils/logger.js';
+import type { LedgerRow, TradeLedger } from './ledger.js';
+import { classifyEnd, classifyRevert, type EndReason } from './reasons.js';
+import { Rolling } from './rolling.js';
+
+const STRATEGY_NAME = ['cross-dex', 'triangular', 'liquidation', 'erc4626'];
+
+export interface DayTotals {
+  day: string;
+  tries: number;
+  ended: Partial<Record<EndReason, number>>;
+  sent: number;
+  wins: number;
+  reverts: { 'beaten-at-check': number; 'reverted-after-swap': number; cancelled: number };
+  stuck: number;
+  sendFailed: number;
+  grossUsd: number;
+  costUsd: number;
+  tipUsd: number;
+  netUsd: number;
+  dryRuns: number;
+  dryRunNetUsd: number;
+  bestWinUsd: number;
+  byRoute: Record<string, { wins: number; netUsd: number }>;
+}
+
+const emptyDay = (day: string): DayTotals => ({
+  day,
+  tries: 0,
+  ended: {},
+  sent: 0,
+  wins: 0,
+  reverts: { 'beaten-at-check': 0, 'reverted-after-swap': 0, cancelled: 0 },
+  stuck: 0,
+  sendFailed: 0,
+  grossUsd: 0,
+  costUsd: 0,
+  tipUsd: 0,
+  netUsd: 0,
+  dryRuns: 0,
+  dryRunNetUsd: 0,
+  bestWinUsd: 0,
+  byRoute: {},
+});
+
+export interface TradeMonitorOptions {
+  chain: string;
+  inner: Submitter & { submit(req: ExecutionRequest): Promise<ExecutionOutcome | { status: string; reason?: string }> };
+  client: PublicClient;
+  executor?: Address;
+  wallet?: Address;
+  ledger?: TradeLedger;
+  logger: Logger;
+  /** Median head lag (ms) from the watcher, written into each ledger row. */
+  headLagMs?: () => number | undefined;
+  /** Called with the finished day's totals when the UTC day rolls over. */
+  onDayEnd?: (d: DayTotals) => void;
+  /** Called for every included trade (alerts can use it). */
+  onTrade?: (row: LedgerRow) => void;
+  clock?: () => number;
+}
+
+export class TradeMonitor implements Submitter {
+  today: DayTotals;
+  lastEnd?: { reason: EndReason; text: string; at: number };
+  readonly timing = {
+    dataAgeMs: new Rolling(),
+    pickToSubmitMs: new Rolling(),
+    assessMs: new Rolling(),
+    signMs: new Rolling(),
+    sendToLandedMs: new Rolling(),
+    pickToLandedMs: new Rolling(),
+    blocksToLand: new Rolling(),
+  };
+  private readonly clock: () => number;
+
+  constructor(private readonly o: TradeMonitorOptions) {
+    this.clock = o.clock ?? Date.now;
+    this.today = emptyDay(this.dayOf(this.clock()));
+  }
+
+  private dayOf(ms: number): string {
+    return new Date(ms).toISOString().slice(0, 10);
+  }
+
+  /** Rolls the day over if the UTC date changed; returns the finished day, if any. */
+  rollover(): DayTotals | undefined {
+    const d = this.dayOf(this.clock());
+    if (d === this.today.day) return undefined;
+    const done = this.today;
+    this.today = emptyDay(d);
+    this.o.onDayEnd?.(done);
+    return done;
+  }
+
+  async submit(req: ExecutionRequest): Promise<ExecutionOutcome | { status: string; reason?: string }> {
+    const out = await this.o.inner.submit(req);
+    try {
+      await this.record(req, out as ExecutionOutcome);
+    } catch (e) {
+      this.o.logger.warn({ err: (e as Error).message }, 'trade monitor failed to record');
+    }
+    return out;
+  }
+
+  private route(req: ExecutionRequest): string {
+    return `${STRATEGY_NAME[req.strategyId] ?? req.strategyId}:${req.plan.hops.map((h) => h.venue).join('-')}`;
+  }
+
+  async record(req: ExecutionRequest, out: ExecutionOutcome): Promise<void> {
+    this.rollover();
+    const t = this.today;
+    t.tries++;
+    if (out.status === 'skipped') {
+      const r = classifyEnd(out.reason);
+      t.ended[r] = (t.ended[r] ?? 0) + 1;
+      this.lastEnd = { reason: r, text: out.reason, at: this.clock() };
+      return;
+    }
+
+    const a = out.assessment;
+    for (const k of Object.keys(this.timing) as (keyof typeof this.timing)[]) {
+      if (k === 'blocksToLand') continue;
+      this.timing[k].push(a.timing[k as keyof typeof a.timing] as number | undefined);
+    }
+    if (a.timing.blockAtSend !== undefined && a.timing.blockLanded !== undefined) {
+      this.timing.blocksToLand.push(Number(a.timing.blockLanded - a.timing.blockAtSend));
+    }
+
+    const row: LedgerRow = {
+      chain: this.o.chain,
+      id: req.id,
+      status: out.status,
+      strategy: STRATEGY_NAME[req.strategyId] ?? String(req.strategyId),
+      route: req.route ?? this.route(req),
+      flashSource: req.plan.flashSource,
+      flashToken: req.plan.flashToken,
+      amountUsd: req.amountUsd,
+      checked: a.checked,
+      predictedNetUsd: a.netUsd,
+      dataAgeMs: a.timing.dataAgeMs,
+      pickToSubmitMs: a.timing.pickToSubmitMs,
+      assessMs: a.timing.assessMs,
+      signMs: a.timing.signMs,
+      sendToLandedMs: a.timing.sendToLandedMs,
+      pickToLandedMs: a.timing.pickToLandedMs,
+      blockAtSend: a.timing.blockAtSend,
+      blockLanded: a.timing.blockLanded,
+      headLagMs: this.o.headLagMs?.(),
+      tipGwei: formatGwei(a.bid.maxPriorityFeePerGas),
+    };
+
+    if (out.status === 'dry-run') {
+      t.dryRuns++;
+      t.dryRunNetUsd += a.netUsd;
+      Object.assign(row, { grossUsd: a.profitUsd, netUsd: a.netUsd, gasUsed: a.gasUsed });
+    } else if (out.status === 'send-failed' || out.status === 'stuck') {
+      if (out.status === 'stuck') t.stuck++;
+      else t.sendFailed++;
+      Object.assign(row, { reason: out.reason });
+    } else if (out.status === 'included') {
+      t.sent++;
+      Object.assign(row, await this.split(out, a.nativeUsd));
+      const gross = (row.grossUsd as number) ?? 0;
+      const cost = gross - out.netUsd;
+      t.grossUsd += gross;
+      t.costUsd += cost;
+      t.tipUsd += (row.tipUsd as number) ?? 0;
+      t.netUsd += out.netUsd;
+      const rk = this.route(req);
+      const br = (t.byRoute[rk] ??= { wins: 0, netUsd: 0 });
+      br.netUsd += out.netUsd;
+      if (out.reverted || out.cancelled) {
+        const rc = classifyRevert(out.gasUsed, out.cancelled);
+        t.reverts[rc]++;
+        row.revert = rc;
+        if (!out.cancelled) row.reason = await this.replayError(a.data, out.hash);
+      } else {
+        t.wins++;
+        br.wins++;
+        if (out.netUsd > t.bestWinUsd) t.bestWinUsd = out.netUsd;
+      }
+      this.o.onTrade?.(row);
+    }
+    await this.o.ledger?.record(row);
+  }
+
+  /** Splits an included trade's cost into base gas, tip and L1 fee (USD), from receipt + block. */
+  private async split(out: Extract<ExecutionOutcome, { status: 'included' }>, nativeUsd: number): Promise<LedgerRow> {
+    const row: LedgerRow = { tx: out.hash, gasUsed: out.gasUsed, netUsd: out.netUsd };
+    // gross = realised profit (USD) = net + all-in cost, at the prices the broadcaster used
+    const grossUsd = out.netUsd + (Number(out.costWei) / 1e18) * nativeUsd;
+    row.grossUsd = grossUsd;
+    row.costPctGross = grossUsd > 0 ? ((Number(out.costWei) / 1e18) * nativeUsd * 100) / grossUsd : undefined;
+    try {
+      const rc = await this.o.client.getTransactionReceipt({ hash: out.hash });
+      const blk = await this.o.client.getBlock({ blockNumber: rc.blockNumber });
+      const base = blk.baseFeePerGas ?? 0n;
+      const l1 = (rc as { l1Fee?: bigint | null }).l1Fee ?? 0n;
+      const tipPerGas = rc.effectiveGasPrice > base ? rc.effectiveGasPrice - base : 0n;
+      row.block = rc.blockNumber;
+      row.baseGasUsd = (Number(rc.gasUsed * base) / 1e18) * nativeUsd;
+      row.tipUsd = (Number(rc.gasUsed * tipPerGas) / 1e18) * nativeUsd;
+      row.l1FeeUsd = (Number(l1) / 1e18) * nativeUsd;
+      row.tipGwei = formatGwei(tipPerGas);
+    } catch (e) {
+      this.o.logger.debug({ err: (e as Error).message }, 'cost split unavailable');
+    }
+    return row;
+  }
+
+  /**
+   * Best-effort named error for a reverted trade: replays the call on the landing block's state.
+   * That state already includes whoever beat us, so it usually reproduces GapGone / NoProfit.
+   */
+  private async replayError(data: Hex, hash: Hex): Promise<string | undefined> {
+    if (!this.o.executor || !this.o.wallet) return undefined;
+    try {
+      const rc = await this.o.client.getTransactionReceipt({ hash });
+      await this.o.client.call({ account: this.o.wallet, to: this.o.executor, data, blockNumber: rc.blockNumber });
+      return 'replay succeeded (reverted for an ordering reason)';
+    } catch (e) {
+      const raw = findRevertData(e);
+      if (!raw) return undefined;
+      try {
+        return `replay: ${decodeErrorResult({ abi: UNIFIED_EXECUTOR_ABI, data: raw }).errorName}`;
+      } catch {
+        return `replay: ${raw.slice(0, 10)}`;
+      }
+    }
+  }
+
+  /** Fields for the 30 s status line. */
+  statusFields(): Record<string, unknown> {
+    const t = this.today;
+    const med = (r: Rolling) => {
+      const m = r.median();
+      return m === undefined ? undefined : Math.round(m);
+    };
+    return {
+      today: {
+        tries: t.tries,
+        sent: t.sent,
+        wins: t.wins,
+        netUsd: round(t.netUsd),
+        grossUsd: round(t.grossUsd),
+        costUsd: round(t.costUsd),
+        reverts: t.reverts,
+        ended: t.ended,
+        dryRuns: t.dryRuns,
+        dryRunNetUsd: round(t.dryRunNetUsd),
+      },
+      lastEnd: this.lastEnd ? `${this.lastEnd.reason}: ${this.lastEnd.text}` : undefined,
+      timingMedianMs: {
+        dataAge: med(this.timing.dataAgeMs),
+        pickToSubmit: med(this.timing.pickToSubmitMs),
+        assess: med(this.timing.assessMs),
+        sign: med(this.timing.signMs),
+        sendToLanded: med(this.timing.sendToLandedMs),
+        pickToLanded: med(this.timing.pickToLandedMs),
+        blocksToLand: med(this.timing.blocksToLand),
+      },
+    };
+  }
+}
+
+function findRevertData(e: unknown): Hex | undefined {
+  let cur: unknown = e;
+  for (let i = 0; i < 6 && cur; i++) {
+    const d = (cur as { data?: unknown }).data;
+    if (typeof d === 'string' && d.startsWith('0x') && d.length >= 10) return d as Hex;
+    if (d && typeof d === 'object' && typeof (d as { data?: unknown }).data === 'string') return (d as { data: Hex }).data;
+    cur = (cur as { cause?: unknown }).cause;
+  }
+  return undefined;
+}
+
+const round = (x: number) => Math.round(x * 100) / 100;

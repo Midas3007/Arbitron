@@ -159,12 +159,13 @@ export class Engine {
       pickedAt,
       dataAgeMs: opp.dataAgeMs,
       expectedProfit: opp.expectedProfit,
+      route: opp.cycle.legs.map((l) => `${this.sym(l.tokenIn)}-[${l.pool.meta.kind}]->${this.sym(l.tokenOut)}`).join(' '),
+      amountUsd: opp.amountUsd,
     };
     this.o.logger.info(
       {
-        chain: this.o.chain.key,
         id: req.id,
-        route: opp.cycle.legs.map((l) => `${this.sym(l.tokenIn)}-[${l.pool.meta.kind}]->${this.sym(l.tokenOut)}`).join(' '),
+        route: req.route,
         sizeUsd: round(opp.amountUsd),
         grossUsd: round(opp.profitUsd),
         gasUsd: round(opp.gasUsd),

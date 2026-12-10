@@ -26,6 +26,10 @@ import { Engine, type Submitter } from './engine/engine.js';
 import { FlashBook } from './engine/flash.js';
 import { SignerClient } from './signer/client.js';
 import { EthCallSimulator } from './sim/simulator.js';
+import { Alerter, redact, startHeartbeat } from './monitoring/alerts.js';
+import { TradeLedger } from './monitoring/ledger.js';
+import { formatDaily } from './monitoring/summary.js';
+import { TradeMonitor } from './monitoring/tradeMonitor.js';
 import { createLogger, type Logger } from './utils/logger.js';
 import { ChainWatcher } from './watcher/chainWatcher.js';
 import { PollFeed, WsFeed, type Feed } from './watcher/feeds.js';
@@ -41,10 +45,15 @@ class WatchOnlySubmitter implements Submitter {
 }
 
 interface Running {
+  key: ChainKey;
+  mode: string;
+  pools: number;
+  /** Fresh head within ALERT_STALE_MS: used by the heartbeat. */
+  healthy(): boolean;
   stop(): void;
 }
 
-async function startChain(key: ChainKey, env: EngineEnv, log: Logger): Promise<Running> {
+async function startChain(key: ChainKey, env: EngineEnv, log: Logger, alerter: Alerter): Promise<Running> {
   const cfg = CHAINS[key];
   const rt = env.chains[key]!;
   const clog = log.child({ chain: key });
@@ -91,6 +100,7 @@ async function startChain(key: ChainKey, env: EngineEnv, log: Logger): Promise<R
   let submitter: Submitter;
   let mode: 'watch-only' | 'dry-run' | 'live';
   let broadcaster: TxBroadcaster | undefined;
+  let breaker: CircuitBreaker | undefined;
   if (!rt.executor || !rt.executionWallet) {
     mode = 'watch-only';
     submitter = new WatchOnlySubmitter(clog);
@@ -103,19 +113,20 @@ async function startChain(key: ChainKey, env: EngineEnv, log: Logger): Promise<R
         throw new Error(`signer address ${addr} != ${key.toUpperCase()}_EXECUTION_WALLET ${rt.executionWallet}`);
       }
     }
+    breaker = new CircuitBreaker({
+      revertRateThreshold: env.CB_REVERT_RATE_THRESHOLD,
+      revertWindow: env.CB_REVERT_WINDOW,
+      dailyGasCapUsd: env.CB_DAILY_GAS_CAP_USD,
+      dailyDrawdownCapUsd: env.CB_DAILY_DRAWDOWN_CAP_USD,
+      sanityMaxProfitBps: env.SANITY_MAX_PROFIT_BPS,
+      stateFile: env.CB_STATE_DIR ? `${env.CB_STATE_DIR}/breaker-${key}.json` : undefined,
+    });
     broadcaster = new TxBroadcaster({
       chain: cfg,
       client,
       simulator: new EthCallSimulator(client),
       prices,
-      breaker: new CircuitBreaker({
-        revertRateThreshold: env.CB_REVERT_RATE_THRESHOLD,
-        revertWindow: env.CB_REVERT_WINDOW,
-        dailyGasCapUsd: env.CB_DAILY_GAS_CAP_USD,
-        dailyDrawdownCapUsd: env.CB_DAILY_DRAWDOWN_CAP_USD,
-        sanityMaxProfitBps: env.SANITY_MAX_PROFIT_BPS,
-        stateFile: env.CB_STATE_DIR ? `${env.CB_STATE_DIR}/breaker-${key}.json` : undefined,
-      }),
+      breaker,
       executor: rt.executor,
       wallet: rt.executionWallet,
       cfg: broadcasterConfigFromEnv(env),
@@ -129,13 +140,28 @@ async function startChain(key: ChainKey, env: EngineEnv, log: Logger): Promise<R
     submitter = broadcaster;
   }
 
+  // Every try passes through the monitor: outcome counts, ledger, timing medians, daily totals.
+  const ledgerDir = env.LEDGER_DIR ?? (env.CB_STATE_DIR ? `${env.CB_STATE_DIR}/ledger` : undefined);
+  let walletEth: number | undefined;
+  const monitor = new TradeMonitor({
+    chain: key,
+    inner: submitter,
+    client,
+    executor: rt.executor,
+    wallet: rt.executionWallet,
+    ledger: ledgerDir ? new TradeLedger(ledgerDir, (e) => clog.warn({ err: e.message }, 'ledger write failed')) : undefined,
+    logger: clog,
+    headLagMs: () => watcher.headLagMs(),
+    onDayEnd: (d) => alerter.send(`daily:${key}:${d.day}`, 'info', formatDaily(key, mode, d, { walletEth }), { force: true }),
+  });
+
   const engine = new Engine({
     chain: cfg,
     watcher,
     prices,
     tokens,
     flash,
-    submitter,
+    submitter: monitor,
     logger: clog,
     cfg: {
       minProfitUsd: env.MIN_PROFIT_USD,
@@ -163,17 +189,50 @@ async function startChain(key: ChainKey, env: EngineEnv, log: Logger): Promise<R
     await refreshOraclePrices(client, protocols.aaveV3?.oracle, tokens, prices);
     derivePoolPrices([...watcher.pools.values()], tokens, prices);
   });
-  // 30 s status line (field notes §7): is it alive, is the data fresh, is it finding anything.
+  // Gas wallet balance (field notes §6/§7): status line + low-gas alert.
+  if (rt.executionWallet) {
+    const wallet = rt.executionWallet;
+    const checkWallet = async () => {
+      walletEth = Number(await client.getBalance({ address: wallet })) / 1e18;
+      if (walletEth < env.LOW_GAS_BALANCE_ETH) {
+        alerter.send(`lowgas:${key}`, 'warn', `${key} gas wallet low: ${walletEth.toFixed(4)} ETH (alert below ${env.LOW_GAS_BALANCE_ETH}). Top it up.`);
+      } else alerter.clear(`lowgas:${key}`);
+    };
+    await checkWallet().catch(() => undefined);
+    every(60_000, checkWallet);
+  }
+
+  let haltedFor: string | null = null;
+  let stale = false;
+  // 30 s status line (field notes §6/§7): alive? data fresh? finding anything? why tries end.
   every(env.STATUS_EVERY_MS, () => {
+    monitor.rollover();
     const pools = [...watcher.pools.values()];
+    const headAgeMs = Math.round(watcher.headAgeMs());
+    // Alerts on state changes: breaker halt, stale data.
+    const halt = breaker?.haltReason() ?? null;
+    if (halt && halt !== haltedFor) alerter.send(`halt:${key}`, 'critical', `${key} trading halted by the circuit breaker: ${halt}`, { force: true });
+    if (!halt && haltedFor) alerter.send(`halt:${key}`, 'info', `${key} circuit breaker cleared; trading resumed`, { force: true });
+    haltedFor = halt;
+    const nowStale = !Number.isFinite(headAgeMs) || headAgeMs > env.ALERT_STALE_MS;
+    if (nowStale && !stale) alerter.send(`stale:${key}`, 'warn', `${key} market data is stale (no new block for ${Number.isFinite(headAgeMs) ? Math.round(headAgeMs / 1000) + ' s' : 'ever'}; feeds up: ${watcher.stats.feedsUp}). Not trading until it recovers.`);
+    if (!nowStale && stale) {
+      alerter.clear(`stale:${key}`);
+      alerter.send(`fresh:${key}`, 'info', `${key} market data recovered`, { force: true });
+    }
+    stale = nowStale;
     clog.info(
       {
         mode,
         head: watcher.head?.number,
-        headAgeMs: Math.round(watcher.headAgeMs()),
+        headAgeMs,
+        headLagMs: watcher.headLagMs(),
         feedsUp: watcher.stats.feedsUp,
         pools: pools.length,
         fresh: pools.filter((p) => watcher.isFresh(p)).length,
+        walletEth: walletEth === undefined ? undefined : Math.round(walletEth * 1e5) / 1e5,
+        halted: halt ?? undefined,
+        ...monitor.statusFields(),
         watcher: watcher.stats,
         engine: engine.stats,
       },
@@ -183,6 +242,10 @@ async function startChain(key: ChainKey, env: EngineEnv, log: Logger): Promise<R
 
   clog.info({ mode, pools: universe.pools.length, cycles: engine.index.cycles.length, feeds: rt.wsUrls.length || 'http-poll' }, 'chain started');
   return {
+    key,
+    mode,
+    pools: universe.pools.length,
+    healthy: () => Number.isFinite(watcher.headAgeMs()) && watcher.headAgeMs() < env.ALERT_STALE_MS,
     stop: () => {
       for (const t of timers) clearInterval(t);
       watcher.stop();
@@ -193,10 +256,37 @@ async function startChain(key: ChainKey, env: EngineEnv, log: Logger): Promise<R
 async function main(): Promise<void> {
   const env = loadEngineEnv();
   const log = createLogger('engine', env.LOG_LEVEL);
-  log.info({ chains: Object.keys(env.chains), dryRun: env.DRY_RUN }, 'arbitron engine starting');
-  const running = await Promise.all((Object.keys(env.chains) as ChainKey[]).map((k) => startChain(k, env, log)));
+  const alerter = new Alerter({
+    telegramToken: env.TELEGRAM_BOT_TOKEN,
+    telegramChatId: env.TELEGRAM_CHAT_ID,
+    webhookUrl: env.ALERT_WEBHOOK_URL,
+    cooldownMs: env.ALERT_COOLDOWN_MS,
+    logger: log,
+  });
+  const fatal = (what: string, e: unknown) => {
+    log.fatal({ err: redact((e as Error)?.message ?? String(e)) }, what);
+    alerter.send('crash', 'critical', `engine crashed (${what}): ${((e as Error)?.message ?? String(e)).slice(0, 200)}. Railway will restart it.`, { force: true });
+    setTimeout(() => process.exit(1), 1_500).unref();
+  };
+  process.on('uncaughtException', (e) => fatal('uncaught exception', e));
+  process.on('unhandledRejection', (e) => fatal('unhandled rejection', e));
+
+  log.info({ chains: Object.keys(env.chains), dryRun: env.DRY_RUN, alerts: alerter.enabled, heartbeat: Boolean(env.HEARTBEAT_URL) }, 'arbitron engine starting');
+  let running: Running[];
+  try {
+    running = await Promise.all((Object.keys(env.chains) as ChainKey[]).map((k) => startChain(k, env, log, alerter)));
+  } catch (e) {
+    alerter.send('startfail', 'critical', `engine failed to start: ${(e as Error).message.slice(0, 200)}`, { force: true });
+    await new Promise((r) => setTimeout(r, 1_500));
+    throw e;
+  }
+  alerter.send('started', 'info', `started: ${running.map((r) => `${r.key} ${r.mode}, ${r.pools} pools`).join('; ')}`, { force: true });
+  const stopHeartbeat = env.HEARTBEAT_URL ? startHeartbeat(env.HEARTBEAT_URL, env.HEARTBEAT_MS, () => running.every((r) => r.healthy()), log) : () => undefined;
+
   const shutdown = (sig: string) => {
     log.info({ sig }, 'shutting down');
+    alerter.send('stopped', 'warn', `stopping (${sig}): redeploy or manual stop`, { force: true });
+    stopHeartbeat();
     for (const r of running) r.stop();
     // Give in-flight sends a moment to log their outcome; nonces are re-read from chain on start.
     setTimeout(() => process.exit(0), 2_000).unref();

@@ -118,6 +118,15 @@ const engineSchema = z.object({
   TELEGRAM_CHAT_ID: z.string().optional(),
   ALERT_WEBHOOK_URL: z.url().optional(),
   LOW_GAS_BALANCE_ETH: z.coerce.number().positive().default(0.02),
+  /** Trade ledger CSV directory (defaults to CB_STATE_DIR/ledger; unset both = no ledger). */
+  LEDGER_DIR: z.string().optional(),
+  /** Dead-man's-switch URL pinged every HEARTBEAT_MS while healthy (e.g. healthchecks.io). */
+  HEARTBEAT_URL: z.url().optional(),
+  HEARTBEAT_MS: z.coerce.number().int().min(10_000).max(3_600_000).default(60_000),
+  /** Same alert at most once per this many ms. */
+  ALERT_COOLDOWN_MS: z.coerce.number().int().min(60_000).max(86_400_000).default(1_800_000),
+  /** Head older than this many ms triggers a "data stale" alert. */
+  ALERT_STALE_MS: z.coerce.number().int().min(10_000).max(3_600_000).default(60_000),
   METRICS_PORT: z.coerce.number().int().positive().default(9464),
 
   // --- Phase 4: watcher / engine ---

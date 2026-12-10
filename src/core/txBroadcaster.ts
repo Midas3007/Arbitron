@@ -99,6 +99,10 @@ export interface ExecutionRequest {
   dataAgeMs?: number;
   /** The engine's own profit prediction (flash-token units), compared with the simulation. */
   expectedProfit?: bigint;
+  /** Human-readable route, for logs and the trade ledger. */
+  route?: string;
+  /** Trade size in USD at pick time. */
+  amountUsd?: number;
 }
 
 /** Field notes §4: where the milliseconds go, per trade. */
