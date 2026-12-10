@@ -128,6 +128,11 @@ export interface UniverseOptions {
    * pools from `client`. Used by fork tests: a forked node fetches every slot lazily.
    */
   discoveryClient?: PublicClient;
+  /**
+   * With `discoveryClient`: keep the states it read instead of re-reading the kept pools from
+   * `client`. Only valid when both serve the same chain state at `block` (a fork of that block).
+   */
+  trustDiscoveryStates?: boolean;
 }
 
 export interface Universe {
@@ -140,7 +145,9 @@ export async function buildUniverse(o: UniverseOptions): Promise<Universe> {
   const block = await o.client.getBlockNumber();
   const dc = o.discoveryClient ?? o.client;
   const dr = o.discoveryClient ? {} : o.reader;
+  const t0 = Date.now();
   const metas = await discoverPools({ client: dc, ...dr }, o.protocols, o.tokens.map((t) => t.address), o.weth);
+  o.logger.debug({ discovered: metas.length, ms: Date.now() - t0 }, 'pools discovered');
   const states = await fetchStates({ client: dc, ...dr }, o.protocols, metas, block, o.windowWords);
   const now = Date.now();
   const all: Pool[] = metas.map((meta: PoolMeta) => ({ meta, state: states.get(meta.id) ?? null, block, updatedAtMs: now, dirty: false }));
@@ -152,7 +159,7 @@ export async function buildUniverse(o: UniverseOptions): Promise<Universe> {
     .filter((x) => x.p.state && x.d >= o.minDepthUsd)
     .sort((a, b) => b.d - a.d)
     .slice(0, o.maxPools);
-  if (o.discoveryClient && ranked.length) {
+  if (o.discoveryClient && !o.trustDiscoveryStates && ranked.length) {
     const own = await fetchStates({ client: o.client, ...o.reader }, o.protocols, ranked.map((x) => x.p.meta), block, o.windowWords);
     for (const x of ranked) x.p.state = own.get(x.p.meta.id) ?? null;
   }

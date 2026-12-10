@@ -111,7 +111,7 @@ async function main(): Promise<void> {
     log.info({ executor }, 'executor deployed');
 
     // --- 2. universe + watcher on anvil's WebSocket
-    const universe = await buildUniverse({ client, protocols: P, tokens, weth: WETH, oracle: P.aaveV3.oracle, minDepthUsd: 1_000, maxPools: 150, windowWords: 2, logger: log, reader: READER, discoveryClient: makePublicClient('base', [FORK_RPC], 30_000) });
+    const universe = await buildUniverse({ client, protocols: P, tokens, weth: WETH, oracle: P.aaveV3.oracle, minDepthUsd: 1_000, maxPools: 150, windowWords: 2, logger: log, reader: READER, discoveryClient: makePublicClient('base', [FORK_RPC], 30_000), trustDiscoveryStates: true });
     watcher = new ChainWatcher({
       chain,
       client,
