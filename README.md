@@ -132,6 +132,44 @@ opportunity ──> TxBroadcaster (engine process, no keys)
 
 That profit comes from a dislocation we created ourselves on a fork. It shows the pipeline works. It says nothing about how often real opportunities of that size appear or how many we'd win against other bots.
 
+## Field notes applied (lessons from a live bot)
+
+Your field notes override the spec where they disagree. Here is where each lesson landed.
+
+**Built now**
+
+| lesson | what changed | measured |
+|---|---|---|
+| §3 check the price before the swap | `Plan.checks`: up to 4 pool `sqrtPriceX96` bands checked before the flash loan; `GapGone` on failure. The broadcaster can attach them automatically from `slot0` (`PRICE_CHECK_TOLERANCE_BPS`, off by default) | lost race on real Base pools: **19,303 gas vs 478,234** without the check (+21k base either way) |
+| §0 never hold a float | profit is sent to the owner wallet inside `execute()` | +4.6k gas on a winning trade (~1%) |
+| §3 retire old contracts | `src/config/registry/retired.ts`; engine won't boot and signer won't sign for a retired executor | |
+| §4 measure the signer | `npm run bench:signer` | daemon adds **0.40 ms** median (0.88 vs 0.48 ms in-process), under the 1 ms bar, so it stays |
+| §4.1 send to several RPCs | on sequencer chains the raw tx goes to the private endpoint and every public URL at once; first acceptance wins | |
+| §4 timing breakdown | every trade logs data age, pick→submit, assess, sign, send, send→landed, block at send vs landed | e2e: assess 79 ms, sign 8 ms, send 2 ms, landed next block |
+| §7 kill switch | `LIVE=0`, or `touch ./var/KILL` (no restart) | |
+| §7 settings as clamped env vars | every money/speed setting has a hard range; out of range = refuse to boot | |
+| §2.1 measured gas | `GasTracker`: median of last 20 real fills per route, ≥3 samples, clamped 0.5–1.5x | e2e: `eth_estimateGas` 584,862 vs real 534,369 (9% high) |
+| §2.2 all-in tip share, §2.6 cap unchecked trades | implemented in `bidding.ts`, **off by default** (see proposals) | |
+| §1 track rivals | `src/config/registry/rivals.ts` (filled by the Phase 5 race meter) | |
+
+**Proposed, waiting for your OK** (§0: no tip/gas/speed changes without approval). Numbers use the e2e fork: ETH ≈ $1,450, Base base fee ≈ 0.005 gwei.
+
+1. `PRICE_CHECK_TOLERANCE_BPS=10`. A lost race pays our tip on every gas unit it burns. At the 5 gwei cap that is ≈ $3.47 per lost race without the check vs ≈ $0.29 with it. Risk: an unrelated swap that moves the pool more than 0.1% cancels a trade that might still have paid.
+2. `USE_MEASURED_GAS=true`. Same dollars, ~9% more gwei per gas, so we win more ties against bots paying the same.
+3. `TIP_MODE=all-in`. On Base the base fee is ~$0.01 per trade, so it only matters on small gaps: on a $0.05 gap at 50% we'd pay $0.025 instead of $0.03 (50% instead of 60% of gross). On $5+ gaps there's no visible difference.
+4. `UNCHECKED_MAX_PRIORITY_FEE_GWEI`: pick the value once the race meter shows what normal winning bids look like on Base.
+5. Two trades in flight per chain instead of one (§4.6). Faster, but a stuck first tx then blocks a second one. I'd do it with the Phase 4 watcher, which sees blocks in real time.
+6. KMS vs local key: KMS keeps the key off the box but adds a network call to every send (typically 10–30 ms in the same AWS region; not measured here). On 200 ms Base blocks that's a real cost. Your call.
+
+**Phase 4/5** (need the live watcher or race data): several WebSocket feeds with first-copy-wins and gap replay, re-pricing only changed pools, pool-move triggers, quota budgets, per-pair contested/quiet and per-rival bidding, tip tiers (floor / mid / big gap, day/night), sizing big gaps by golden-section search, race meter, trade ledger, missed-gap records, 30 s status line, head-lag check, daily Telegram summary, self-refilling gas wallet, heartbeat.
+
+**Adapted rather than copied**
+
+- *Packed calldata*: Base L1 data fee measured at ~1.5e-9 ETH per trade, so packing saves nothing worth losing the signer's ability to decode. Re-check on any chain where L1 fees are material.
+- *Flash through the trading pool*: a v3 pool `flash` charges the pool fee; v4's PoolManager lends at zero fee and is first in the waterfall, and when the first hop is a v4 pool the loan never leaves the PoolManager. That is the lean path here.
+- *Retired-address list on chain*: kept in the registry and enforced by both the engine and the signer, plus `setPaused` on the old contract. An on-chain list would only be read by our own bot, so it adds gas without adding protection.
+- *Tip floor of "a few hundred gwei"*: that was Celo. Base tips are far lower; the floor will come from race-meter data.
+
 ## Design notes from Phase 1
 
 - **Base block time:** measured on-chain at 200 ms over 20k blocks. Arbitrum's target is 250 ms; measured average is about 290 ms because idle blocks are skipped. Head tracking uses `newHeads`/`logs` and `latest`, not Flashblocks.

@@ -58,6 +58,7 @@ const plan: Plan = {
     },
   ],
   extra: '0x',
+  checks: [{ pool: '0xd0b53D9277642d899DF5C87A3966A349A798F224', minSqrtPriceX96: 1n, maxSqrtPriceX96: 2n ** 160n - 1n }],
 };
 
 describe('execute calldata', () => {

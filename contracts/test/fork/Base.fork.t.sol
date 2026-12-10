@@ -3,8 +3,9 @@ pragma solidity ^0.8.28;
 
 import {IERC20} from "@openzeppelin/contracts/token/ERC20/IERC20.sol";
 import {ForkFixture} from "./ForkFixture.sol";
+import {console2} from "forge-std/console2.sol";
 import {UnifiedExecutor} from "../../src/UnifiedExecutor.sol";
-import {Strategy, FlashSource, Venue, Hop, Plan, LiquidationParams, PoolKey} from "../../src/libraries/ExecutorTypes.sol";
+import {Strategy, FlashSource, Venue, Hop, Plan, LiquidationParams, PoolKey, PriceCheck} from "../../src/libraries/ExecutorTypes.sol";
 import {IBalancerV2Vault, IAavePool} from "../../src/interfaces/IExternal.sol";
 
 interface IV3FactoryView {
@@ -376,6 +377,52 @@ contract BaseForkTest is ForkFixture {
         vm.expectRevert();
         IAavePool(aavePool).flashLoanSimple(address(ex), USDC, 100e6, "", 0);
         assertEq(IERC20(USDC).balanceOf(address(ex)), 1_000e6);
+    }
+
+    // ================================================================== losing the race
+
+    /// A rival lands the same arbitrage first. Compare what our beaten tx burns with and without
+    /// the pre-swap price check (the field-notes "GapGone" early exit).
+    function test_raceLost_priceCheckCutsWastedGas() public {
+        _wethCheapOnUni();
+        Hop[] memory h = new Hop[](2);
+        h[0] = _hopV3(Venue.UNIV3, uniV3Factory, uniPool, USDC, WETH, 500);
+        h[1] = _hopSlipstream(slipFactory, slipPool, WETH, USDC, 100);
+        Plan memory p = _plan(FlashSource.UNIV4, USDC, h);
+        p.flashAmount = 20_000e6;
+
+        (bool ok, bytes memory ret) = uniPool.staticcall(abi.encodeWithSignature("slot0()"));
+        require(ok);
+        uint160 q = uint160(abi.decode(ret, (uint256)));
+        Plan memory checked = _plan(FlashSource.UNIV4, USDC, h);
+        checked.flashAmount = 20_000e6;
+        checked.checks = new PriceCheck[](1);
+        checked.checks[0] = PriceCheck(uniPool, q - q / 100_000, q + q / 100_000); // ±0.1 bp band
+
+        // Rival closes the gap.
+        _dislocateV3(uniPool, USDC, WETH, 150);
+
+        uint256 snap = vm.snapshotState();
+        vm.prank(operator);
+        uint256 g = gasleft();
+        try ex.execute(Strategy.CROSS_DEX, abi.encode(p)) {
+            fail();
+        } catch {}
+        uint256 noCheck = g - gasleft();
+        vm.revertToState(snap);
+
+        vm.prank(operator);
+        g = gasleft();
+        try ex.execute(Strategy.CROSS_DEX, abi.encode(checked)) {
+            fail();
+        } catch (bytes memory err) {
+            assertEq(bytes4(err), UnifiedExecutor.GapGone.selector);
+        }
+        uint256 withCheck = g - gasleft();
+
+        console2.log("beaten tx gas, no price check  :", noCheck);
+        console2.log("beaten tx gas, with price check:", withCheck);
+        assertLt(withCheck * 5, noCheck, "price check should cut a lost race's gas by > 80%");
     }
 
     function test_owner_canRescueFunds() public {

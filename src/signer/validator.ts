@@ -13,9 +13,11 @@ import { buildAllowlist } from '../config/allowlist.js';
 import { ZERO_ADDRESS } from '../config/address.js';
 import { TOKENS } from '../config/registry/tokens.js';
 import { PROTOCOLS } from '../config/registry/venues.js';
+import { isRetiredExecutor } from '../config/registry/retired.js';
 import type { ChainKey, ChainProtocols, TokenInfo } from '../config/types.js';
 import {
   FLASH_SOURCE,
+  MAX_PRICE_CHECKS,
   STRATEGY,
   VENUE,
   decodeExecute,
@@ -64,6 +66,7 @@ export interface ChainPolicy {
 const lc = (a: string) => a.toLowerCase();
 
 export function buildChainPolicy(chain: ChainKey, executor: Address): ChainPolicy {
+  if (isRetiredExecutor(chain, executor)) throw new Error(`${executor} is a retired executor on ${chain}`);
   const a = buildAllowlist(chain);
   const tokens = TOKENS[chain] as readonly TokenInfo[];
   const vaults = (PROTOCOLS[chain] as ChainProtocols).erc4626 ?? [];
@@ -236,6 +239,14 @@ export function validateTx(
     }
   });
   if (!isAddressEqual(hops[hops.length - 1]!.tokenOut, plan.flashToken)) reject('route does not end in flashToken');
+
+  // Price checks may only read pools the route itself trades on (the executor authenticates those).
+  if (plan.checks.length > MAX_PRICE_CHECKS) reject(`more than ${MAX_PRICE_CHECKS} price checks`);
+  const hopPools = new Set(hops.map((h) => lc(h.pool)));
+  plan.checks.forEach((c, i) => {
+    if (!hopPools.has(lc(c.pool)) || c.pool === ZERO_ADDRESS) reject(`price check ${i}: pool ${c.pool} is not a hop pool`);
+    if (c.minSqrtPriceX96 > c.maxSqrtPriceX96) reject(`price check ${i}: min > max`);
+  });
 
   switch (strategyId) {
     case STRATEGY.CROSS_DEX:

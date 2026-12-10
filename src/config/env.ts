@@ -11,6 +11,7 @@
  */
 import { z } from 'zod';
 import { CHAINS } from './chains.js';
+import { isRetiredExecutor } from './registry/retired.js';
 import type { ChainKey } from './types.js';
 
 /** Variables that must only ever exist in the signer daemon's environment. */
@@ -56,27 +57,43 @@ const engineSchema = z.object({
   STRATEGY_INTENT_HEDGE: bool.default(false),
 
   // --- profitability & risk ---
-  MIN_PROFIT_USD: usd.default(2),
-  MAX_TRADE_USD: usd.default(100_000),
-  MAX_SLIPPAGE_BPS: bps.default(30),
-  /** Cap on priority fee as a share of expected net profit. */
-  PRIORITY_FEE_MAX_PROFIT_SHARE_BPS: bps.default(5_000),
+  MIN_PROFIT_USD: z.coerce.number().min(0).max(10_000).default(2),
+  MAX_TRADE_USD: z.coerce.number().min(0).max(10_000_000).default(100_000),
+  MAX_SLIPPAGE_BPS: z.coerce.number().int().min(0).max(500).default(30),
+  /**
+   * Share of the edge given to the tip. Clamped to 10-60%: field notes §1/§2.4 — above ~60% a won
+   * race leaves almost nothing.
+   */
+  PRIORITY_FEE_MAX_PROFIT_SHARE_BPS: z.coerce.number().int().min(1_000).max(6_000).default(5_000),
+  /** edge-share (current) | all-in (base fee counts toward the share; field notes §2.2). */
+  TIP_MODE: z.enum(['edge-share', 'all-in']).default('edge-share'),
+  /** Bid per gas actually burnt on recent fills (median of last 20) rather than eth_estimateGas. */
+  USE_MEASURED_GAS: bool.default(false),
+  /** Automatic pre-swap price-check band (± price bps). 0 = off. */
+  PRICE_CHECK_TOLERANCE_BPS: z.coerce.number().min(0).max(200).default(0),
+  /** Tip cap for trades without an on-chain price check. Empty = same as MAX_PRIORITY_FEE_GWEI. */
+  UNCHECKED_MAX_PRIORITY_FEE_GWEI: z.preprocess((v) => (v === '' ? undefined : v), z.coerce.number().min(0).max(50).optional()),
+  /** Kill switch: LIVE=0 stops all live sending. Also: touch $KILL_SWITCH_FILE. */
+  LIVE: bool.default(true),
+  KILL_SWITCH_FILE: z.string().default('./var/KILL'),
   /** Simulated profit above this % of notional on a major pair is treated as a poisoned pool. */
-  SANITY_MAX_PROFIT_BPS: bps.default(1_000),
+  SANITY_MAX_PROFIT_BPS: z.coerce.number().int().min(10).max(5_000).default(1_000),
   QUOTE_TTL_MS: z.coerce.number().int().positive().default(1_000),
 
   // --- transaction policy (mirrors, and must not exceed, the signer's own caps) ---
-  MAX_PRIORITY_FEE_GWEI: z.coerce.number().nonnegative().default(5),
-  MAX_FEE_GWEI: z.coerce.number().positive().default(50),
-  MIN_PRIORITY_FEE_GWEI: z.coerce.number().nonnegative().default(0),
-  GAS_BUFFER_BPS: bps.default(2_500),
+  // Every money/speed setting has a hard range; an out-of-range value stops the boot with an error
+  // rather than being silently clamped, so a typo can't quietly change what we pay.
+  MAX_PRIORITY_FEE_GWEI: z.coerce.number().min(0).max(50).default(5),
+  MAX_FEE_GWEI: z.coerce.number().min(0.001).max(500).default(50),
+  MIN_PRIORITY_FEE_GWEI: z.coerce.number().min(0).max(5).default(0),
+  GAS_BUFFER_BPS: z.coerce.number().int().min(500).max(10_000).default(2_500),
   /** Plan.deadline = now + this. The signer refuses plans more than SIGNER_MAX_DEADLINE_SEC ahead. */
-  TX_DEADLINE_SEC: z.coerce.number().int().positive().default(10),
+  TX_DEADLINE_SEC: z.coerce.number().int().min(2).max(120).default(10),
   /** Re-bid (+12.5%) if not included after this long. */
-  TX_REPLACE_AFTER_MS: z.coerce.number().int().positive().default(1_500),
-  TX_MAX_BUMPS: z.coerce.number().int().nonnegative().default(3),
+  TX_REPLACE_AFTER_MS: z.coerce.number().int().min(200).max(60_000).default(1_500),
+  TX_MAX_BUMPS: z.coerce.number().int().min(0).max(10).default(3),
   /** Give up (and trip the breaker) if the nonce is still not cleared after this long. */
-  TX_STUCK_TIMEOUT_MS: z.coerce.number().int().positive().default(30_000),
+  TX_STUCK_TIMEOUT_MS: z.coerce.number().int().min(5_000).max(600_000).default(30_000),
 
   // --- circuit breakers ---
   CB_REVERT_RATE_THRESHOLD: z.coerce.number().min(0).max(1).default(0.3),
@@ -156,6 +173,9 @@ export function loadEngineEnv(env: NodeJS.ProcessEnv = process.env): EngineEnv {
       executor: parsed.executor as `0x${string}` | undefined,
       executionWallet: parsed.wallet as `0x${string}` | undefined,
     };
+    if (parsed.executor && isRetiredExecutor(key, parsed.executor as `0x${string}`)) {
+      throw new Error(`${upper}_EXECUTOR_ADDRESS ${parsed.executor} is a retired executor (src/config/registry/retired.ts)`);
+    }
     if (!base.DRY_RUN && !parsed.executor) {
       throw new Error(`DRY_RUN=false requires ${upper}_EXECUTOR_ADDRESS`);
     }

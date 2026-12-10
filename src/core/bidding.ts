@@ -25,6 +25,22 @@ export interface BidInput {
   minPriorityFeePerGas?: bigint;
   /** Gas limit = gasUsed * (10000 + bufferBps) / 10000. */
   gasBufferBps?: number;
+  /**
+   * 'edge-share' (default, current behaviour): tip = share × (profit − base cost) / gas.
+   *   Total paid = base + share × (profit − base), which is MORE than `share` of gross when the
+   *   base cost is a big part of a small gap.
+   * 'all-in' (field notes §2.2): base fee + tip together = share × profit.
+   *   tip = (share × profit − base cost) / gas, never negative.
+   */
+  mode?: 'edge-share' | 'all-in';
+  /**
+   * Gas the tx is expected to actually burn (rolling median of real fills, field notes §2.1).
+   * Bids are per gas, so dividing by an overestimate (eth_estimateGas runs ~5-10% high) under-bids.
+   * Defaults to gasUsed.
+   */
+  gasBurnt?: bigint;
+  /** Hard tip cap for trades sent without an on-chain pre-swap price check (field notes §2.6). */
+  uncheckedMaxPriorityFeePerGas?: bigint;
 }
 
 export interface Bid {
@@ -42,14 +58,22 @@ const max = (a: bigint, b: bigint) => (a > b ? a : b);
 
 export function computeBid(i: BidInput): Bid {
   const gasLimit = (i.gasUsed * BigInt(10_000 + (i.gasBufferBps ?? 2_500))) / 10_000n;
-  const baseCost = i.gasUsed * i.baseFee + i.l1FeeWei;
+  const burnt = i.gasBurnt ?? i.gasUsed;
+  const baseCost = burnt * i.baseFee + i.l1FeeWei;
   const edge = i.profitWei - baseCost;
+  const share = BigInt(i.maxProfitShareBps);
 
   let tip = 0n;
-  if (i.ordering !== 'fcfs-timeboost' && edge > 0n && i.gasUsed > 0n) {
-    tip = (edge * BigInt(i.maxProfitShareBps)) / 10_000n / i.gasUsed;
+  if (i.ordering !== 'fcfs-timeboost' && edge > 0n && burnt > 0n) {
+    if (i.mode === 'all-in') {
+      const budget = (i.profitWei * share) / 10_000n - baseCost;
+      tip = budget > 0n ? budget / burnt : 0n;
+    } else {
+      tip = (edge * share) / 10_000n / burnt;
+    }
     tip = max(tip, i.minPriorityFeePerGas ?? 0n);
     tip = min(tip, i.maxPriorityFeePerGas);
+    if (i.uncheckedMaxPriorityFeePerGas !== undefined) tip = min(tip, i.uncheckedMaxPriorityFeePerGas);
   }
 
   // Headroom for base-fee movement: 2x on priority-fee chains, 1.5x on Arbitrum (base fee is
@@ -59,7 +83,7 @@ export function computeBid(i: BidInput): Bid {
   if (maxFee > i.maxFeePerGas) maxFee = i.maxFeePerGas;
   if (tip > maxFee) tip = maxFee;
 
-  const expectedCostWei = i.gasUsed * min(i.baseFee + tip, maxFee) + i.l1FeeWei;
+  const expectedCostWei = burnt * min(i.baseFee + tip, maxFee) + i.l1FeeWei;
   return { gasLimit, maxPriorityFeePerGas: tip, maxFeePerGas: maxFee, expectedCostWei, expectedNetWei: i.profitWei - expectedCostWei };
 }
 

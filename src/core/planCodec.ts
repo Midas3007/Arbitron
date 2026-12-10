@@ -15,6 +15,8 @@ import {
 } from 'viem';
 import { UNIFIED_EXECUTOR_ABI } from './executorAbi.js';
 
+export const MAX_PRICE_CHECKS = 4;
+
 export const STRATEGY = { CROSS_DEX: 0, TRIANGULAR: 1, LIQUIDATION: 2, ERC4626: 3 } as const;
 export const FLASH_SOURCE = { NONE: 0, UNIV4: 1, BALANCER_V2: 2, BALANCER_V3: 3, AAVE_V3: 4 } as const;
 export const VENUE = {
@@ -44,6 +46,12 @@ export interface Hop {
   data: Hex;
 }
 
+export interface PriceCheck {
+  pool: Address;
+  minSqrtPriceX96: bigint;
+  maxSqrtPriceX96: bigint;
+}
+
 export interface Plan {
   flashSource: number;
   flashNative: boolean;
@@ -53,6 +61,8 @@ export interface Plan {
   deadline: bigint;
   hops: readonly Hop[];
   extra: Hex;
+  /** Pre-swap sqrtPrice bands, checked on chain before the flash loan (GapGone on failure). */
+  checks: readonly PriceCheck[];
 }
 
 export interface LiquidationParams {
@@ -93,6 +103,15 @@ export const PLAN_ABI = [
       { name: 'deadline', type: 'uint64' },
       { name: 'hops', type: 'tuple[]', components: HOP_COMPONENTS },
       { name: 'extra', type: 'bytes' },
+      {
+        name: 'checks',
+        type: 'tuple[]',
+        components: [
+          { name: 'pool', type: 'address' },
+          { name: 'minSqrtPriceX96', type: 'uint160' },
+          { name: 'maxSqrtPriceX96', type: 'uint160' },
+        ],
+      },
     ],
   },
 ] as const;
@@ -163,6 +182,7 @@ export function decodePlan(payload: Hex): Plan {
       tokenIn: getAddress(h.tokenIn),
       tokenOut: getAddress(h.tokenOut),
     })),
+    checks: p.checks.map((c) => ({ ...c, pool: getAddress(c.pool) })),
   };
 }
 

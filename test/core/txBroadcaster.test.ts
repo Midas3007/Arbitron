@@ -3,6 +3,7 @@ import { describe, expect, it } from 'vitest';
 import { CHAINS } from '../../src/config/chains.js';
 import { CircuitBreaker } from '../../src/core/circuitBreaker.js';
 import { UNIFIED_EXECUTOR_ABI } from '../../src/core/executorAbi.js';
+import { GasTracker } from '../../src/core/gasTracker.js';
 import { NonceManager } from '../../src/core/nonceManager.js';
 import { STRATEGY } from '../../src/core/planCodec.js';
 import { StaticPriceSource } from '../../src/core/prices.js';
@@ -47,7 +48,7 @@ interface Harness {
   sim?: SimResult;
 }
 
-function harness(h: Harness = {}, over: Partial<BroadcasterConfig> = {}, clockStart = 1_800_000_000_000) {
+function harness(h: Harness = {}, over: Partial<BroadcasterConfig> = {}, clockStart = 1_800_000_000_000, extra: Partial<ConstructorParameters<typeof TxBroadcaster>[0]> = {}) {
   const sent: { hash: Hex; to: string; meta: SignMeta; tx: UnsignedTx }[] = [];
   let now = clockStart;
   const clock = () => now;
@@ -57,7 +58,8 @@ function harness(h: Harness = {}, over: Partial<BroadcasterConfig> = {}, clockSt
   const client = {
     getBlock: async () => ({ baseFeePerGas: 5_000_000n }),
     getBalance: async () => 10n ** 18n,
-    readContract: async () => 2_000_000_000n, // L1 fee
+    readContract: async ({ functionName }: { functionName: string }) =>
+      functionName === 'slot0' ? 79_228_162_514_264_337_593_543_950_336n : 2_000_000_000n, // slot0 or L1 fee
     estimateGas: async () => 21_000n,
     getTransactionReceipt: async ({ hash }: { hash: Hex }) => {
       if (hash !== minedHash()) throw new Error('not found');
@@ -102,11 +104,17 @@ function harness(h: Harness = {}, over: Partial<BroadcasterConfig> = {}, clockSt
     nonces: new NonceManager({ getTransactionCount: async () => 12 }, ANVIL_ADDR),
     send: async (raw) => keccak256(raw),
     clock,
+    ...extra,
   });
   return { b, sent, breaker, stop: () => clearInterval(advance) };
 }
 
-const req = { id: 'opp-1', strategyId: STRATEGY.CROSS_DEX, plan: crossDexPlan({ minProfit: 1n }) };
+const POOL = '0xd0b53D9277642d899DF5C87A3966A349A798F224' as const;
+const req = {
+  id: 'opp-1',
+  strategyId: STRATEGY.CROSS_DEX,
+  plan: crossDexPlan({ minProfit: 1n, hops: crossDexPlan().hops.map((x, i) => (i === 0 ? { ...x, pool: POOL } : x)) }),
+};
 
 describe('TxBroadcaster', () => {
   it('DRY_RUN: assesses and never signs', async () => {
@@ -183,5 +191,63 @@ describe('TxBroadcaster', () => {
     expect(out.status).toBe('stuck');
     expect(breaker.haltReason()).toMatch(/stuck nonce/);
     expect(await b.submit(req)).toMatchObject({ status: 'skipped', reason: expect.stringMatching(/circuit breaker/) });
+  });
+
+  it('kill switch stops live sending but not dry-run assessment', async () => {
+    const { b, sent, stop } = harness({ includeOnSend: 0 }, {}, undefined, { killSwitch: () => 'LIVE=0' });
+    expect(await b.submit(req)).toMatchObject({ status: 'skipped', reason: 'kill switch: LIVE=0' });
+    expect(sent).toHaveLength(0);
+    stop();
+    const dry = harness({}, { dryRun: true }, undefined, { killSwitch: () => 'LIVE=0' });
+    expect((await dry.b.submit(req)).status).toBe('dry-run');
+    dry.stop();
+  });
+
+  it('adds pre-swap price checks for V3-style hop pools when a tolerance is set', async () => {
+    const { b, stop } = harness({}, { dryRun: true, priceCheckToleranceBps: 10 });
+    const out = await b.submit(req);
+    stop();
+    if (out.status !== 'dry-run') throw new Error(out.status);
+    const [c] = out.assessment.plan.checks;
+    const q = 79_228_162_514_264_337_593_543_950_336n;
+    expect(out.assessment.checked).toBe(true);
+    expect(c!.pool).toBe(POOL);
+    // ±10 bps in price ≈ ±5 bps in sqrtPrice
+    expect(Number(((q - c!.minSqrtPriceX96) * 1_000_000n) / q)).toBeCloseTo(500, -1);
+    expect(Number(((c!.maxSqrtPriceX96 - q) * 1_000_000n) / q)).toBeCloseTo(500, -1);
+  });
+
+  it('caps the tip on unchecked trades', async () => {
+    const { b, stop } = harness({}, { dryRun: true, uncheckedMaxPriorityFeePerGas: 1_000n });
+    const out = await b.submit(req);
+    stop();
+    if (out.status !== 'dry-run') throw new Error(out.status);
+    expect(out.assessment.checked).toBe(false);
+    expect(out.assessment.bid.maxPriorityFeePerGas).toBe(1_000n);
+  });
+
+  it('records a timing breakdown on included trades', async () => {
+    const { b, stop } = harness({ includeOnSend: 0 });
+    const out = await b.submit({ ...req, pickedAt: 1_800_000_000_000 - 50, dataAgeMs: 300 });
+    stop();
+    if (out.status !== 'included') throw new Error(out.status);
+    const t = out.assessment.timing;
+    expect(t.dataAgeMs).toBe(300);
+    expect(t.signMs).toBeGreaterThanOrEqual(0);
+    expect(t.sendToLandedMs).toBeGreaterThanOrEqual(0);
+    expect(t.pickToLandedMs).toBeGreaterThanOrEqual(50);
+    expect(t.blockLanded).toBe(1n);
+  });
+
+  it('feeds measured gas back into later bids', async () => {
+    const tracker = new GasTracker();
+    for (let i = 0; i < 3; i++) {
+      const { b, stop } = harness({ includeOnSend: 0 }, {}, undefined, { gasTracker: tracker });
+      await b.submit(req);
+      stop();
+    }
+    const key = GasTracker.routeKey(1, [3, 5]);
+    expect(tracker.count(key)).toBe(3);
+    expect(tracker.estimate(key, 500_000n)).toBe(450_000n);
   });
 });

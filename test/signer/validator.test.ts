@@ -123,3 +123,31 @@ describe('SignBudget', () => {
     expect(() => b.take(2, 9)).not.toThrow();
   });
 });
+
+describe('signer validator: price checks', () => {
+  const pool = '0xd0b53D9277642d899DF5C87A3966A349A798F224' as const;
+  const withPools = (checks: import('../../src/core/planCodec.js').PriceCheck[]) =>
+    crossDexPlan({ hops: crossDexPlan().hops.map((h, i) => (i === 0 ? { ...h, pool } : h)), checks });
+
+  it('accepts a check on a hop pool', () => {
+    expect(run(executeTx(withPools([{ pool, minSqrtPriceX96: 1n, maxSqrtPriceX96: 2n }]))).kind).toBe('execute');
+  });
+  it('rejects a check on a pool the route does not trade', () => {
+    expect(() => run(executeTx(withPools([{ pool: '0x8888888888888888888888888888888888888888', minSqrtPriceX96: 1n, maxSqrtPriceX96: 2n }])))).toThrow(/not a hop pool/);
+  });
+  it('rejects an inverted band', () => {
+    expect(() => run(executeTx(withPools([{ pool, minSqrtPriceX96: 3n, maxSqrtPriceX96: 2n }])))).toThrow(/min > max/);
+  });
+});
+
+describe('retired executors', () => {
+  it('refuses to build a policy for a retired executor', async () => {
+    const { RETIRED_EXECUTORS } = await import('../../src/config/registry/retired.js');
+    (RETIRED_EXECUTORS.base as string[]).push(EXECUTOR);
+    try {
+      expect(() => buildChainPolicy('base', EXECUTOR)).toThrow(/retired/);
+    } finally {
+      (RETIRED_EXECUTORS.base as string[]).pop();
+    }
+  });
+});

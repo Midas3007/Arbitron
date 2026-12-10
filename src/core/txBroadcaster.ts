@@ -12,6 +12,7 @@
  */
 import {
   decodeEventLog,
+  parseAbi,
   type Address,
   type Hex,
   type PublicClient,
@@ -28,7 +29,8 @@ import type { CircuitBreaker } from './circuitBreaker.js';
 import { UNIFIED_EXECUTOR_ABI } from './executorAbi.js';
 import { estimateL1Fee } from './gas.js';
 import type { NonceManager } from './nonceManager.js';
-import { encodeExecute, type Plan } from './planCodec.js';
+import { GasTracker } from './gasTracker.js';
+import { MAX_PRICE_CHECKS, VENUE, encodeExecute, type Plan, type PriceCheck } from './planCodec.js';
 import { nativeWeiToToken, toUsd, tokenToNativeWei, type PriceSource } from './prices.js';
 import { sendRawTransaction } from './rpc.js';
 
@@ -46,6 +48,17 @@ export interface BroadcasterConfig {
   stuckTimeoutMs: number;
   /** Receipt polling interval; defaults to half the block time (min 100 ms). */
   pollMs?: number;
+  /** Tip formula; see bidding.ts. Default 'edge-share' (unchanged behaviour). */
+  tipMode?: 'edge-share' | 'all-in';
+  /** Bid per measured gas (rolling median of real fills) instead of the simulated estimate. Default off. */
+  useMeasuredGas?: boolean;
+  /** Tip cap when the plan carries no on-chain price check. Default: maxPriorityFeePerGas (no extra cap). */
+  uncheckedMaxPriorityFeePerGas?: bigint;
+  /**
+   * Band for the automatic pre-swap price checks, in price bps (±). 0 disables automatic checks.
+   * Wider = fewer trades aborted by unrelated small swaps, but more full-cost reverts when beaten.
+   */
+  priceCheckToleranceBps?: number;
 }
 
 export interface BroadcasterDeps {
@@ -61,10 +74,16 @@ export interface BroadcasterDeps {
   /** Required unless dryRun. */
   signer?: Signer;
   nonces?: NonceManager;
-  /** Private submission endpoint; when set, txs go ONLY here. */
+  /**
+   * Private submission endpoint. On sequencer chains (Base, OP, Arbitrum) there is no public
+   * mempool to leak to, so the tx goes to the private endpoint AND every public URL at once;
+   * first acceptance wins (field notes §4.1). On public-mempool chains it goes ONLY here.
+   */
   privateTxUrl?: string;
-  /** Otherwise raw txs are fanned out to all of these. */
   publicTxUrls?: readonly string[];
+  /** Returns a reason to halt live trading (kill switch), or null. */
+  killSwitch?: () => string | null;
+  gasTracker?: GasTracker;
   /** Injectable for tests. */
   send?: (rawTx: Hex) => Promise<Hex>;
   clock?: () => number;
@@ -74,6 +93,23 @@ export interface ExecutionRequest {
   id: string;
   strategyId: number;
   plan: Plan;
+  /** When the engine picked this opportunity (ms); start of the timing breakdown. */
+  pickedAt?: number;
+  /** Age of the price data at pick time (ms), if the engine knows it. */
+  dataAgeMs?: number;
+}
+
+/** Field notes §4: where the milliseconds go, per trade. */
+export interface Timing {
+  dataAgeMs?: number;
+  pickToSubmitMs?: number;
+  assessMs: number;
+  signMs?: number;
+  sendMs?: number;
+  sendToLandedMs?: number;
+  pickToLandedMs?: number;
+  blockAtSend?: bigint;
+  blockLanded?: bigint;
 }
 
 export interface Assessment {
@@ -90,6 +126,10 @@ export interface Assessment {
   nativeUsd: number;
   plan: Plan;
   data: Hex;
+  routeKey: string;
+  /** True if the final plan carries at least one on-chain price check. */
+  checked: boolean;
+  timing: Timing;
 }
 
 export type ExecutionOutcome =
@@ -109,6 +149,16 @@ export type ExecutionOutcome =
       assessment: Assessment;
     }
   | { status: 'stuck'; reason: string; assessment: Assessment };
+
+const SLOT0_ABI = parseAbi(['function slot0() view returns (uint160 sqrtPriceX96)']);
+const V3_LIKE = new Set<number>([VENUE.UNIV3, VENUE.PANCAKE_V3, VENUE.SLIPSTREAM]);
+
+/** sqrt(1 ± bps/1e4) band around sqrtP, computed in 1e9 fixed point. */
+function sqrtBand(sqrtP: bigint, bps: number): { min: bigint; max: bigint } {
+  const lo = BigInt(Math.floor(Math.sqrt(1 - bps / 10_000) * 1e9));
+  const hi = BigInt(Math.ceil(Math.sqrt(1 + bps / 10_000) * 1e9));
+  return { min: (sqrtP * lo) / 1_000_000_000n, max: (sqrtP * hi) / 1_000_000_000n };
+}
 
 const RETRYABLE_SEND = /already known|nonce too low|replacement transaction underpriced|known transaction/i;
 
@@ -133,6 +183,8 @@ export class TxBroadcaster {
 
     const halt = breaker.haltReason();
     if (halt) return this.skip(req, `circuit breaker: ${halt}`);
+    const killed = cfg.dryRun ? null : (this.d.killSwitch?.() ?? null);
+    if (killed) return this.skip(req, `kill switch: ${killed}`);
     if (!cfg.dryRun && this.d.nonces!.busy) return this.skip(req, 'tx already in flight');
 
     const token = getToken(this.d.chain.key, req.plan.flashToken);
@@ -161,6 +213,8 @@ export class TxBroadcaster {
           tip: a.bid.maxPriorityFeePerGas,
           costWei: a.bid.expectedCostWei,
           netUsd: a.netUsd.toFixed(4),
+          checked: a.checked,
+          timing: a.timing,
           dryRunTotalNetUsd: this.stats.dryRunNetUsd.toFixed(4),
         },
         'DRY_RUN: would execute',
@@ -174,16 +228,18 @@ export class TxBroadcaster {
   /** Simulation + costing + bidding. Returns an Assessment or a skip outcome. */
   async assess(req: ExecutionRequest, token: TokenInfo): Promise<Assessment | ExecutionOutcome> {
     const { client, simulator, prices, breaker, chain, cfg } = this.d;
-    const nowSec = Math.floor(this.clock() / 1000);
+    const t0 = this.clock();
+    const nowSec = Math.floor(t0 / 1000);
     const draft: Plan = { ...req.plan, deadline: BigInt(nowSec + cfg.deadlineSec) };
     const draftData = encodeExecute(req.strategyId, draft);
 
-    const [sim, block, tokenUsd, nativeUsd, balance] = await Promise.all([
+    const [sim, block, tokenUsd, nativeUsd, balance, autoChecks] = await Promise.all([
       simulator.simulate({ from: this.d.wallet, to: this.d.executor, data: draftData }),
       client.getBlock({ blockTag: 'latest' }),
       prices.usd(token.address),
       prices.usd(chain.wrappedNative),
       client.getBalance({ address: this.d.wallet }),
+      req.plan.checks.length > 0 ? Promise.resolve(req.plan.checks) : this.autoPriceChecks(req.plan),
     ]);
     if (!sim.ok) return this.skip(req, `simulation reverted: ${sim.error}`);
     if (sim.profit <= 0n) return this.skip(req, 'simulated profit <= 0');
@@ -205,6 +261,10 @@ export class TxBroadcaster {
       maxPriorityFeePerGas: baseFee,
     });
 
+    const routeKey = GasTracker.routeKey(draft.flashSource, draft.hops.map((h) => h.venue));
+    const checked = autoChecks.length > 0;
+    const gasBurnt = cfg.useMeasuredGas && this.d.gasTracker ? this.d.gasTracker.estimate(routeKey, sim.gasUsed) : sim.gasUsed;
+
     const profitWei = tokenToNativeWei(sim.profit, token.decimals, tokenUsd, nativeUsd);
     const bid = computeBid({
       ordering: chain.ordering,
@@ -217,6 +277,9 @@ export class TxBroadcaster {
       minPriorityFeePerGas: cfg.minPriorityFeePerGas,
       maxFeePerGas: cfg.maxFeePerGas,
       gasBufferBps: cfg.gasBufferBps,
+      mode: cfg.tipMode ?? 'edge-share',
+      gasBurnt,
+      uncheckedMaxPriorityFeePerGas: checked ? undefined : cfg.uncheckedMaxPriorityFeePerGas,
     });
     if (bid.maxFeePerGas < baseFee) return this.skip(req, `base fee ${baseFee} above MAX_FEE cap`);
 
@@ -235,7 +298,7 @@ export class TxBroadcaster {
     const minProfit = costInToken > req.plan.minProfit ? costInToken : req.plan.minProfit;
     if (minProfit > sim.profit) return this.skip(req, 'minProfit floor exceeds simulated profit');
 
-    const plan: Plan = { ...draft, minProfit };
+    const plan: Plan = { ...draft, minProfit, checks: autoChecks };
     return {
       simProfit: sim.profit,
       gasUsed: sim.gasUsed,
@@ -249,13 +312,46 @@ export class TxBroadcaster {
       nativeUsd,
       plan,
       data: encodeExecute(req.strategyId, plan),
+      routeKey,
+      checked,
+      timing: {
+        dataAgeMs: req.dataAgeMs,
+        pickToSubmitMs: req.pickedAt !== undefined ? t0 - req.pickedAt : undefined,
+        assessMs: this.clock() - t0,
+        blockAtSend: block.number ?? undefined,
+      },
     };
+  }
+
+  /**
+   * Builds pre-swap price checks for the V3-style pools on the route from their current slot0.
+   * If any pool has moved more than the tolerance by the time the tx executes, it reverts with
+   * GapGone for ~40k gas instead of burning the whole route (~480k on Base).
+   */
+  private async autoPriceChecks(plan: Plan): Promise<readonly PriceCheck[]> {
+    const bps = this.d.cfg.priceCheckToleranceBps ?? 0;
+    if (bps <= 0) return [];
+    const pools = [...new Set(plan.hops.filter((h) => V3_LIKE.has(h.venue)).map((h) => h.pool))].slice(0, MAX_PRICE_CHECKS);
+    const out: PriceCheck[] = [];
+    await Promise.all(
+      pools.map(async (pool) => {
+        try {
+          const sqrtP = await this.d.client.readContract({ address: pool, abi: SLOT0_ABI, functionName: 'slot0' });
+          const { min, max } = sqrtBand(sqrtP, bps);
+          out.push({ pool, minSqrtPriceX96: min, maxSqrtPriceX96: max });
+        } catch {
+          /* no check for this pool; the trade is then treated as unchecked if none succeed */
+        }
+      }),
+    );
+    return out;
   }
 
   private async broadcast(rawTx: Hex): Promise<Hex> {
     if (this.d.send) return this.d.send(rawTx);
-    if (this.d.privateTxUrl) return sendRawTransaction(this.d.privateTxUrl, rawTx);
-    const urls = this.d.publicTxUrls ?? [];
+    const publicUrls = this.d.publicTxUrls ?? [];
+    const sequencer = this.d.chain.ordering !== 'public-mempool';
+    const urls = this.d.privateTxUrl ? (sequencer ? [this.d.privateTxUrl, ...publicUrls] : [this.d.privateTxUrl]) : publicUrls;
     if (urls.length === 0) throw new Error('no submission endpoint configured');
     return Promise.any(urls.map((u) => sendRawTransaction(u, rawTx)));
   }
@@ -280,8 +376,12 @@ export class TxBroadcaster {
     let fees = { maxFeePerGas: a.bid.maxFeePerGas, maxPriorityFeePerGas: a.bid.maxPriorityFeePerGas };
     const hashes: Hex[] = [];
     try {
+      const ts = this.clock();
       const signed = await signExecute(fees);
+      const tSigned = this.clock();
       await this.broadcast(signed.rawTx);
+      a.timing.signMs = tSigned - ts;
+      a.timing.sendMs = this.clock() - tSigned;
       hashes.push(signed.hash);
       log.info({ hash: signed.hash, tip: fees.maxPriorityFeePerGas, maxFee: fees.maxFeePerGas, netUsd: a.netUsd.toFixed(4) }, 'tx sent');
     } catch (e) {
@@ -293,6 +393,7 @@ export class TxBroadcaster {
 
     // --- track, bump, cancel ---
     const started = this.clock();
+    const pickedAt = req.pickedAt;
     const deadlineMs = Number(a.plan.deadline) * 1000;
     const pollMs = cfg.pollMs ?? Math.max(100, Math.floor(chain.blockTimeMs / 2));
     let lastSend = started;
@@ -301,7 +402,13 @@ export class TxBroadcaster {
 
     for (;;) {
       const receipt = await this.findReceipt(hashes);
-      if (receipt) return { consumed: true, value: this.settle(a, token, receipt, bumps, log) };
+      if (receipt) {
+        const landed = this.clock();
+        a.timing.sendToLandedMs = landed - started;
+        if (pickedAt !== undefined) a.timing.pickToLandedMs = landed - pickedAt;
+        a.timing.blockLanded = receipt.blockNumber;
+        return { consumed: true, value: this.settle(a, token, receipt, bumps, log) };
+      }
 
       const now = this.clock();
       if (now - started > cfg.stuckTimeoutMs) {
@@ -399,6 +506,7 @@ export class TxBroadcaster {
     const netUsd = profitUsd - gasCostUsd;
 
     this.d.breaker.record({ reverted: reverted || isCancel, gasCostUsd, profitUsd });
+    if (!reverted && !isCancel) this.d.gasTracker?.record(a.routeKey, receipt.gasUsed);
     this.stats.included++;
     if (reverted) this.stats.reverted++;
     this.stats.realizedNetUsd += netUsd;
@@ -413,6 +521,8 @@ export class TxBroadcaster {
       costWei,
       realizedProfit,
       netUsd: netUsd.toFixed(4),
+      checked: a.checked,
+      timing: a.timing,
     };
     if (reverted || isCancel) log.warn(fields, 'tx included without profit');
     else log.info(fields, 'tx included: profit realised');

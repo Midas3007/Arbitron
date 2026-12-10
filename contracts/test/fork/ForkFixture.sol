@@ -140,13 +140,16 @@ abstract contract ForkFixture is Test, AllowlistSeeder {
     }
 
     function _execute(uint8 strategyId, Plan memory p) internal returns (uint256 profit, uint256 gasUsed) {
-        uint256 before = IERC20(p.flashToken).balanceOf(address(ex));
+        IERC20 t = IERC20(p.flashToken);
+        uint256 exBefore = t.balanceOf(address(ex));
+        uint256 ownerBefore = t.balanceOf(ex.owner());
         vm.prank(operator);
         uint256 g = gasleft();
         profit = ex.execute(strategyId, abi.encode(p));
         gasUsed = g - gasleft();
         assertGt(profit, 0, "no profit");
-        assertEq(IERC20(p.flashToken).balanceOf(address(ex)) - before, profit, "profit != balance delta");
+        assertEq(t.balanceOf(ex.owner()) - ownerBefore, profit, "profit not swept to owner");
+        assertEq(t.balanceOf(address(ex)), exBefore, "executor kept a float");
         assertEq(address(ex).balance, 0, "native dust left in executor");
     }
 

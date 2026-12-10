@@ -69,6 +69,18 @@ struct Plan {
     Hop[] hops;
     /// LIQUIDATION: abi.encode(LiquidationParams). Empty otherwise.
     bytes extra;
+    /// Pre-swap price checks, run before the flash loan. If any pool has moved outside the
+    /// band the bot simulated against, the call reverts with GapGone for a fraction of the gas
+    /// a full failed route costs (the "beaten in the race" case).
+    PriceCheck[] checks;
+}
+
+/// @notice sqrtPriceX96 band for a concentrated-liquidity pool (UniV3 / PancakeV3 / Slipstream:
+/// any pool whose slot0() returns sqrtPriceX96 as its first word).
+struct PriceCheck {
+    address pool;
+    uint160 minSqrtPriceX96;
+    uint160 maxSqrtPriceX96;
 }
 
 struct LiquidationParams {

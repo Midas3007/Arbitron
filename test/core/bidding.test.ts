@@ -57,3 +57,33 @@ describe('bumpFees', () => {
     expect(bumpFees({ maxFeePerGas: 1000n, maxPriorityFeePerGas: 100n }, { maxFeePerGas: 1100n, maxPriorityFeePerGas: 10_000n })).toBeNull();
   });
 });
+
+describe('all-in mode and measured gas (field notes §2)', () => {
+  it('all-in: base fee + tip = share of gross', () => {
+    const b = computeBid({ ...base, ordering: 'priority-fee', mode: 'all-in' });
+    const l2Paid = b.expectedCostWei - base.l1FeeWei;
+    const total = b.expectedCostWei;
+    // total cost ≈ 50% of profit (integer rounding of the per-gas tip only)
+    expect(Number(total) / Number(base.profitWei)).toBeCloseTo(0.5, 3);
+    expect(l2Paid).toBeGreaterThan(0n);
+  });
+
+  it('all-in never pays more than edge-share', () => {
+    for (const profitWei of [10n ** 13n, 5n * 10n ** 13n, 10n ** 15n, 10n ** 17n]) {
+      const a = computeBid({ ...base, profitWei, ordering: 'priority-fee', mode: 'all-in' });
+      const e = computeBid({ ...base, profitWei, ordering: 'priority-fee' });
+      expect(a.expectedCostWei).toBeLessThanOrEqual(e.expectedCostWei);
+    }
+  });
+
+  it('dividing by real (lower) gas bids more gwei for the same money', () => {
+    const est = computeBid({ ...base, ordering: 'priority-fee' });
+    const real = computeBid({ ...base, ordering: 'priority-fee', gasBurnt: 460_000n });
+    expect(real.maxPriorityFeePerGas).toBeGreaterThan(est.maxPriorityFeePerGas);
+  });
+
+  it('unchecked cap', () => {
+    expect(computeBid({ ...base, ordering: 'priority-fee', uncheckedMaxPriorityFeePerGas: 7n }).maxPriorityFeePerGas).toBe(7n);
+  });
+});
+

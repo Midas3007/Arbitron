@@ -5,3 +5,5 @@ export * from './env.js';
 export * from './registry/tokens.js';
 export * from './registry/venues.js';
 export * from './allowlist.js';
+export * from './registry/retired.js';
+export * from './registry/rivals.js';

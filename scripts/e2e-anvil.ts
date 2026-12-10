@@ -156,6 +156,7 @@ async function main(): Promise<void> {
         { venue: VENUE.SLIPSTREAM, venueKey: P.slipstream!.factories[0]!, pool: slipPool, tokenIn: WETH, tokenOut: USDC, minOut: 0n, data: hopData.tickSpacing(100) },
       ],
       extra: '0x',
+      checks: [],
     });
     let best: { size: bigint; profit: bigint } | undefined;
     for (const usd of [2_000n, 5_000n, 10_000n, 20_000n, 40_000n, 80_000n]) {
@@ -205,20 +206,24 @@ async function main(): Promise<void> {
     signerClient = new SignerClient(socketPath);
     must((await signerClient.address()) === operator, 'signer address mismatch');
 
-    const before = await client.readContract({ address: USDC, abi: erc20, functionName: 'balanceOf', args: [executor] });
+    const ownerAddr = privateKeyToAccount(OWNER_KEY).address;
+    const before = await client.readContract({ address: USDC, abi: erc20, functionName: 'balanceOf', args: [ownerAddr] });
     const breaker = new CircuitBreaker(breakerCfg);
     const live = await new TxBroadcaster({
       ...common,
       breaker,
-      cfg: { ...cfg, dryRun: false },
+      cfg: { ...cfg, dryRun: false, priceCheckToleranceBps: 10 },
       signer: signerClient,
       nonces: new NonceManager(client, operator),
     }).submit(req);
     must(live.status === 'included', `live returned ${live.status}: ${'reason' in live ? live.reason : ''}`);
     must(!live.reverted, 'tx reverted');
     must(live.realizedProfit > 0n, 'no realised profit');
-    const after = await client.readContract({ address: USDC, abi: erc20, functionName: 'balanceOf', args: [executor] });
-    must(after - before === live.realizedProfit, 'executor balance delta != Executed.profit');
+    must(live.assessment.checked, 'live trade carried no pre-swap price check');
+    const after = await client.readContract({ address: USDC, abi: erc20, functionName: 'balanceOf', args: [ownerAddr] });
+    must(after - before === live.realizedProfit, 'owner balance delta != Executed.profit');
+    const float = await client.readContract({ address: USDC, abi: erc20, functionName: 'balanceOf', args: [executor] });
+    must(float === 0n, `executor kept a float of ${float}`);
 
     // A tx the signer must refuse: arbitrary calldata to the executor.
     const refused = await signerClient
@@ -235,6 +240,7 @@ async function main(): Promise<void> {
         gasUsed: live.gasUsed,
         realizedProfitUsdc: Number(live.realizedProfit) / 1e6,
         netUsd: live.netUsd.toFixed(2),
+        timing: live.assessment.timing,
         breaker: breaker.snapshot(),
       },
       'E2E PASSED',

@@ -837,6 +837,32 @@ export const UNIFIED_EXECUTOR_ABI = [
   },
   {
     "type": "error",
+    "name": "GapGone",
+    "inputs": [
+      {
+        "name": "pool",
+        "type": "address",
+        "internalType": "address"
+      },
+      {
+        "name": "sqrtPriceX96",
+        "type": "uint256",
+        "internalType": "uint256"
+      },
+      {
+        "name": "minSqrtPriceX96",
+        "type": "uint256",
+        "internalType": "uint256"
+      },
+      {
+        "name": "maxSqrtPriceX96",
+        "type": "uint256",
+        "internalType": "uint256"
+      }
+    ]
+  },
+  {
+    "type": "error",
     "name": "HookNotAllowed",
     "inputs": [
       {
@@ -993,6 +1019,11 @@ export const UNIFIED_EXECUTOR_ABI = [
         "internalType": "address"
       }
     ]
+  },
+  {
+    "type": "error",
+    "name": "TooManyChecks",
+    "inputs": []
   },
   {
     "type": "error",

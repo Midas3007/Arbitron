@@ -29,6 +29,7 @@ export function crossDexPlan(over: Partial<Plan> = {}): Plan {
     ],
     extra: '0x',
     ...over,
+    checks: over.checks ?? [],
   };
 }
 

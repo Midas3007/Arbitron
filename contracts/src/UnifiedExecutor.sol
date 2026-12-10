@@ -28,6 +28,7 @@ import {
     Hop,
     Plan,
     LiquidationParams,
+    PriceCheck,
     VenueConfig,
     PoolKey
 } from "./libraries/ExecutorTypes.sol";
@@ -58,6 +59,7 @@ contract UnifiedExecutor is Ownable2Step, IUnlockCallback {
     uint160 internal constant MIN_SQRT_PRICE_PLUS_ONE = 4295128740;
     uint160 internal constant MAX_SQRT_PRICE_MINUS_ONE = 1461446703485210103287273052203988822378723970341;
     uint256 internal constant MAX_HOPS = 6;
+    uint256 internal constant MAX_CHECKS = 4;
     uint8 internal constant MODE_V4_FLASH = 1;
     uint8 internal constant MODE_V4_HOPS = 2;
 
@@ -131,6 +133,9 @@ contract UnifiedExecutor is Ownable2Step, IUnlockCallback {
     error PartialFill();
     error InsufficientOutput(uint256 out, uint256 minOut);
     error InsufficientProfit(uint256 balanceBefore, uint256 balanceAfter, uint256 minProfit);
+    /// @notice A pre-swap price check failed: someone moved the pool first.
+    error GapGone(address pool, uint256 sqrtPriceX96, uint256 minSqrtPriceX96, uint256 maxSqrtPriceX96);
+    error TooManyChecks();
     /// The route lost money: the executor cannot repay the flash principal (+ fee).
     error RepaymentShortfall(address token, uint256 needed, uint256 available);
     error NativeSenderNotAllowed();
@@ -173,6 +178,8 @@ contract UnifiedExecutor is Ownable2Step, IUnlockCallback {
         _status = 1;
 
         Plan memory plan = abi.decode(payload, (Plan));
+        // Cheapest possible exit when we've lost the race: before validation, before the flash loan.
+        _checkPrices(plan.checks);
         bool usesV4 = _validate(strategyId, plan);
 
         IERC20 token = IERC20(plan.flashToken);
@@ -210,8 +217,24 @@ contract UnifiedExecutor is Ownable2Step, IUnlockCallback {
             revert InsufficientProfit(balanceBefore, balanceAfter, plan.minProfit);
         }
         profit = balanceAfter - balanceBefore;
+        // Zero float: profit leaves the contract in the same transaction.
+        token.safeTransfer(owner(), profit);
         emit Executed(strategyId, src, plan.flashToken, profit);
         _status = 0;
+    }
+
+    function _checkPrices(PriceCheck[] memory checks) internal view {
+        uint256 n = checks.length;
+        if (n > MAX_CHECKS) revert TooManyChecks();
+        for (uint256 i; i < n; ++i) {
+            PriceCheck memory c = checks[i];
+            // Bounded-gas staticcall: a bogus pool can't burn the tx budget.
+            (bool ok, bytes memory ret) = c.pool.staticcall{gas: 10_000}(abi.encodeWithSelector(0x3850c7bd)); // slot0()
+            uint256 sqrtP = ok && ret.length >= 32 ? abi.decode(ret, (uint256)) : 0;
+            if (sqrtP < c.minSqrtPriceX96 || sqrtP > c.maxSqrtPriceX96) {
+                revert GapGone(c.pool, sqrtP, c.minSqrtPriceX96, c.maxSqrtPriceX96);
+            }
+        }
     }
 
     // ===================================================================== flash callbacks

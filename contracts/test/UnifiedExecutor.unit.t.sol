@@ -5,7 +5,7 @@ import {Test} from "forge-std/Test.sol";
 import {Ownable} from "@openzeppelin/contracts/access/Ownable.sol";
 import {UnifiedExecutor} from "../src/UnifiedExecutor.sol";
 import {IERC20} from "@openzeppelin/contracts/token/ERC20/IERC20.sol";
-import {Strategy, FlashSource, Venue, Hop, Plan, LiquidationParams, PoolKey} from "../src/libraries/ExecutorTypes.sol";
+import {Strategy, FlashSource, Venue, Hop, Plan, LiquidationParams, PoolKey, PriceCheck} from "../src/libraries/ExecutorTypes.sol";
 import {IUnlockCallback} from "../src/interfaces/IExternal.sol";
 
 /// @dev Stand-in PoolManager: unlock() calls straight back, like the real one.
@@ -375,6 +375,16 @@ contract MockV3Pool {
         (tokenIn0, tokenIn1) = (t0, t1);
     }
 
+    uint160 public sqrtP = 79228162514264337593543950336; // 1.0 in Q96
+
+    function setSqrtPrice(uint160 p) external {
+        sqrtP = p;
+    }
+
+    function slot0() external view returns (uint160, int24, uint16, uint16, uint16, uint8, bool) {
+        return (sqrtP, 0, 0, 0, 0, 0, true);
+    }
+
     function swap(address recipient, bool zeroForOne, int256 amountSpecified, uint160, bytes calldata)
         external
         returns (int256 a0, int256 a1)
@@ -441,6 +451,54 @@ contract UnifiedExecutorV3HopTest is Test {
         // 100 -> 101 -> 102.01
         assertEq(profit, 2.01e18);
         assertEq(t1.balanceOf(address(ex)), 0);
+        // Zero float: profit went to the owner in the same tx; the executor keeps only its start balance.
+        assertEq(t0.balanceOf(address(this)), 2.01e18);
+        assertEq(t0.balanceOf(address(ex)), 1_000e18);
+    }
+
+    function _check(uint160 lo, uint160 hi) internal view returns (Plan memory p) {
+        p = _plan();
+        p.checks = new PriceCheck[](1);
+        p.checks[0] = PriceCheck(address(pool), lo, hi);
+    }
+
+    function test_priceCheck_passesInsideBand() public {
+        uint160 q = pool.sqrtP();
+        vm.prank(operator);
+        assertEq(ex.execute(Strategy.CROSS_DEX, abi.encode(_check(q - 1, q + 1))), 2.01e18);
+    }
+
+    function test_priceCheck_gapGoneRevertsEarlyAndCheaply() public {
+        uint160 q = pool.sqrtP();
+        pool.setSqrtPrice(q + 1_000); // a rival moved the pool after our simulation
+        bytes memory payload = abi.encode(_check(q - 1, q + 1));
+        vm.prank(operator);
+        uint256 g = gasleft();
+        try ex.execute(Strategy.CROSS_DEX, payload) {
+            fail();
+        } catch (bytes memory err) {
+            assertEq(err, abi.encodeWithSelector(UnifiedExecutor.GapGone.selector, address(pool), uint256(q + 1_000), uint256(q - 1), uint256(q + 1)));
+        }
+        uint256 used = g - gasleft();
+        emit log_named_uint("gas used by a GapGone revert (excl. 21k base + calldata)", used);
+        assertLt(used, 30_000);
+    }
+
+    function test_priceCheck_missingPoolTreatedAsGone() public {
+        Plan memory p = _plan();
+        p.checks = new PriceCheck[](1);
+        p.checks[0] = PriceCheck(makeAddr("nopool"), 1, type(uint160).max);
+        vm.prank(operator);
+        vm.expectRevert();
+        ex.execute(Strategy.CROSS_DEX, abi.encode(p));
+    }
+
+    function test_priceCheck_atMostFour() public {
+        Plan memory p = _plan();
+        p.checks = new PriceCheck[](5);
+        vm.prank(operator);
+        vm.expectRevert(UnifiedExecutor.TooManyChecks.selector);
+        ex.execute(Strategy.CROSS_DEX, abi.encode(p));
     }
 
     function test_v3Hop_partialFillReverts() public {

@@ -110,3 +110,11 @@ CHAIN=base OWNER_ADDRESS=0xCold... EXECUTION_WALLET=0xHot... forge script contra
 ```
 
 Ownership then passes through Ownable2Step: `OWNER_ADDRESS` must call `acceptOwnership()`.
+
+## Pre-swap price checks and zero float
+
+- `Plan.checks` (max 4): `{pool, minSqrtPriceX96, maxSqrtPriceX96}` for UniV3/PancakeV3/Slipstream pools. Read with a
+  10k-gas-bounded `slot0()` staticcall before validation and before the flash loan; outside the band → `GapGone(pool, sqrtP, min, max)`.
+  The signer only accepts checks on pools the route itself trades.
+- Lost race on Base (UniV3 → Slipstream, 20k USDC, gap closed by a rival): 478,234 gas without a check, 19,303 with one.
+- Profit is transferred to `owner()` at the end of `execute()`; the executor holds nothing between trades (+4.6k gas).
