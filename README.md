@@ -1,3 +1,5 @@
+<p align="center"><img src="assets/logo.svg" alt="Arbitron" width="700"></p>
+
 # Arbitron
 
 Modular multi-chain EVM arbitrage and liquidation engine. Primary chains are **Base** and **Arbitrum**. **Polygon PoS**, **OP Mainnet** and **Avalanche C-Chain** are typed templates you can switch on.
