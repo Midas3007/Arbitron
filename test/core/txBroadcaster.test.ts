@@ -13,6 +13,7 @@ import { EnvKeySigner } from '../../src/signer/backends.js';
 import type { Signer, UnsignedTx } from '../../src/signer/client.js';
 import type { SignMeta } from '../../src/signer/protocol.js';
 import { nullLogger } from '../../src/utils/logger.js';
+import { sleep } from '../../src/utils/mutex.js';
 import { ANVIL_ADDR, ANVIL_KEY, EXECUTOR, USDC, crossDexPlan } from '../signer/fixtures.js';
 
 const chain = CHAINS.base;
@@ -249,5 +250,59 @@ describe('TxBroadcaster', () => {
     const key = GasTracker.routeKey(1, [3, 5]);
     expect(tracker.count(key)).toBe(3);
     expect(tracker.estimate(key, 500_000n)).toBe(450_000n);
+  });
+});
+
+describe('TxBroadcaster: two trades in flight', () => {
+  it('sends a second trade on the next nonce while the first is landing, and refuses a third', async () => {
+    const sent: { nonce: number; hash: Hex }[] = [];
+    let mined = new Set<Hex>();
+    const client = {
+      getBlock: async () => ({ baseFeePerGas: 5_000_000n, number: 1n }),
+      getBalance: async () => 10n ** 18n,
+      readContract: async ({ functionName }: { functionName: string }) =>
+        functionName === 'slot0' ? 79_228_162_514_264_337_593_543_950_336n : 2_000_000_000n,
+      estimateGas: async () => 21_000n,
+      getTransactionReceipt: async ({ hash }: { hash: Hex }) => {
+        if (!mined.has(hash)) throw new Error('not found');
+        return { transactionHash: hash, blockNumber: 2n, status: 'success', to: EXECUTOR, gasUsed: 450_000n, effectiveGasPrice: 6_000_000n, logs: [executedLog(9_000_000n)] };
+      },
+    } as unknown as PublicClient;
+    const key = new EnvKeySigner(ANVIL_KEY);
+    const nonces = new NonceManager({ getTransactionCount: async () => 40 }, ANVIL_ADDR, 2);
+    const b = new TxBroadcaster({
+      chain,
+      client,
+      simulator: { simulate: async () => ({ ok: true, profit: 10_000_000n, gasUsed: 450_000n }) },
+      prices,
+      breaker: new CircuitBreaker({ revertRateThreshold: 0.3, revertWindow: 20, dailyGasCapUsd: 50, dailyDrawdownCapUsd: 100, sanityMaxProfitBps: 1_000 }),
+      executor: EXECUTOR,
+      wallet: ANVIL_ADDR,
+      cfg: { ...cfg, replaceAfterMs: 10_000 },
+      logger: nullLogger,
+      signer: {
+        address: async () => ANVIL_ADDR,
+        sign: async (tx) => {
+          const rawTx = await key.signTransaction({ type: 'eip1559', value: 0n, ...tx });
+          sent.push({ nonce: tx.nonce, hash: keccak256(rawTx) });
+          return { rawTx, hash: keccak256(rawTx), from: ANVIL_ADDR };
+        },
+      },
+      nonces,
+      send: async (raw) => keccak256(raw),
+    });
+    const other = (pool: Hex) => ({ ...req, plan: { ...req.plan, hops: req.plan.hops.map((x, i) => (i === 0 ? { ...x, pool } : { ...x, pool: `0x${pool.slice(4)}ff` as Hex })) } });
+    const p1 = b.submit(req);
+    await sleep(5);
+    // same pools as trade 1 -> refused
+    expect(await b.submit(req)).toMatchObject({ status: 'skipped', reason: expect.stringMatching(/shares a pool/) });
+    const p2 = b.submit(other('0x1234567890123456789012345678901234567890'));
+    await sleep(5);
+    expect(await b.submit(other('0xabcdefabcdefabcdefabcdefabcdefabcdefabcd'))).toMatchObject({ status: 'skipped', reason: expect.stringMatching(/in flight/) });
+    expect(sent.map((s) => s.nonce)).toEqual([40, 41]);
+    mined = new Set(sent.map((s) => s.hash));
+    expect((await p1).status).toBe('included');
+    expect((await p2).status).toBe('included');
+    expect(nonces.inFlightCount).toBe(0);
   });
 });

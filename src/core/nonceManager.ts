@@ -1,10 +1,14 @@
 /**
- * Per-chain nonce management.
+ * Per-chain nonce management with a bounded number of trades in flight.
  *
- * Policy: ONE in-flight transaction per chain. The chain lock is held from nonce allocation
- * through sign -> send -> inclusion (or replacement/cancel). On 200-300 ms L2s an arbitrage tx is
- * either in the next couple of blocks or worthless, so serialising costs almost nothing, while it
- * makes nonce gaps (which would freeze every later tx) structurally impossible.
+ *   - Allocation is serialised: the mutex is held from nonce allocation through sign -> send,
+ *     so we always know whether a nonce was consumed before handing out the next one. Nonce gaps
+ *     (which would freeze every later tx) are therefore impossible.
+ *   - Inclusion tracking happens OUTSIDE the mutex, in one of `maxInFlight` slots. With 2 slots the
+ *     next trade can go out while the previous one is landing (field notes §4.6).
+ *
+ * If a tx in flight gets stuck, txs behind it on later nonces can't land either; the broadcaster's
+ * replace/cancel logic and the stuck-nonce breaker handle that case.
  */
 import type { Address, PublicClient } from 'viem';
 import { Mutex } from '../utils/mutex.js';
@@ -16,14 +20,35 @@ export interface NonceSource {
 export class NonceManager {
   private readonly mutex = new Mutex();
   private next?: number;
+  private inFlight = 0;
 
   constructor(
     private readonly source: NonceSource | PublicClient,
     private readonly address: Address,
-  ) {}
+    readonly maxInFlight = 1,
+  ) {
+    if (maxInFlight < 1) throw new Error('maxInFlight must be >= 1');
+  }
 
+  /** True when no new trade can start right now. */
   get busy(): boolean {
-    return this.mutex.locked;
+    return this.mutex.locked || this.inFlight >= this.maxInFlight;
+  }
+
+  get inFlightCount(): number {
+    return this.inFlight;
+  }
+
+  /** Reserves an in-flight slot; returns its release function, or null if all slots are taken. */
+  tryAcquireSlot(): (() => void) | null {
+    if (this.inFlight >= this.maxInFlight) return null;
+    this.inFlight++;
+    let released = false;
+    return () => {
+      if (released) return;
+      released = true;
+      this.inFlight--;
+    };
   }
 
   /** Forget the cached nonce; the next allocation re-reads it from the node. */
@@ -56,7 +81,7 @@ export class NonceManager {
     });
   }
 
-  /** Non-blocking variant: returns null immediately if a tx is already in flight. */
+  /** Non-blocking variant: returns null immediately if allocation is busy. */
   async tryWithNonce<T>(fn: (nonce: number) => Promise<{ consumed: boolean; value: T }>): Promise<T | null> {
     if (this.mutex.locked) return null;
     return this.withNonce(fn);

@@ -150,6 +150,7 @@ export type ExecutionOutcome =
     }
   | { status: 'stuck'; reason: string; assessment: Assessment };
 
+const ZERO = '0x0000000000000000000000000000000000000000';
 const SLOT0_ABI = parseAbi(['function slot0() view returns (uint160 sqrtPriceX96)']);
 const V3_LIKE = new Set<number>([VENUE.UNIV3, VENUE.PANCAKE_V3, VENUE.SLIPSTREAM]);
 
@@ -165,9 +166,12 @@ const RETRYABLE_SEND = /already known|nonce too low|replacement transaction unde
 export class TxBroadcaster {
   readonly stats = { submitted: 0, skipped: 0, dryRun: 0, dryRunNetUsd: 0, included: 0, reverted: 0, realizedNetUsd: 0 };
   private readonly clock: () => number;
+  private readonly inFlightPools = new Set<string>();
+  private readonly gasTracker: GasTracker;
 
   constructor(private readonly d: BroadcasterDeps) {
     this.clock = d.clock ?? Date.now;
+    this.gasTracker = d.gasTracker ?? new GasTracker();
     if (!d.cfg.dryRun && (!d.signer || !d.nonces)) throw new Error('live mode requires a signer and a nonce manager');
   }
 
@@ -185,7 +189,11 @@ export class TxBroadcaster {
     if (halt) return this.skip(req, `circuit breaker: ${halt}`);
     const killed = cfg.dryRun ? null : (this.d.killSwitch?.() ?? null);
     if (killed) return this.skip(req, `kill switch: ${killed}`);
-    if (!cfg.dryRun && this.d.nonces!.busy) return this.skip(req, 'tx already in flight');
+    if (!cfg.dryRun && this.d.nonces!.busy) return this.skip(req, `${this.d.nonces!.maxInFlight} tx(s) already in flight`);
+    // Two trades in flight must not touch the same pool: the second was simulated without the
+    // first's effect and would revert (or worse, fill at a stale price).
+    const pools = req.plan.hops.map((h) => h.pool.toLowerCase()).filter((p) => p !== ZERO);
+    if (!cfg.dryRun && pools.some((p) => this.inFlightPools.has(p))) return this.skip(req, 'route shares a pool with a trade in flight');
 
     const token = getToken(this.d.chain.key, req.plan.flashToken);
     if (!token) return this.skip(req, `flash token ${req.plan.flashToken} not in registry`);
@@ -222,7 +230,15 @@ export class TxBroadcaster {
       return { status: 'dry-run', assessment: a };
     }
 
-    return this.d.nonces!.withNonce((nonce) => this.sendAndTrack(req, token, a as Assessment, nonce));
+    const release = this.d.nonces!.tryAcquireSlot();
+    if (!release) return this.skip(req, 'no in-flight slot free');
+    for (const p of pools) this.inFlightPools.add(p);
+    try {
+      return await this.sendAndTrack(req, token, a);
+    } finally {
+      for (const p of pools) this.inFlightPools.delete(p);
+      release();
+    }
   }
 
   /** Simulation + costing + bidding. Returns an Assessment or a skip outcome. */
@@ -263,7 +279,7 @@ export class TxBroadcaster {
 
     const routeKey = GasTracker.routeKey(draft.flashSource, draft.hops.map((h) => h.venue));
     const checked = autoChecks.length > 0;
-    const gasBurnt = cfg.useMeasuredGas && this.d.gasTracker ? this.d.gasTracker.estimate(routeKey, sim.gasUsed) : sim.gasUsed;
+    const gasBurnt = cfg.useMeasuredGas ? this.gasTracker.estimate(routeKey, sim.gasUsed) : sim.gasUsed;
 
     const profitWei = tokenToNativeWei(sim.profit, token.decimals, tokenUsd, nativeUsd);
     const bid = computeBid({
@@ -360,11 +376,11 @@ export class TxBroadcaster {
     req: ExecutionRequest,
     token: TokenInfo,
     a: Assessment,
-    nonce: number,
-  ): Promise<{ consumed: boolean; value: ExecutionOutcome }> {
+  ): Promise<ExecutionOutcome> {
     const { signer, logger, cfg, chain } = this.d;
     const caps = { maxFeePerGas: cfg.maxFeePerGas, maxPriorityFeePerGas: cfg.maxPriorityFeePerGas };
-    const log = logger.child({ id: req.id, nonce });
+    let nonce = -1;
+    let log = logger.child({ id: req.id });
 
     const signExecute = (fees: { maxFeePerGas: bigint; maxPriorityFeePerGas: bigint }) =>
       signer!.sign(
@@ -372,24 +388,30 @@ export class TxBroadcaster {
         { kind: 'execute', flashToken: { symbol: token.symbol, decimals: token.decimals }, expectedProfit: a.simProfit, opportunityId: req.id },
       );
 
-    // --- initial send ---
+    // --- initial send: under the nonce lock, so we know the nonce was consumed before the next trade ---
     let fees = { maxFeePerGas: a.bid.maxFeePerGas, maxPriorityFeePerGas: a.bid.maxPriorityFeePerGas };
     const hashes: Hex[] = [];
-    try {
-      const ts = this.clock();
-      const signed = await signExecute(fees);
-      const tSigned = this.clock();
-      await this.broadcast(signed.rawTx);
-      a.timing.signMs = tSigned - ts;
-      a.timing.sendMs = this.clock() - tSigned;
-      hashes.push(signed.hash);
-      log.info({ hash: signed.hash, tip: fees.maxPriorityFeePerGas, maxFee: fees.maxFeePerGas, netUsd: a.netUsd.toFixed(4) }, 'tx sent');
-    } catch (e) {
-      const msg = (e as Error).message;
-      if (/nonce too low/i.test(msg)) this.d.nonces!.invalidate();
-      log.warn({ err: msg }, 'send failed');
-      return { consumed: false, value: { status: 'send-failed', reason: msg, assessment: a } };
-    }
+    const failure = await this.d.nonces!.withNonce(async (n) => {
+      nonce = n;
+      log = logger.child({ id: req.id, nonce });
+      try {
+        const ts = this.clock();
+        const signed = await signExecute(fees);
+        const tSigned = this.clock();
+        await this.broadcast(signed.rawTx);
+        a.timing.signMs = tSigned - ts;
+        a.timing.sendMs = this.clock() - tSigned;
+        hashes.push(signed.hash);
+        log.info({ hash: signed.hash, tip: fees.maxPriorityFeePerGas, maxFee: fees.maxFeePerGas, netUsd: a.netUsd.toFixed(4) }, 'tx sent');
+        return { consumed: true, value: null };
+      } catch (e) {
+        const msg = (e as Error).message;
+        if (/nonce too low/i.test(msg)) this.d.nonces!.invalidate();
+        log.warn({ err: msg }, 'send failed');
+        return { consumed: false, value: msg };
+      }
+    });
+    if (failure !== null) return { status: 'send-failed', reason: failure, assessment: a };
 
     // --- track, bump, cancel ---
     const started = this.clock();
@@ -407,7 +429,7 @@ export class TxBroadcaster {
         a.timing.sendToLandedMs = landed - started;
         if (pickedAt !== undefined) a.timing.pickToLandedMs = landed - pickedAt;
         a.timing.blockLanded = receipt.blockNumber;
-        return { consumed: true, value: this.settle(a, token, receipt, bumps, log) };
+        return this.settle(a, token, receipt, bumps, log);
       }
 
       const now = this.clock();
@@ -416,7 +438,7 @@ export class TxBroadcaster {
         this.d.breaker.trip(`stuck nonce on ${chain.key}: ${reason}`);
         this.d.nonces!.invalidate();
         log.error({ hashes }, reason);
-        return { consumed: true, value: { status: 'stuck', reason, assessment: a } };
+        return { status: 'stuck', reason, assessment: a };
       }
 
       if (now - lastSend >= cfg.replaceAfterMs) {
@@ -506,7 +528,7 @@ export class TxBroadcaster {
     const netUsd = profitUsd - gasCostUsd;
 
     this.d.breaker.record({ reverted: reverted || isCancel, gasCostUsd, profitUsd });
-    if (!reverted && !isCancel) this.d.gasTracker?.record(a.routeKey, receipt.gasUsed);
+    if (!reverted && !isCancel) this.gasTracker.record(a.routeKey, receipt.gasUsed);
     this.stats.included++;
     if (reverted) this.stats.reverted++;
     this.stats.realizedNetUsd += netUsd;

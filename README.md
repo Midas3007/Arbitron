@@ -142,7 +142,7 @@ Your field notes override the spec where they disagree. Here is where each lesso
 
 | lesson | what changed | measured |
 |---|---|---|
-| §3 check the price before the swap | `Plan.checks`: up to 4 pool `sqrtPriceX96` bands checked before the flash loan; `GapGone` on failure. The broadcaster can attach them automatically from `slot0` (`PRICE_CHECK_TOLERANCE_BPS`, off by default) | lost race on real Base pools: **19,303 gas vs 478,234** without the check (+21k base either way) |
+| §3 check the price before the swap | `Plan.checks`: up to 4 pool `sqrtPriceX96` bands checked before the flash loan; `GapGone` on failure. The broadcaster can attach them automatically from `slot0` (`PRICE_CHECK_TOLERANCE_BPS`, default 10 = ±0.1%) | lost race on real Base pools: **19,303 gas vs 478,234** without the check (+21k base either way) |
 | §0 never hold a float | profit is sent to the owner wallet inside `execute()` | +4.6k gas on a winning trade (~1%) |
 | §3 retire old contracts | `src/config/registry/retired.ts`; engine won't boot and signer won't sign for a retired executor | |
 | §4 measure the signer | `npm run bench:signer` | daemon adds **0.40 ms** median (0.88 vs 0.48 ms in-process), under the 1 ms bar, so it stays |
@@ -151,17 +151,19 @@ Your field notes override the spec where they disagree. Here is where each lesso
 | §7 kill switch | `LIVE=0`, or `touch ./var/KILL` (no restart) | |
 | §7 settings as clamped env vars | every money/speed setting has a hard range; out of range = refuse to boot | |
 | §2.1 measured gas | `GasTracker`: median of last 20 real fills per route, ≥3 samples, clamped 0.5–1.5x | e2e: `eth_estimateGas` 584,862 vs real 534,369 (9% high) |
-| §2.2 all-in tip share, §2.6 cap unchecked trades | implemented in `bidding.ts`, **off by default** (see proposals) | |
+| §2.2 all-in tip share, §2.6 cap unchecked trades | `TIP_MODE=all-in`; trades without a price check capped at 0.5 gwei tip | |
+| §4.6 two trades in flight | `MAX_IN_FLIGHT=2` per chain, on consecutive nonces; a second trade that shares a pool with the first is skipped | |
 | §1 track rivals | `src/config/registry/rivals.ts` (filled by the Phase 5 race meter) | |
 
-**Proposed, waiting for your OK** (§0: no tip/gas/speed changes without approval). Numbers use the e2e fork: ETH ≈ $1,450, Base base fee ≈ 0.005 gwei.
+**Enabled with your OK** (numbers from the e2e fork: ETH ≈ $1,450, Base base fee ≈ 0.005 gwei). Each one can be changed back in `.env`.
 
-1. `PRICE_CHECK_TOLERANCE_BPS=10`. A lost race pays our tip on every gas unit it burns. At the 5 gwei cap that is ≈ $3.47 per lost race without the check vs ≈ $0.29 with it. Risk: an unrelated swap that moves the pool more than 0.1% cancels a trade that might still have paid.
-2. `USE_MEASURED_GAS=true`. Same dollars, ~9% more gwei per gas, so we win more ties against bots paying the same.
-3. `TIP_MODE=all-in`. On Base the base fee is ~$0.01 per trade, so it only matters on small gaps: on a $0.05 gap at 50% we'd pay $0.025 instead of $0.03 (50% instead of 60% of gross). On $5+ gaps there's no visible difference.
-4. `UNCHECKED_MAX_PRIORITY_FEE_GWEI`: pick the value once the race meter shows what normal winning bids look like on Base.
-5. Two trades in flight per chain instead of one (§4.6). Faster, but a stuck first tx then blocks a second one. I'd do it with the Phase 4 watcher, which sees blocks in real time.
-6. KMS vs local key: KMS keeps the key off the box but adds a network call to every send (typically 10–30 ms in the same AWS region; not measured here). On 200 ms Base blocks that's a real cost. Your call.
+1. `PRICE_CHECK_TOLERANCE_BPS=10`. A lost race costs ≈ $0.29 instead of ≈ $3.47 at the 5 gwei cap. Trade-off: if another swap moves the pool more than 0.1%, a trade that might still have paid gets cancelled.
+2. `USE_MEASURED_GAS=true`. Same dollars spent, about 9% more gwei per gas, so we win more ties.
+3. `TIP_MODE=all-in`. Only matters on small gaps: on a $0.05 gap we pay $0.025 instead of $0.03.
+4. `UNCHECKED_MAX_PRIORITY_FEE_GWEI=0.5`. A trade with no price check pays at most ~$0.36 tip on 500k gas instead of ~$3.60. Revisit once the race meter has data. Set it equal to `MAX_PRIORITY_FEE_GWEI` to turn it off.
+5. `MAX_IN_FLIGHT=2`. A second trade can go out while the first is landing. Trade-off: if the first tx gets stuck, the second waits behind it until the replace/cancel logic clears it.
+
+**Still your call:** 6. KMS vs local key (`SIGNER_BACKEND`). Unchanged.
 
 **Phase 4/5** (need the live watcher or race data): several WebSocket feeds with first-copy-wins and gap replay, re-pricing only changed pools, pool-move triggers, quota budgets, per-pair contested/quiet and per-rival bidding, tip tiers (floor / mid / big gap, day/night), sizing big gaps by golden-section search, race meter, trade ledger, missed-gap records, 30 s status line, head-lag check, daily Telegram summary, self-refilling gas wallet, heartbeat.
 

@@ -66,13 +66,19 @@ const engineSchema = z.object({
    */
   PRIORITY_FEE_MAX_PROFIT_SHARE_BPS: z.coerce.number().int().min(1_000).max(6_000).default(5_000),
   /** edge-share (current) | all-in (base fee counts toward the share; field notes §2.2). */
-  TIP_MODE: z.enum(['edge-share', 'all-in']).default('edge-share'),
+  TIP_MODE: z.enum(['edge-share', 'all-in']).default('all-in'),
   /** Bid per gas actually burnt on recent fills (median of last 20) rather than eth_estimateGas. */
-  USE_MEASURED_GAS: bool.default(false),
+  USE_MEASURED_GAS: bool.default(true),
   /** Automatic pre-swap price-check band (± price bps). 0 = off. */
-  PRICE_CHECK_TOLERANCE_BPS: z.coerce.number().min(0).max(200).default(0),
-  /** Tip cap for trades without an on-chain price check. Empty = same as MAX_PRIORITY_FEE_GWEI. */
-  UNCHECKED_MAX_PRIORITY_FEE_GWEI: z.preprocess((v) => (v === '' ? undefined : v), z.coerce.number().min(0).max(50).optional()),
+  PRICE_CHECK_TOLERANCE_BPS: z.coerce.number().min(0).max(200).default(10),
+  /**
+   * Tip cap for trades without an on-chain price check (routes with no V3-style pool), field notes
+   * §2.6. 0.5 gwei = 10x below the normal 5 gwei cap: on a 500k-gas trade at most ~$0.36 of tip
+   * instead of ~$3.60. Revisit with race-meter data. Set equal to MAX_PRIORITY_FEE_GWEI to disable.
+   */
+  UNCHECKED_MAX_PRIORITY_FEE_GWEI: z.preprocess((v) => (v === '' ? undefined : v), z.coerce.number().min(0).max(50).optional().default(0.5)),
+  /** Trades in flight per chain (field notes §4.6). Nonces are still allocated one at a time. */
+  MAX_IN_FLIGHT: z.coerce.number().int().min(1).max(3).default(2),
   /** Kill switch: LIVE=0 stops all live sending. Also: touch $KILL_SWITCH_FILE. */
   LIVE: bool.default(true),
   KILL_SWITCH_FILE: z.string().default('./var/KILL'),

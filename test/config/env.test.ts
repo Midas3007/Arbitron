@@ -1,5 +1,6 @@
 import { describe, expect, it } from 'vitest';
 import { loadEngineEnv } from '../../src/config/env.js';
+import { broadcasterConfigFromEnv } from '../../src/core/broadcasterConfig.js';
 
 const base = {
   BASE_HTTP_RPC_URLS: 'https://example.invalid',
@@ -9,16 +10,20 @@ const base = {
 };
 
 describe('engine env', () => {
-  it('defaults keep current behaviour and are safe', () => {
+  it('defaults: approved field-notes settings on, still dry-run', () => {
     const e = loadEngineEnv(base);
     expect(e.DRY_RUN).toBe(true);
-    expect(e.TIP_MODE).toBe('edge-share');
-    expect(e.USE_MEASURED_GAS).toBe(false);
-    expect(e.PRICE_CHECK_TOLERANCE_BPS).toBe(0);
-    expect(e.UNCHECKED_MAX_PRIORITY_FEE_GWEI).toBeUndefined();
+    expect(e.TIP_MODE).toBe('all-in');
+    expect(e.USE_MEASURED_GAS).toBe(true);
+    expect(e.PRICE_CHECK_TOLERANCE_BPS).toBe(10);
+    expect(e.UNCHECKED_MAX_PRIORITY_FEE_GWEI).toBe(0.5);
+    expect(e.MAX_IN_FLIGHT).toBe(2);
+    const c = broadcasterConfigFromEnv(e);
+    expect(c.uncheckedMaxPriorityFeePerGas).toBe(500_000_000n);
+    expect(c.maxPriorityFeePerGas).toBe(5_000_000_000n);
   });
-  it('an empty UNCHECKED cap means "no extra cap", not zero', () => {
-    expect(loadEngineEnv({ ...base, UNCHECKED_MAX_PRIORITY_FEE_GWEI: '' }).UNCHECKED_MAX_PRIORITY_FEE_GWEI).toBeUndefined();
+  it('an empty UNCHECKED cap falls back to the 0.5 gwei default, never to zero', () => {
+    expect(loadEngineEnv({ ...base, UNCHECKED_MAX_PRIORITY_FEE_GWEI: '' }).UNCHECKED_MAX_PRIORITY_FEE_GWEI).toBe(0.5);
   });
   it.each([
     ['PRIORITY_FEE_MAX_PROFIT_SHARE_BPS', '7000'],
