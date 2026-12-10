@@ -163,7 +163,7 @@ Your field notes override the spec where they disagree. Here is where each lesso
 4. `UNCHECKED_MAX_PRIORITY_FEE_GWEI=0.5`. A trade with no price check pays at most ~$0.36 tip on 500k gas instead of ~$3.60. Revisit once the race meter has data. Set it equal to `MAX_PRIORITY_FEE_GWEI` to turn it off.
 5. `MAX_IN_FLIGHT=2`. A second trade can go out while the first is landing. Trade-off: if the first tx gets stuck, the second waits behind it until the replace/cancel logic clears it.
 
-**Still your call:** 6. KMS vs local key (`SIGNER_BACKEND`). Unchanged.
+**Still your call:** 6. KMS vs local key (signer daemon: `SIGNER_KMS_KEY_ID` vs `EXECUTOR_PRIVATE_KEY` in `.env.signer`). Unchanged.
 
 **Phase 4/5** (need the live watcher or race data): several WebSocket feeds with first-copy-wins and gap replay, re-pricing only changed pools, pool-move triggers, quota budgets, per-pair contested/quiet and per-rival bidding, tip tiers (floor / mid / big gap, day/night), sizing big gaps by golden-section search, race meter, trade ledger, missed-gap records, 30 s status line, head-lag check, daily Telegram summary, self-refilling gas wallet, heartbeat.
 
