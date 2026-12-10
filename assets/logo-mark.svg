@@ -1,37 +1,39 @@
-<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 512 512" width="512" height="512" role="img" aria-label="Arbitron">
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 512 512" width="512" height="512" role="img" aria-label="Arbitron mark">
   <defs>
-    <linearGradient id="bg" x1="0" y1="0" x2="1" y2="1">
-      <stop offset="0" stop-color="#121a33"/>
-      <stop offset="1" stop-color="#070b17"/>
-    </linearGradient>
-    <linearGradient id="loop" x1="0" y1="0" x2="1" y2="1">
-      <stop offset="0" stop-color="#2ee6c5"/>
-      <stop offset="1" stop-color="#7b6cff"/>
-    </linearGradient>
-    <linearGradient id="gold" x1="0" y1="1" x2="0" y2="0">
-      <stop offset="0" stop-color="#f5a623"/>
-      <stop offset="1" stop-color="#ffd76a"/>
-    </linearGradient>
-    <marker id="head" viewBox="0 0 10 10" refX="3" refY="5" markerWidth="1.9" markerHeight="1.9" orient="auto">
-      <path d="M0 0 L10 5 L0 10 z" fill="#7b6cff"/>
-    </marker>
-    <filter id="glow" x="-30%" y="-30%" width="160%" height="160%">
-      <feGaussianBlur stdDeviation="6" result="b"/>
-      <feMerge><feMergeNode in="b"/><feMergeNode in="SourceGraphic"/></feMerge>
-    </filter>
+    <pattern id="grid" width="32" height="32" patternUnits="userSpaceOnUse">
+      <path d="M32 0H0V32" fill="none" stroke="#ffffff" stroke-opacity="0.045" stroke-width="1"/>
+    </pattern>
+    <pattern id="scan" width="4" height="4" patternUnits="userSpaceOnUse">
+      <rect width="4" height="1" fill="#000" fill-opacity="0.22"/>
+    </pattern>
   </defs>
-  <rect width="512" height="512" rx="112" fill="url(#bg)"/>
-  <!-- the arbitrage loop: three venues, value flowing clockwise -->
-  <g fill="none" stroke="url(#loop)" stroke-width="22" stroke-linecap="round" marker-end="url(#head)" filter="url(#glow)">
-    <path d="M307.3 115.0 A150 150 0 0 1 405.9 261.2"/>
-    <path d="M352.4 370.9 A150 150 0 0 1 176.5 383.2"/>
-    <path d="M108.3 282.0 A150 150 0 0 1 185.6 123.6"/>
+  <!-- chamfered plate -->
+  <path d="M40 0H512V472L472 512H0V40Z" fill="#07080b"/>
+  <path d="M40 0H512V472L472 512H0V40Z" fill="url(#grid)"/>
+  <!-- targeting brackets: the liquidation sentry -->
+  <g fill="none" stroke="#3a3f48" stroke-width="4">
+    <path d="M64 104V64H104"/><path d="M408 64H448V104"/><path d="M448 408V448H408"/><path d="M104 448H64V408"/>
   </g>
-  <g fill="#0b1020" stroke="#2ee6c5" stroke-width="10">
-    <circle cx="256" cy="106" r="24"/>
-    <circle cx="385.9" cy="331" r="24"/>
-    <circle cx="126.1" cy="331" r="24"/>
+  <!-- the loop: two trade legs (solid) + flash-loan repay leg (dashed) -->
+  <g fill="none" stroke="#d9dde3" stroke-width="6" stroke-linecap="square">
+    <path d="M256 112L124 388"/><path d="M256 112L388 388"/>
+    <path d="M124 388H388" stroke-dasharray="14 12" stroke="#6b717c"/>
   </g>
-  <!-- profit: the edge captured inside the loop -->
-  <polyline points="206,296 256,222 306,296" fill="none" stroke="url(#gold)" stroke-width="28" stroke-linecap="round" stroke-linejoin="round" filter="url(#glow)"/>
+  <!-- direction ticks -->
+  <g fill="#d9dde3">
+    <path d="M203.2 222.4L202.8 248.7L183 239.3z"/>
+    <path d="M320.8 247.6L320.4 221.3L300.6 230.7z"/>
+    <path d="M268 388l18 -11v22z" fill="#6b717c"/>
+  </g>
+  <!-- crossbar: the two chains -->
+  <rect x="172" y="272" width="82" height="16" fill="#0052ff"/>
+  <rect x="258" y="272" width="82" height="16" fill="#28a0f0"/>
+  <!-- nodes -->
+  <g stroke="#d9dde3" stroke-width="5" fill="#07080b">
+    <rect x="110" y="374" width="28" height="28"/>
+    <rect x="374" y="374" width="28" height="28"/>
+  </g>
+  <rect x="240" y="96" width="32" height="32" fill="#ff2a3d"/>
+  <rect x="249" y="105" width="14" height="14" fill="#07080b"/>
+  <path d="M40 0H512V472L472 512H0V40Z" fill="url(#scan)"/>
 </svg>
