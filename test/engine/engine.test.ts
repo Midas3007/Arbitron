@@ -59,13 +59,21 @@ describe('sizing', () => {
   });
 });
 
-function fakeFlash(balances: Record<string, bigint>): FlashBook {
+/** aToken stand-in for `token`: balances keyed `${aToken(token)}:${token}` are Aave's liquidity. */
+const aToken = (token: string) => `0x${'a'.repeat(30)}${token.slice(-10)}`.toLowerCase();
+
+function fakeFlash(balances: Record<string, bigint>, useAave = true): FlashBook {
   const client = {
     chain: CHAINS.base.key === 'base' ? { contracts: { multicall3: { address: '0xcA11bde05977b3631167028862bE2a173976CA11' } } } : undefined,
     multicall: async ({ contracts }: { contracts: { address: string; functionName: string; args: string[] }[] }) =>
-      contracts.map((c) => ({ status: 'success', result: c.functionName === 'getEthBalance' ? 0n : (balances[`${c.args[0]!.toLowerCase()}:${c.address.toLowerCase()}`] ?? 0n) })),
+      contracts.map((c) => {
+        if (c.functionName === 'FLASHLOAN_PREMIUM_TOTAL') return { status: 'success', result: 5n };
+        if (c.functionName === 'getReserveAToken') return { status: 'success', result: aToken(c.args[0]!) };
+        if (c.functionName === 'getEthBalance') return { status: 'success', result: 0n };
+        return { status: 'success', result: balances[`${c.args[0]!.toLowerCase()}:${c.address.toLowerCase()}`] ?? 0n };
+      }),
   } as unknown as PublicClient;
-  return new FlashBook(client, FLASH_LOAN_WATERFALL.base, [WETH, USDC], WETH, nullLogger);
+  return new FlashBook(client, FLASH_LOAN_WATERFALL.base, [WETH, USDC], WETH, nullLogger, useAave);
 }
 
 describe('engine', () => {
@@ -75,13 +83,13 @@ describe('engine', () => {
   const pm = FLASH_LOAN_WATERFALL.base[0]!.address.toLowerCase();
   const bal2 = FLASH_LOAN_WATERFALL.base[1]!.address.toLowerCase();
 
-  const build = (flashBalances: Record<string, bigint>, minProfitUsd = 2) => {
+  const build = (flashBalances: Record<string, bigint>, minProfitUsd = 2, useAave = true) => {
     const cheap = v2Pool(tok('WETH'), tok('USDC'), 3000, 100);
     const dear = v2Pool(tok('WETH'), tok('USDC'), 3060, 100);
     const watcher = makeWatcher([cheap, dear]);
     watcher.onHead(head());
     const sent: Parameters<Submitter['submit']>[0][] = [];
-    const flash = fakeFlash(flashBalances);
+    const flash = fakeFlash(flashBalances, useAave);
     const engine = new Engine({
       chain: CHAINS.base,
       watcher,
@@ -109,6 +117,31 @@ describe('engine', () => {
     expect(best.plan.hops.every((h) => h.venue === VENUE.UNIV2)).toBe(true);
     expect(best.plan.minProfit).toBe(1n);
     expect(best.expectedProfit > 0n).toBe(true);
+  });
+
+  it('uses Aave only when the free sources cannot lend, and charges its fee in the profit', async () => {
+    const aU = `${aToken(USDC)}:${USDC.toLowerCase()}`;
+    const aW = `${aToken(WETH)}:${WETH.toLowerCase()}`;
+    const viaAave = build({ [aU]: 10n ** 15n, [aW]: 10n ** 24n });
+    await viaAave.flash.refresh();
+    expect(viaAave.flash.aaveFeeBps).toBe(5);
+    const [o] = viaAave.engine.evaluate([viaAave.cheap.meta.id], head());
+    expect(o!.plan.flashSource).toBe(FLASH_SOURCE.AAVE_V3);
+    expect(o!.plan.flashNative).toBe(false);
+    const outs = simulateCycle(o!.cycle, o!.plan.flashAmount)!;
+    const fee = (o!.plan.flashAmount * 5n + 9_999n) / 10_000n;
+    expect(o!.expectedProfit).toBe(outs[outs.length - 1]! - o!.plan.flashAmount - fee);
+    expect(viaAave.engine.stats.viaAave).toBe(viaAave.engine.stats.opportunities);
+
+    // Free source with enough liquidity wins over Aave (no fee).
+    const both = build({ [aU]: 10n ** 15n, [aW]: 10n ** 24n, [`${pm}:${USDC.toLowerCase()}`]: 10n ** 15n, [`${pm}:${WETH.toLowerCase()}`]: 10n ** 24n });
+    await both.flash.refresh();
+    expect(both.engine.evaluate([both.cheap.meta.id], head())[0]!.plan.flashSource).toBe(FLASH_SOURCE.UNIV4);
+
+    // AAVE_FLASH_FALLBACK=false: never used.
+    const off = build({ [aU]: 10n ** 15n, [aW]: 10n ** 24n }, 2, false);
+    await off.flash.refresh();
+    expect(off.engine.evaluate([off.cheap.meta.id], head())).toHaveLength(0);
   });
 
   it('falls back to the next free flash source, and skips when none can lend enough', async () => {

@@ -85,7 +85,7 @@ async function startChain(key: ChainKey, env: EngineEnv, log: Logger): Promise<R
   });
 
   const hubs = tokens.filter((t) => t.hub).map((t) => t.address);
-  const flash = new FlashBook(client, FLASH_LOAN_WATERFALL[key], hubs, cfg.wrappedNative, clog);
+  const flash = new FlashBook(client, FLASH_LOAN_WATERFALL[key], hubs, cfg.wrappedNative, clog, env.AAVE_FLASH_FALLBACK);
   await flash.refresh();
 
   let submitter: Submitter;

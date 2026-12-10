@@ -29,16 +29,23 @@ export interface SizeResult {
 
 const PHI = (Math.sqrt(5) - 1) / 2;
 
+/** Flash fee on `amount` at `bps`, rounded up (never under-counts Aave's percentMul). */
+export function flashFee(amount: bigint, bps: number): bigint {
+  return bps > 0 ? (amount * BigInt(bps) + 9_999n) / 10_000n : 0n;
+}
+
 /**
  * Best input in [lo, hi] (raw units). Returns null if no size in range is profitable.
+ * `feeBps` is the flash fee (0 for v4/Balancer); profit is net of it.
  * `hi` shrinks automatically when the loaded state can't answer for large inputs.
  */
-export function sizeCycle(c: Cycle, lo: bigint, hi: bigint, iterations = 36): SizeResult | null {
+export function sizeCycle(c: Cycle, lo: bigint, hi: bigint, iterations = 36, feeBps = 0): SizeResult | null {
   let evals = 0;
   const profitAt = (x: number): number => {
     evals++;
-    const outs = simulateCycle(c, BigInt(Math.floor(x)));
-    return outs ? Number(outs[outs.length - 1]! - BigInt(Math.floor(x))) : Number.NEGATIVE_INFINITY;
+    const amt = BigInt(Math.floor(x));
+    const outs = simulateCycle(c, amt);
+    return outs ? Number(outs[outs.length - 1]! - amt - flashFee(amt, feeBps)) : Number.NEGATIVE_INFINITY;
   };
   let a = Number(lo);
   let b = Number(hi);
@@ -73,7 +80,7 @@ export function sizeCycle(c: Cycle, lo: bigint, hi: bigint, iterations = 36): Si
     const outs = simulateCycle(c, amt);
     evals++;
     if (!outs) continue;
-    const profit = outs[outs.length - 1]! - amt;
+    const profit = outs[outs.length - 1]! - amt - flashFee(amt, feeBps);
     if (profit > 0n && (!best || profit > best.profit)) best = { amountIn: amt, outs, profit, evals };
   }
   if (best) best.evals = evals;

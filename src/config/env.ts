@@ -135,6 +135,8 @@ const engineSchema = z.object({
   PRICE_REFRESH_MS: z.coerce.number().int().min(5_000).max(3_600_000).default(60_000),
   STATUS_EVERY_MS: z.coerce.number().int().min(1_000).max(3_600_000).default(30_000),
   MAX_CYCLES: z.coerce.number().int().min(1).max(200_000).default(20_000),
+  /** Use Aave V3 (paid flash, fee read on chain) when v4/Balancer cannot lend enough. */
+  AAVE_FLASH_FALLBACK: bool.default(true),
   /** Screening gas estimate (the broadcaster uses measured gas): base + per hop. */
   ENGINE_GAS_BASE: z.coerce.number().int().min(21_000).max(2_000_000).default(150_000),
   ENGINE_GAS_PER_HOP: z.coerce.number().int().min(10_000).max(1_000_000).default(130_000),

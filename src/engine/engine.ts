@@ -66,6 +66,8 @@ export interface EngineStats {
   noFlash: number;
   noPrice: number;
   opportunities: number;
+  /** Opportunities funded by the Aave fallback (paid flash). */
+  viaAave: number;
   submitted: number;
   lastEvalMs: number;
   bestNetUsd: number;
@@ -85,7 +87,7 @@ export interface EngineOptions {
 
 export class Engine {
   index: CycleIndex;
-  readonly stats: EngineStats = { updates: 0, cyclesChecked: 0, staleSkips: 0, screened: 0, sized: 0, belowMin: 0, insane: 0, noFlash: 0, noPrice: 0, opportunities: 0, submitted: 0, lastEvalMs: 0, bestNetUsd: 0 };
+  readonly stats: EngineStats = { updates: 0, cyclesChecked: 0, staleSkips: 0, screened: 0, sized: 0, belowMin: 0, insane: 0, noFlash: 0, noPrice: 0, opportunities: 0, viaAave: 0, submitted: 0, lastEvalMs: 0, bestNetUsd: 0 };
   private readonly tok: Map<string, TokenInfo>;
   private readonly submitted = new Set<string>();
 
@@ -192,14 +194,25 @@ export class Engine {
     const unit = 10 ** t.decimals;
     const lo = BigInt(Math.ceil((1 / px) * unit));
     let hi = BigInt(Math.floor((Math.min(this.o.cfg.maxTradeUsd, t.maxTradeUsd) / px) * unit));
-    const avail = this.o.flash.maxAvailable(c.start);
-    const cap = (avail * 99n) / 100n;
-    if (cap < hi) hi = cap;
-    if (hi <= lo) {
+    // Free sources first; Aave (paid) only where it can lend more than they can, sized net of its
+    // fee. Keep whichever nets more.
+    const freeCap = (this.o.flash.maxAvailable(c.start) * 99n) / 100n;
+    const aaveCap = (this.o.flash.aaveAvailable(c.start) * 99n) / 100n;
+    const freeHi = freeCap < hi ? freeCap : hi;
+    const aaveHi = aaveCap < hi ? aaveCap : hi;
+    if (freeHi <= lo && aaveHi <= lo) {
       this.stats.noFlash++;
       return null;
     }
-    const r = sizeCycle(c, lo, hi);
+    let r = freeHi > lo ? sizeCycle(c, lo, freeHi) : null;
+    let viaAave = false;
+    if (aaveHi > freeHi && aaveHi > lo) {
+      const ra = sizeCycle(c, lo, aaveHi, 36, this.o.flash.aaveFeeBps ?? 0);
+      if (ra && (!r || ra.profit > r.profit)) {
+        r = ra;
+        viaAave = true;
+      }
+    }
     this.stats.sized++;
     if (!r) return null;
     const amountUsd = (Number(r.amountIn) / unit) * px;
@@ -217,7 +230,7 @@ export class Engine {
       this.o.logger.warn({ route: c.key, amountUsd: round(amountUsd), profitUsd: round(profitUsd) }, 'implausible profit; pool treated as poisoned');
       return null;
     }
-    const flash = this.o.flash.choose(c.start, r.amountIn, c.legs);
+    const flash = viaAave ? this.o.flash.chooseAave(c.start, r.amountIn) : this.o.flash.choose(c.start, r.amountIn, c.legs);
     if (!flash) {
       this.stats.noFlash++;
       return null;
@@ -245,6 +258,7 @@ export class Engine {
     let newest = 0;
     for (const l of c.legs) newest = Math.max(newest, l.pool.updatedAtMs);
     this.stats.opportunities++;
+    if (viaAave) this.stats.viaAave++;
     return { cycle: c, plan, amountUsd, profitUsd, gasUsd, netUsd, block: head.number, dataAgeMs: this.now() - newest, expectedProfit: r.profit };
   }
 }

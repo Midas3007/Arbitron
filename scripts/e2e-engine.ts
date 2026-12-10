@@ -40,6 +40,8 @@ import { ChainWatcher } from '../src/watcher/chainWatcher.js';
 import { WsFeed } from '../src/watcher/feeds.js';
 import { buildUniverse } from '../src/watcher/universe.js';
 
+/** E2E_FLASH=aave: only the paid Aave source is offered, to prove the fallback path end to end. */
+const AAVE_ONLY = process.env.E2E_FLASH === 'aave';
 const FORK_RPC = process.env.BASE_FORK_RPC_URL ?? 'https://base-rpc.publicnode.com';
 const PORT = 8548;
 const RPC = `http://127.0.0.1:${PORT}`;
@@ -167,7 +169,7 @@ async function main(): Promise<void> {
       publicTxUrls: [RPC],
     });
     const results: { req: ExecutionRequest; out: ExecutionOutcome }[] = [];
-    const flash = new FlashBook(client, FLASH_LOAN_WATERFALL.base, tokens.filter((t) => t.hub).map((t) => t.address), WETH, log);
+    const flash = new FlashBook(client, AAVE_ONLY ? FLASH_LOAN_WATERFALL.base.filter((s) => s.kind === 'aaveV3') : FLASH_LOAN_WATERFALL.base, tokens.filter((t) => t.hub).map((t) => t.address), WETH, log);
     await flash.refresh();
     const engine = new Engine({
       chain,
@@ -243,7 +245,14 @@ async function main(): Promise<void> {
       'trade included',
     );
     must(realised > 0n, 'owner did not receive profit');
-    must(realised === won.req.expectedProfit, `realised ${realised} != engine prediction ${won.req.expectedProfit}`);
+    if (AAVE_ONLY) {
+      must(won.req.plan.flashSource === 4, `expected an Aave-funded trade, got flash source ${won.req.plan.flashSource}`);
+      // The engine rounds Aave's fee up, so it may under-predict by at most 1 unit, never over.
+      const exp = won.req.expectedProfit ?? -1n;
+      must(exp > 0n && realised >= exp && realised - exp <= 1n, `realised ${realised} vs engine prediction ${won.req.expectedProfit}`);
+    } else {
+      must(realised === won.req.expectedProfit, `realised ${realised} != engine prediction ${won.req.expectedProfit}`);
+    }
     must(floatLeft === 0n, `executor kept a float of ${floatLeft}`);
     log.info('E2E ENGINE PASSED');
   } finally {
