@@ -1,6 +1,6 @@
 /**
- * Operational alerts (field notes §6): Telegram and/or a generic webhook. Alerts only — this
- * module can send, never receive, so no money action can ever come in through a chat.
+ * Operational alerts (field notes §6): Telegram and/or a generic webhook. This module only sends.
+ * The control panel (telegramControl.ts) is the one inbound path, and it can only read and pause / resume.
  *
  * - Each alert has a key; the same key is sent at most once per `cooldownMs` (no floods).
  * - Message text never includes URLs, keys or RPC endpoints; the bot token lives only in the URL

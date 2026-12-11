@@ -24,7 +24,7 @@ No coding is needed. You will copy and paste a few values and click through two 
 
 - **Blockchain connection (RPC).** The free public node `publicnode.com` needs no account. It was tested with this bot: it sees new blocks about 0.15 s after they happen and its data matched the chain exactly. A free-tier key from Alchemy, QuickNode or dRPC is **recommended but optional**. A private node usually answers faster and doesn't throttle you, and in a race a few milliseconds decide who wins the trade. Put your own key first in the list and keep publicnode as the backup.
 - **Prices.** These are read on-chain from the Aave price oracle and from the pools themselves, so there's no price API.
-- **Telegram.** Optional, free. Sends trade alerts, warnings and a daily summary to your phone (see "Optional: alerts on your phone" below). Alerts only: the bot never takes orders from chat.
+- **Telegram.** Optional, free. Sends trade alerts, warnings and a daily summary to your phone, plus a small control panel (see "Optional: alerts on your phone" below). From chat you can only read numbers and pause / resume live sending; nothing in chat can move money or change a setting.
 
 ---
 
@@ -188,7 +188,19 @@ The contract keeps **zero balance** between trades. Profit goes to the owner wal
 2. Send any message to your new bot, then open `https://api.telegram.org/bot<token>/getUpdates` in a browser and find `"chat":{"id":...}`. That number is your **chat id**.
 3. In Railway Variables add `TELEGRAM_BOT_TOKEN` (seal it like the private key) and `TELEGRAM_CHAT_ID`.
 
-You'll get start, stop, crash, halt, stale-data and low-gas alerts, and a summary every day at midnight UTC. The bot only sends messages. It ignores anything you send it.
+You'll get start, stop, crash, halt, stale-data and low-gas alerts, and a summary every day at midnight UTC. In dry-run the summary lists what it would have executed: how many separate opportunities, their simulated total, the best one, and the top routes. A gap nobody takes repeats on every block, so each opportunity is counted once, at its best.
+
+**Control panel.** Send `/help` to your bot and a row of buttons appears:
+
+| Button | What it does |
+|---|---|
+| `/status` | Running? Data fresh? Gas wallet, Aave borrowers watched, paused or halted |
+| `/today` | Today so far, including the would-execute numbers |
+| `/last` | The last 10 would-execute lines or trades, newest first |
+| `/pause` | No new live trades on any chain. Dry-run checks and alerts keep going. Survives restarts (it creates the `/data/KILL` file) |
+| `/resume` | Allows live trades again. Asks you to tap `/confirm_resume` within 60 seconds |
+
+Only your chat id is answered; messages from anyone else are ignored. Messages sent while the bot was restarting are dropped, so an old `/resume` never fires later. To keep `/pause` but refuse `/resume` from chat, set `TELEGRAM_ALLOW_RESUME=false` (then resume by changing `LIVE` in Railway). `TELEGRAM_CONTROL=false` turns the panel off and leaves alerts only.
 
 Optional dead-man's switch: make a free check at healthchecks.io and put its ping URL in `HEARTBEAT_URL`. If the bot stops pinging, healthchecks.io emails you.
 

@@ -30,10 +30,38 @@ export interface DayTotals {
   costUsd: number;
   tipUsd: number;
   netUsd: number;
+  /** Every "would execute" (dry run). One gap that nobody takes repeats on every block. */
   dryRuns: number;
   dryRunNetUsd: number;
+  /** Dry runs grouped into separate opportunities: same route, no gap over DRY_GROUP_MS. */
+  dryOpps: number;
+  /** Sum over opportunities of each one's best simulated net: the honest dry-run figure. */
+  dryOppNetUsd: number;
+  dryByRoute: Record<string, DryRoute>;
   bestWinUsd: number;
   byRoute: Record<string, { wins: number; netUsd: number }>;
+}
+
+export interface DryRoute {
+  opps: number;
+  netUsd: number;
+  bestUsd: number;
+  bestAt: number;
+  bestSizeUsd?: number;
+}
+
+/** Repeats of one route closer together than this count as the same opportunity. */
+export const DRY_GROUP_MS = 60_000;
+
+/** One line of /last: a would-execute or a sent trade. */
+export interface RecentTry {
+  at: number;
+  status: string;
+  route: string;
+  sizeUsd?: number;
+  netUsd: number;
+  tx?: string;
+  revert?: string;
 }
 
 const emptyDay = (day: string): DayTotals => ({
@@ -51,6 +79,9 @@ const emptyDay = (day: string): DayTotals => ({
   netUsd: 0,
   dryRuns: 0,
   dryRunNetUsd: 0,
+  dryOpps: 0,
+  dryOppNetUsd: 0,
+  dryByRoute: {},
   bestWinUsd: 0,
   byRoute: {},
 });
@@ -86,6 +117,10 @@ export class TradeMonitor implements Submitter {
   /** Recent tries (newest last), for the race meter's missed-gap reasons. */
   private readonly attempts: Attempt[] = [];
   lastEnd?: { reason: EndReason; text: string; at: number };
+  /** Newest last: recent would-executes and sent trades, for the Telegram /last command. */
+  readonly recent: RecentTry[] = [];
+  /** Open dry-run opportunity per route: when it was last seen and its best net so far. */
+  private readonly dryOpen = new Map<string, { lastAt: number; best: number }>();
   readonly timing = {
     dataAgeMs: new Rolling(),
     pickToSubmitMs: new Rolling(),
@@ -112,6 +147,7 @@ export class TradeMonitor implements Submitter {
     if (d === this.today.day) return undefined;
     const done = this.today;
     this.today = emptyDay(d);
+    this.dryOpen.clear();
     this.o.onDayEnd?.(done);
     return done;
   }
@@ -196,6 +232,7 @@ export class TradeMonitor implements Submitter {
     if (out.status === 'dry-run') {
       t.dryRuns++;
       t.dryRunNetUsd += a.netUsd;
+      this.dryOpportunity(row.route as string, a.netUsd, req.amountUsd);
       Object.assign(row, { grossUsd: a.profitUsd, netUsd: a.netUsd, gasUsed: a.gasUsed });
     } else if (out.status === 'send-failed' || out.status === 'stuck') {
       if (out.status === 'stuck') t.stuck++;
@@ -225,7 +262,34 @@ export class TradeMonitor implements Submitter {
       }
       this.o.onTrade?.(row);
     }
+    if (out.status === 'dry-run' || out.status === 'included') {
+      this.recent.push({ at: this.clock(), status: out.status, route: row.route as string, sizeUsd: req.amountUsd, netUsd: out.status === 'included' ? out.netUsd : a.netUsd, tx: row.tx as string | undefined, revert: row.revert as string | undefined });
+      if (this.recent.length > 20) this.recent.shift();
+    }
     await this.o.ledger?.record(row, new Date(this.clock()));
+  }
+
+  /** Folds one would-execute into today's dry-run opportunities (repeats of one gap count once). */
+  private dryOpportunity(route: string, net: number, sizeUsd?: number): void {
+    const t = this.today;
+    const now = this.clock();
+    const r = (t.dryByRoute[route] ??= { opps: 0, netUsd: 0, bestUsd: -Infinity, bestAt: now });
+    const open = this.dryOpen.get(route);
+    if (open && now - open.lastAt <= DRY_GROUP_MS) {
+      open.lastAt = now;
+      if (net > open.best) {
+        t.dryOppNetUsd += net - open.best;
+        r.netUsd += net - open.best;
+        open.best = net;
+      }
+    } else {
+      this.dryOpen.set(route, { lastAt: now, best: net });
+      t.dryOpps++;
+      t.dryOppNetUsd += net;
+      r.opps++;
+      r.netUsd += net;
+    }
+    if (net > r.bestUsd) Object.assign(r, { bestUsd: net, bestAt: now, bestSizeUsd: sizeUsd });
   }
 
   /** Splits an included trade's cost into base gas, tip and L1 fee (USD), from receipt + block. */
@@ -292,6 +356,8 @@ export class TradeMonitor implements Submitter {
         ended: t.ended,
         dryRuns: t.dryRuns,
         dryRunNetUsd: round(t.dryRunNetUsd),
+        dryOpps: t.dryOpps,
+        dryOppNetUsd: round(t.dryOppNetUsd),
       },
       lastEnd: this.lastEnd ? `${this.lastEnd.reason}: ${this.lastEnd.text}` : undefined,
       timingMedianMs: {

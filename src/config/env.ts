@@ -117,6 +117,10 @@ const engineSchema = z.object({
   // --- monitoring ---
   TELEGRAM_BOT_TOKEN: z.string().optional(),
   TELEGRAM_CHAT_ID: z.string().optional(),
+  /** Telegram control panel (/status, /today, /last, /pause, /resume). Needs the token and chat id. */
+  TELEGRAM_CONTROL: bool.default(true),
+  /** false: /pause still works from Telegram, but resuming must be done in Railway. */
+  TELEGRAM_ALLOW_RESUME: bool.default(true),
   ALERT_WEBHOOK_URL: z.url().optional(),
   LOW_GAS_BALANCE_ETH: z.coerce.number().positive().default(0.001),
   /** Trade ledger CSV directory (defaults to CB_STATE_DIR/ledger; unset both = no ledger). */

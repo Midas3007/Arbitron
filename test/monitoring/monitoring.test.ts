@@ -214,6 +214,9 @@ describe('daily summary', () => {
       netUsd: 24,
       dryRuns: 0,
       dryRunNetUsd: 0,
+      dryOpps: 0,
+      dryOppNetUsd: 0,
+      dryByRoute: {},
       bestWinUsd: 12,
       byRoute: { 'triangular:3-3-3': { wins: 3, netUsd: 20 } },
     }, { walletEth: 0.05 });
@@ -221,5 +224,37 @@ describe('daily summary', () => {
     expect(text).toContain('5 stopped cheaply at the price check');
     expect(text).toContain('gap-gone 60');
     expect(text).toContain('Gas wallet: 0.0500 ETH');
+    expect(text).not.toContain('Would execute');
+  });
+
+  it('counts a gap that repeats every block once, at its best, and lists it', async () => {
+    let now = Date.parse('2026-12-10T12:00:00Z');
+    const dry = (net: number): ExecutionOutcome => ({ status: 'dry-run', assessment: { ...assessment(), netUsd: net } }) as ExecutionOutcome;
+    // Same route: 3 blocks in a row (one opportunity, best $6), then again 2 min later (a second one).
+    const { m } = monitorWith([dry(4), dry(6), dry(5), dry(3)], () => now);
+    await m.submit(req);
+    now += 2_000;
+    await m.submit(req);
+    now += 2_000;
+    await m.submit(req);
+    now += 120_000;
+    await m.submit(req);
+    const d = m.today;
+    expect(d.dryRuns).toBe(4);
+    expect(d.dryRunNetUsd).toBe(18);
+    expect(d.dryOpps).toBe(2);
+    expect(d.dryOppNetUsd).toBe(9);
+    expect(d.dryByRoute['WETH-[uniV3]->USDC']).toMatchObject({ opps: 2, netUsd: 9, bestUsd: 6, bestSizeUsd: 1000 });
+    expect(m.recent).toHaveLength(4);
+    const text = formatDaily('base', 'dry-run', d);
+    expect(text).toContain('2 separate opportunities, simulated net $9.00');
+    expect(text).toContain('(4 "would execute" lines in total');
+    expect(text).toContain('Best single: $6.00 on a $1,000 trade at 12:00 UTC, WETH-[uniV3]->USDC.');
+    expect(text).toContain('• WETH-[uniV3]->USDC: 2× $9.00 (best $6.00)');
+  });
+
+  it('says so when dry-run found nothing', () => {
+    const { m } = monitorWith([]);
+    expect(formatDaily('base', 'dry-run', m.today)).toContain('Would execute: none found');
   });
 });

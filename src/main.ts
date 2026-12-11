@@ -31,6 +31,7 @@ import { Alerter, redact, startHeartbeat } from './monitoring/alerts.js';
 import { TradeLedger } from './monitoring/ledger.js';
 import { RaceMeter } from './monitoring/raceMeter.js';
 import { formatDaily } from './monitoring/summary.js';
+import { TelegramControl, type ChainView } from './monitoring/telegramControl.js';
 import { TradeMonitor } from './monitoring/tradeMonitor.js';
 import { createLogger, scrubUrls, type Logger } from './utils/logger.js';
 import { LiquidationWorker } from './workers/liquidationWorker.js';
@@ -56,6 +57,8 @@ interface Running {
   pools: number;
   /** Fresh head within ALERT_STALE_MS: used by the heartbeat. */
   healthy(): boolean;
+  /** Read-only view for the Telegram control panel. */
+  view: ChainView;
   stop(): void;
 }
 
@@ -373,9 +376,30 @@ async function startChain(key: ChainKey, env: EngineEnv, log: Logger, alerter: A
   });
 
   clog.info({ mode, pools: universe.pools.length, cycles: engine.index.cycles.length, feeds: rt.wsUrls.length || 'http-poll' }, 'chain started');
+  const view: ChainView = {
+    key,
+    mode,
+    today: () => {
+      monitor.rollover();
+      return monitor.today;
+    },
+    recent: () => monitor.recent,
+    status: () => {
+      const pools = [...watcher.pools.values()];
+      const age = watcher.headAgeMs();
+      const halt = breaker?.haltReason();
+      return [
+        `Data: block ${watcher.head?.number ?? '?'}, ${Number.isFinite(age) ? (age / 1000).toFixed(1) + ' s old' : 'no block yet'}, ${pools.filter((p) => watcher.isFresh(p)).length}/${pools.length} pools fresh`,
+        `Gas wallet: ${walletEth === undefined ? 'unknown' : walletEth.toFixed(4) + ' ETH'}`,
+        liqLine(liq),
+        halt ? `Circuit breaker: HALTED (${halt})` : 'Circuit breaker: ok',
+      ].join('\n');
+    },
+  };
   return {
     key,
     mode,
+    view,
     pools: universe.pools.length,
     healthy: () => Number.isFinite(watcher.headAgeMs()) && watcher.headAgeMs() < env.ALERT_STALE_MS,
     stop: () => {
@@ -384,6 +408,12 @@ async function startChain(key: ChainKey, env: EngineEnv, log: Logger, alerter: A
       watcher.stop();
     },
   };
+}
+
+function liqLine(liq: LiquidationWorker | undefined): string {
+  if (!liq) return 'Liquidations: off';
+  const l = liq.statusFields().liquidations as { borrowers?: number; withDebt?: number; hot?: number; minHf?: number };
+  return `Aave: ${l.borrowers ?? 0} borrowers indexed, ${l.withDebt ?? 0} with debt, ${l.hot ?? 0} near liquidation${l.minHf !== undefined ? ` (lowest health ${l.minHf})` : ''}`;
 }
 
 async function main(): Promise<void> {
@@ -414,12 +444,27 @@ async function main(): Promise<void> {
     throw e;
   }
   alerter.send('started', 'info', `started: ${running.map((r) => `${r.key} ${r.mode}, ${r.pools} pools`).join('; ')}`, { force: true });
+  let control: TelegramControl | undefined;
+  if (env.TELEGRAM_CONTROL && env.TELEGRAM_BOT_TOKEN && env.TELEGRAM_CHAT_ID) {
+    control = new TelegramControl({
+      token: env.TELEGRAM_BOT_TOKEN,
+      chatId: env.TELEGRAM_CHAT_ID,
+      chains: running.map((r) => r.view),
+      killFile: env.KILL_SWITCH_FILE,
+      liveEnvOff: !env.LIVE,
+      allowResume: env.TELEGRAM_ALLOW_RESUME,
+      logger: log.child({ part: 'telegram-control' }),
+    });
+    control.start();
+    if (control.paused()) alerter.send('paused', 'warn', 'live sending is PAUSED (from Telegram earlier). /resume to allow trades.', { force: true });
+  }
   const stopHeartbeat = env.HEARTBEAT_URL ? startHeartbeat(env.HEARTBEAT_URL, env.HEARTBEAT_MS, () => running.every((r) => r.healthy()), log) : () => undefined;
 
   const shutdown = (sig: string) => {
     log.info({ sig }, 'shutting down');
     alerter.send('stopped', 'warn', `stopping (${sig}): redeploy or manual stop`, { force: true });
     stopHeartbeat();
+    control?.stop();
     for (const r of running) r.stop();
     // Give in-flight sends a moment to log their outcome; nonces are re-read from chain on start.
     setTimeout(() => process.exit(0), 2_000).unref();
