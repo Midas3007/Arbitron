@@ -173,7 +173,7 @@ That profit comes from a dislocation we created ourselves on a fork. It shows th
 3. **Plain revert reasons.** A revert under 100k gas is `beaten-at-check` (cost about 2 cents). A bigger one is `reverted-after-swap`, the kind to worry about. The exact contract error is replayed and logged.
 4. **Telegram / webhook alerts** for start, stop, crash, halt, stale data, low gas, plus a daily summary at UTC midnight. Alerts only: nothing can be sent to the bot. Optional heartbeat ping.
 5. **Race meter.** Watches every swap on the chain and records each rival arbitrage on our pools: their profit, gas, tip, contract, and why we didn't get it. It answers "are we too slow, too picky, or not looking?" in money, not guesses.
-6. **Aave liquidations** (off by default). See `src/workers/README.md`.
+6. **Aave liquidations** (on by default). See `src/workers/README.md`.
 7. **Aerodrome stable pools** as a venue (USDC/USDT, cbETH/WETH and similar). A line-by-line port of the pool's own math.
 8. **Both chains at once.** `ENABLED_CHAINS=base,arbitrum` runs both in one service, with one owner and one execution wallet.
 

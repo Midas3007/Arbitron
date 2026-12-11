@@ -2,7 +2,7 @@
 
 ## liquidationWorker.ts (Aave V3)
 
-Off by default (`STRATEGY_LIQUIDATION=false`).
+On by default (`STRATEGY_LIQUIDATION=true`; set it to `false` to turn liquidations off).
 
 **Miner.** Builds the list of Aave borrowers from the pool's Borrow / Supply / Repay / Withdraw events, going back
 `LIQ_LOOKBACK_BLOCKS` on first start (free nodes keep about 10 days of logs), then only new blocks. The list is cached

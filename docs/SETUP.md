@@ -183,5 +183,5 @@ On the `/data` volume:
 
 - **Every redeploy restarts the bot.** Changing a variable or pushing code restarts it. A restart takes about a minute, during which it isn't trading. Avoid doing this during your busy hours.
 - **Public RPC limits.** publicnode occasionally throttles. The bot retries and falls back, but a free-tier private key makes it steadier.
-- **Liquidations** are off. Turn them on later with `STRATEGY_LIQUIDATION=true` once arbitrage is running well.
+- **Liquidations** are on alongside arbitrage. To turn them off, add `STRATEGY_LIQUIDATION=false`.
 - **One key, two chains.** The single sealed `EXECUTOR_PRIVATE_KEY` signs for both chains. The signer only signs a Base transaction to your Base executor and an Arbitrum transaction to your Arbitrum executor, and checks the chain id on every one.

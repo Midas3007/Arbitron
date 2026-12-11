@@ -125,7 +125,11 @@ export class LiquidationWorker {
   private lastBlock: bigint | undefined;
   private span: bigint;
   private readonly timers: NodeJS.Timeout[] = [];
-  private readonly lastSubmit = new Map<string, number>();
+  private readonly retryAt = new Map<string, number>();
+  /** Borrowers with a submission in flight: a second liquidation of the same position would revert. */
+  private readonly pending = new Set<string>();
+  /** HF at the last try: a further drop of 1% clears the back-off. */
+  private readonly retryHf = new Map<string, bigint>();
   private readonly tok: Map<string, TokenInfo>;
   private readonly clock: () => number;
   private running = false;
@@ -204,8 +208,15 @@ export class LiquidationWorker {
     this.o.logger.info({ reserves: this.reserves.size, tradeable: [...this.reserves.keys()].filter((a) => this.tok.has(a)).length }, 'aave reserves loaded');
   }
 
-  /** Indexes position owners from lastBlock+1 (or head - lookback) to the head. */
-  private async mine(): Promise<void> {
+  private mining: Promise<void> | undefined;
+
+  /** Indexes position owners from lastBlock+1 (or head - lookback) to the head. One pass at a time. */
+  private mine(): Promise<void> {
+    this.mining ??= this.mineOnce().finally(() => (this.mining = undefined));
+    return this.mining;
+  }
+
+  private async mineOnce(): Promise<void> {
     const head = this.o.head() ?? (await this.o.client.getBlockNumber());
     const floor = head > this.o.cfg.lookbackBlocks ? head - this.o.cfg.lookbackBlocks : 0n;
     const start = this.lastBlock === undefined || this.lastBlock + 1n < floor ? floor : this.lastBlock + 1n;
@@ -282,6 +293,8 @@ export class LiquidationWorker {
         return;
       }
       this.hf.set(u, h);
+      const prev = this.retryHf.get(u);
+      if (prev !== undefined && h * 100n < prev * 99n) this.retryAt.delete(u);
       const f = Number(h) / 1e18;
       if (f < min) min = f;
       if (h < WAD) under.push({ user: u, hf: h, debtBase });
@@ -295,15 +308,20 @@ export class LiquidationWorker {
     this.stats.liquidatable = [...this.hf.values()].filter((h) => h < WAD).length;
     under.sort((a, b) => (b.debtBase > a.debtBase ? 1 : -1));
     for (const u of under.slice(0, 5)) {
-      const last = this.lastSubmit.get(u.user) ?? 0;
-      if (this.clock() - last < 2_000) continue; // at most one try per user per ~10 blocks
+      if (this.pending.has(u.user)) continue; // being built or in flight (sweeps can overlap)
+      if (this.clock() < (this.retryAt.get(u.user) ?? 0)) continue;
+      this.pending.add(u.user); // claimed before the first await, so a parallel sweep skips this borrower
       const opp = await this.build(getAddress(u.user), u.hf).catch((e) => {
         this.stats.errors++;
         this.o.logger.debug({ user: u.user, err: (e as Error).message.split('\n')[0] }, 'liquidation build failed');
         return null;
       });
+      if (!opp) this.pending.delete(u.user);
+      // At most one try per user per ~10 blocks; a borrower with no profitable plan (usually dust)
+      // is re-priced every 15 s, or sooner if their health factor falls further.
+      this.retryAt.set(u.user, this.clock() + (opp ? 2_000 : 15_000));
+      this.retryHf.set(u.user, u.hf);
       if (!opp) continue;
-      this.lastSubmit.set(u.user, this.clock());
       this.submit(opp);
     }
   }
@@ -466,10 +484,17 @@ export class LiquidationWorker {
     };
     this.stats.submitted++;
     this.o.logger.info({ id: req.id, route: req.route, estProfitUsd: Math.round(o.profitUsd * 100) / 100, debtToCover: o.debtToCover }, 'liquidation opportunity');
-    this.o.submitter.submit(req).then(
-      (r) => this.o.logger.info({ id: req.id, status: r.status, reason: r.reason }, 'liquidation result'),
-      (e) => this.o.logger.error({ id: req.id, err: (e as Error).message }, 'liquidation submit threw'),
-    );
+    const key = o.user.toLowerCase(); // already in `pending` (claimed by sweep)
+    this.o.submitter
+      .submit(req)
+      .then(
+        (r) => this.o.logger.info({ id: req.id, status: r.status, reason: r.reason }, 'liquidation result'),
+        (e) => this.o.logger.error({ id: req.id, err: (e as Error).message }, 'liquidation submit threw'),
+      )
+      .finally(() => {
+        this.pending.delete(key);
+        this.retryAt.set(key, this.clock() + 2_000); // let the next block show the new health factor
+      });
   }
 
   statusFields(): Record<string, unknown> {

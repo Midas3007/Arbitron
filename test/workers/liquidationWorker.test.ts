@@ -252,4 +252,56 @@ describe('LiquidationWorker miner + sentry', () => {
     await priv.sweep(true);
     expect(sent).toHaveLength(1);
   });
+
+  it('overlapping index calls share one pass (no duplicate log scans)', async () => {
+    const client = fakeClient({ positions: {}, head: 1_000n, logs: [{ block: 10n, user: ALICE }] });
+    const { priv } = makeWorker(client, [], { head: () => 1_000n });
+    priv.running = true;
+    await Promise.all([priv.mine(), priv.mine(), priv.mine()]);
+    expect(client.spans).toEqual([1_000n, 1n]); // one pass (blocks 0..1000 in two chunks), not three
+  });
+
+  it('a borrower with no profitable plan is re-priced after 15 s, or at once if HF drops 1% more', async () => {
+    let now = 1_000_000;
+    const alice: Position = { coll: { [WETH.toLowerCase()]: 6n * E18 }, debt: { [USDC.toLowerCase()]: usdc(10_000) }, hf: 9n * 10n ** 17n, debtBase: 10_000n * 10n ** 8n };
+    const client = fakeClient({ positions: { [ALICE.toLowerCase()]: alice } });
+    const { w, priv } = makeWorker(client, [v2Pool(tok('WETH'), tok('USDC'), 2_000, 10_000)], { seedUsers: [ALICE], clock: () => now, cfg: { ...cfg, minProfitUsd: 1_000_000 } });
+    await priv.loadReserves();
+    await priv.sweep(false);
+    expect(w.stats.belowMin).toBe(1);
+    now += 5_000;
+    await priv.sweep(true);
+    expect(w.stats.belowMin).toBe(1); // backed off
+    alice.hf = 88n * 10n ** 16n; // 2% lower
+    await priv.sweep(true);
+    expect(w.stats.belowMin).toBe(2);
+    now += 16_000;
+    await priv.sweep(true);
+    expect(w.stats.belowMin).toBe(3);
+  });
+
+  it('overlapping sweeps never send two liquidations of the same borrower', async () => {
+    const client = fakeClient({ positions: { [ALICE.toLowerCase()]: { coll: { [WETH.toLowerCase()]: 6n * E18 }, debt: { [USDC.toLowerCase()]: usdc(10_000) }, hf: 9n * 10n ** 17n, debtBase: 10_000n * 10n ** 8n } } });
+    let release!: () => void;
+    const gate = new Promise<void>((ok) => (release = ok));
+    const sent: ExecutionRequest[] = [];
+    let now = 1_000_000;
+    const { priv } = makeWorker(client, [v2Pool(tok('WETH'), tok('USDC'), 2_000, 10_000)], {
+      seedUsers: [ALICE],
+      clock: () => now,
+      submitter: { submit: async (req) => (sent.push(req), await gate, { status: 'skipped', reason: 'test' }) },
+    });
+    await priv.loadReserves();
+    await priv.sweep(false); // fills the HF map
+    await Promise.all([priv.sweep(false), priv.sweep(true), priv.sweep(true)]);
+    expect(sent).toHaveLength(1);
+    now += 10_000;
+    await priv.sweep(true); // still in flight
+    expect(sent).toHaveLength(1);
+    release();
+    await new Promise((ok) => setTimeout(ok, 0));
+    now += 3_000;
+    await priv.sweep(true); // done: may try again once the next block shows the result
+    expect(sent).toHaveLength(2);
+  });
 });

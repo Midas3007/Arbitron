@@ -51,7 +51,7 @@ const engineSchema = z.object({
   // --- strategy toggles ---
   STRATEGY_CROSS_DEX: bool.default(true),
   STRATEGY_TRIANGULAR: bool.default(true),
-  STRATEGY_LIQUIDATION: bool.default(false),
+  STRATEGY_LIQUIDATION: bool.default(true),
   STRATEGY_ERC4626: bool.default(true),
   STRATEGY_V4_HOOK_SNIPE: bool.default(false),
   STRATEGY_INTENT_HEDGE: bool.default(false),

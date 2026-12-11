@@ -237,7 +237,9 @@ async function main(): Promise<void> {
       if (!won) await sleep(250);
     }
     must(won, `no liquidation included (${results.length} tries: ${results.map((r) => ('reason' in r.out ? r.out.reason : r.out.status)).join('; ')})`);
-    must(won.out.status === 'included' && !won.out.reverted, 'liquidation tx reverted');
+    await sleep(3_000); // let any second try land before judging
+    const reverted = results.filter((r) => r.out.status === 'included' && r.out.reverted);
+    must(reverted.length === 0, `${reverted.length} liquidation tx(s) reverted on chain (wasted gas)`);
     const usdcOwnerAfter = await client.readContract({ address: USDC, abi: erc20, functionName: 'balanceOf', args: [owner] });
     const debtAfter = (await client.readContract({ address: AAVE.dataProvider, abi: dp, functionName: 'getUserReserveData', args: [USDC, borrower.address] }))[2];
     const floats = await Promise.all([USDC, WETH].map((t) => client.readContract({ address: t, abi: erc20, functionName: 'balanceOf', args: [executor] })));

@@ -219,7 +219,7 @@ async function startChain(key: ChainKey, env: EngineEnv, log: Logger, alerter: A
       stopExtra.push(() => swaps.stop());
     }
   }
-  // Aave liquidations (off unless STRATEGY_LIQUIDATION=true). Free flash sources only: borrowing
+  // Aave liquidations (on unless STRATEGY_LIQUIDATION=false). Free flash sources only: borrowing
   // from Aave to liquidate on Aave is avoided on purpose.
   let liq: LiquidationWorker | undefined;
   if (env.STRATEGY_LIQUIDATION && protocols.aaveV3) {

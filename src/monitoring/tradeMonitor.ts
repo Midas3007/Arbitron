@@ -225,7 +225,7 @@ export class TradeMonitor implements Submitter {
       }
       this.o.onTrade?.(row);
     }
-    await this.o.ledger?.record(row);
+    await this.o.ledger?.record(row, new Date(this.clock()));
   }
 
   /** Splits an included trade's cost into base gas, tip and L1 fee (USD), from receipt + block. */
