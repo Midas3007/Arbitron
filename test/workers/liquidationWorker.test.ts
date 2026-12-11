@@ -304,4 +304,23 @@ describe('LiquidationWorker miner + sentry', () => {
     await priv.sweep(true); // done: may try again once the next block shows the result
     expect(sent).toHaveLength(2);
   });
+
+  it('price updates trigger a hot sweep at once; a burst during a sweep queues exactly one more', async () => {
+    const client = fakeClient({ positions: { [ALICE.toLowerCase()]: { hf: 102n * 10n ** 16n, debtBase: 10_000n * 10n ** 8n } } });
+    const inner = client.call.bind(client);
+    let calls = 0;
+    (client as unknown as { call: typeof inner }).call = async (a) => (calls++, await new Promise((ok) => setTimeout(ok, 20)), inner(a));
+    const { w, priv } = makeWorker(client, [], { seedUsers: [ALICE] });
+    await priv.sweep(false); // ALICE is hot (HF 1.02)
+    calls = 0;
+    priv.running = true;
+    w.onPriceUpdate();
+    w.onPriceUpdate();
+    w.onPriceUpdate();
+    w.onPriceUpdate();
+    await new Promise((ok) => setTimeout(ok, 120));
+    expect(calls).toBe(2);
+    expect(w.stats.priceTriggers).toBe(4);
+    expect(LiquidationWorker.priceUpdateFilter().topics[0]).toEqual(['0x0559884fd3a460db3073b7fc896cc77986f16e378210ded43186175bf646fc5f']);
+  });
 });

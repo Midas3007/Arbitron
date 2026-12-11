@@ -57,6 +57,8 @@ const USER_EVENTS = [
 const USER_TOPICS = USER_EVENTS.map((e) => encodeEventTopics({ abi: [e], eventName: e.name } as never)[0]!) as Hex[];
 
 const WAD = 10n ** 18n;
+/** Chainlink AnswerUpdated(int256 indexed current, uint256 indexed roundId, uint256 updatedAt). */
+const ANSWER_UPDATED = '0x0559884fd3a460db3073b7fc896cc77986f16e378210ded43186175bf646fc5f' as Hex;
 
 export interface LiquidationConfig {
   minProfitUsd: number;
@@ -116,7 +118,7 @@ export interface LiquidationOpportunity {
 }
 
 export class LiquidationWorker {
-  readonly stats = { users: 0, active: 0, hot: 0, liquidatable: 0, sweeps: 0, hotSweeps: 0, lastHfMin: Infinity, scannedTo: 0n, noRoute: 0, noFlash: 0, belowMin: 0, submitted: 0, errors: 0 };
+  readonly stats = { users: 0, active: 0, hot: 0, liquidatable: 0, sweeps: 0, hotSweeps: 0, lastHfMin: Infinity, scannedTo: 0n, noRoute: 0, noFlash: 0, belowMin: 0, submitted: 0, errors: 0, priceTriggers: 0 };
   private users = new Set<string>();
   /** user -> last health factor (1e18 = 1.0); users with no debt are dropped after a full sweep. */
   private readonly hf = new Map<string, bigint>();
@@ -171,7 +173,7 @@ export class LiquidationWorker {
       this.timers.push(t);
     };
     loop(this.o.cfg.sweepMs, () => this.sweep(false));
-    loop(this.o.cfg.hotSweepMs, () => this.sweep(true));
+    loop(this.o.cfg.hotSweepMs, () => this.hotSweep());
     loop(Math.max(this.o.cfg.hotSweepMs, 2_000), () => this.mine());
     await this.sweep(false).catch(() => undefined);
   }
@@ -267,6 +269,46 @@ export class LiquidationWorker {
   }
 
   // ------------------------------------------------------------------ sentry
+
+  private hotRun: Promise<void> | undefined;
+  private hotAgain = false;
+
+  /**
+   * A price feed updated (Chainlink AnswerUpdated, chain-wide): re-read the near-edge borrowers now
+   * instead of waiting for the next hot tick, so a liquidation can land in the next block or two.
+   */
+  onPriceUpdate(): void {
+    if (!this.running) return;
+    this.stats.priceTriggers++;
+    void this.hotSweep();
+  }
+
+  /** One hot sweep at a time; a trigger during a sweep queues exactly one more. */
+  private hotSweep(): Promise<void> {
+    if (this.hotRun) {
+      this.hotAgain = true;
+      return this.hotRun;
+    }
+    this.hotRun = (async () => {
+      try {
+        do {
+          this.hotAgain = false;
+          await this.sweep(true).catch((e) => {
+            this.stats.errors++;
+            this.o.logger.debug({ err: (e as Error).message.split('\n')[0] }, 'liquidation hot sweep failed');
+          });
+        } while (this.hotAgain && this.running);
+      } finally {
+        this.hotRun = undefined;
+      }
+    })();
+    return this.hotRun;
+  }
+
+  /** Topic filter for the chain-wide price-update subscription. */
+  static priceUpdateFilter(): { topics: Hex[][] } {
+    return { topics: [[ANSWER_UPDATED]] };
+  }
 
   private async sweep(hotOnly: boolean): Promise<void> {
     const hotLine = BigInt(Math.floor(this.o.cfg.hotHf * 1e6)) * 10n ** 12n;
@@ -507,6 +549,7 @@ export class LiquidationWorker {
         minHf: Number.isFinite(this.stats.lastHfMin) ? Math.round(this.stats.lastHfMin * 1e4) / 1e4 : undefined,
         indexedTo: this.stats.scannedTo,
         submitted: this.stats.submitted,
+        priceTriggers: this.stats.priceTriggers,
         skipped: { noRoute: this.stats.noRoute, noFlash: this.stats.noFlash, belowMin: this.stats.belowMin },
       },
     };

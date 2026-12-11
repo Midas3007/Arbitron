@@ -258,7 +258,24 @@ async function startChain(key: ChainKey, env: EngineEnv, log: Logger, alerter: A
   engine.start();
   watcher.start();
   // A liquidation start failure (e.g. an Aave read) must not take arbitrage down with it.
-  if (liq) await liq.start().catch((e) => clog.warn({ err: (e as Error).message.split('\n')[0] }, 'liquidation worker failed to start; arbitrage continues'));
+  if (liq) {
+    const w = liq;
+    await w.start().catch((e) => clog.warn({ err: (e as Error).message.split('\n')[0] }, 'liquidation worker failed to start; arbitrage continues'));
+    // Price updates pushed by the node (one chain-wide subscription): borrowers near the edge are
+    // re-read the moment a feed moves, not up to LIQ_HOT_SWEEP_MS later.
+    if (rt.wsUrls[0]) {
+      const prices = new WsFeed({
+        url: rt.wsUrls[0],
+        label: 'oracle-updates',
+        logger: clog,
+        staleMs: 60_000,
+        handlers: { onHead: () => undefined, onLog: () => w.onPriceUpdate(), onConnected: () => undefined, onDisconnected: () => undefined },
+      });
+      prices.setFilters([LiquidationWorker.priceUpdateFilter()]);
+      prices.start();
+      stopExtra.push(() => prices.stop());
+    }
+  }
 
   const timers: NodeJS.Timeout[] = [];
   const every = (ms: number, fn: () => unknown) => {

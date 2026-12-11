@@ -11,7 +11,10 @@ span until accepted.
 
 **Sentry.** Reads every borrower's health factor from the pool (`getUserAccountData`, batched, at most 2 requests in
 flight so it never crowds out trading reads). Everyone is re-read every `LIQ_SWEEP_MS`; borrowers under `LIQ_HOT_HF`
-every `LIQ_HOT_SWEEP_MS`. Borrowers with no debt are dropped until they borrow again.
+every `LIQ_HOT_SWEEP_MS`, **and immediately whenever a Chainlink price feed updates** (one chain-wide WebSocket
+subscription to `AnswerUpdated`). Borrowers with no debt are dropped until they borrow again. A borrower is never
+tried twice at once, and one with no profitable plan (usually dust) is re-priced every 15 s, or sooner if their health
+factor falls another 1%.
 
 **Plan.** For a health factor under 1, the worker picks the most profitable of the borrower's top 2 debts x top 2
 collaterals:
@@ -30,7 +33,8 @@ The plan goes to the same broadcaster as arbitrage: simulated, checked by the ci
 address, liquidated (50% close factor), and the owner receives $1,047.13 against an estimate of $1,047.12, with zero
 balance left in the executor.
 
-**Known limits.** Health factors are read from the pool, not recomputed from oracle updates, so after a price move
-there is up to `LIQ_HOT_SWEEP_MS` (1 s) of delay. Fast specialised liquidators will win many of the contested ones;
+**Known limits.** After a price update the health factors are re-read from the pool (one batched call), not
+recomputed locally, so the reaction is about one block plus one round trip. Without a WebSocket URL it falls back to
+the `LIQ_HOT_SWEEP_MS` (1 s) timer. Fast specialised liquidators will win many of the contested ones;
 this catches the rest. The borrower index only covers what the node's log history allows (about 10 days on free
 nodes) unless `LIQ_LOGS_RPC_URL` points at a deeper one.
