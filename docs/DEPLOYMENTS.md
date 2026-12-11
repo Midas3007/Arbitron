@@ -1,8 +1,8 @@
 # Deployments
 
 UnifiedExecutor, deployed 2026-12-11 from a one-off deploy wallet
-(`0x8221B235C5424f55F4D204Aaa04Dbf8E924A19D9`), ownership handed to the owner wallet (two-step: the owner
-must call `acceptOwnership()` on each chain before live trading; the bot refuses to trade until then).
+(`0x8221B235C5424f55F4D204Aaa04Dbf8E924A19D9`), ownership handed to the owner wallet, which accepted it on both chains (2026-12-11). The deploy wallet's
+key has been destroyed; it has no role in the contract.
 
 | Chain | Executor | Owner (profit) | Execution wallet (operator) | Gas refill below / to |
 |---|---|---|---|---|
