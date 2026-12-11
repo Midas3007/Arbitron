@@ -73,7 +73,7 @@ Then the same for Arbitrum (same two addresses):
 CHAIN=arbitrum OWNER_ADDRESS=0xYourOwnerWallet EXECUTION_WALLET=0xYourExecutionWallet ARBITRUM_FORK_RPC_URL=https://arb1.arbitrum.io/rpc forge script contracts/script/Deploy.s.sol --rpc-url arbitrum --broadcast --interactive
 ```
 
-4. Each run prints `UnifiedExecutor: 0x...`. That is the **executor address** for that chain. Save both, labelled Base and Arbitrum: they will be different addresses.
+4. Each run prints `UnifiedExecutor: 0x...`. That is the **executor address** for that chain. Save both, labelled Base and Arbitrum (they can be the same address if the same wallet deployed both).
 
 The owner wallet needs a little ETH **on each chain** to deploy (well under $1 each), and the execution wallet needs gas ETH **on each chain** to trade. ETH on Base can't pay for Arbitrum gas: bridge or withdraw some to each.
 
