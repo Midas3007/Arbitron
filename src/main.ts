@@ -25,7 +25,8 @@ import { TxBroadcaster, type ExecutionRequest } from './core/txBroadcaster.js';
 import { Engine, type Submitter } from './engine/engine.js';
 import { FlashBook } from './engine/flash.js';
 import { SignerClient } from './signer/client.js';
-import { EthCallSimulator } from './sim/simulator.js';
+import { RevmSidecarSimulator } from './sim/revmSidecar.js';
+import { EthCallSimulator, type Simulator } from './sim/simulator.js';
 import { Alerter, redact, startHeartbeat } from './monitoring/alerts.js';
 import { TradeLedger } from './monitoring/ledger.js';
 import { RaceMeter } from './monitoring/raceMeter.js';
@@ -102,6 +103,7 @@ async function startChain(key: ChainKey, env: EngineEnv, log: Logger, alerter: A
   let submitter: Submitter;
   let mode: 'watch-only' | 'dry-run' | 'live';
   let broadcaster: TxBroadcaster | undefined;
+  let revm: RevmSidecarSimulator | undefined;
   let breaker: CircuitBreaker | undefined;
   if (!rt.executor || !rt.executionWallet) {
     mode = 'watch-only';
@@ -123,10 +125,20 @@ async function startChain(key: ChainKey, env: EngineEnv, log: Logger, alerter: A
       sanityMaxProfitBps: env.SANITY_MAX_PROFIT_BPS,
       stateFile: env.CB_STATE_DIR ? `${env.CB_STATE_DIR}/breaker-${key}.json` : undefined,
     });
+    // revm sidecar (optional) answers simulations locally; eth_call is always the fallback. Never on
+    // Arbitrum: its L1 data cost is folded into gas, which a local EVM can't see.
+    let simulator: Simulator = new EthCallSimulator(client);
+    if (env.SIM_BACKEND === 'revm') {
+      if (cfg.l1Fee.kind === 'arbitrum') clog.warn('SIM_BACKEND=revm is not used on Arbitrum (L1 cost is in gas); using eth_call');
+      else {
+        revm = new RevmSidecarSimulator({ socketPath: env.REVM_SIDECAR_SOCKET, fallback: simulator, logger: clog, head: () => watcher.head?.number });
+        simulator = revm;
+      }
+    }
     broadcaster = new TxBroadcaster({
       chain: cfg,
       client,
-      simulator: new EthCallSimulator(client),
+      simulator,
       prices,
       breaker,
       executor: rt.executor,
@@ -147,6 +159,10 @@ async function startChain(key: ChainKey, env: EngineEnv, log: Logger, alerter: A
   let walletEth: number | undefined;
   let race: RaceMeter | undefined;
   const stopExtra: (() => void)[] = [];
+  if (revm) {
+    const r = revm;
+    stopExtra.push(() => r.close());
+  }
   const monitor = new TradeMonitor({
     chain: key,
     inner: submitter,

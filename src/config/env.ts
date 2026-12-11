@@ -110,7 +110,8 @@ const engineSchema = z.object({
   CB_STATE_DIR: z.string().optional(),
 
   // --- simulation ---
-  SIM_BACKEND: z.enum(['eth_call', 'revm', 'local']).default('eth_call'),
+  /** revm: optional local sidecar (src/sim/revmSidecar.ts), eth_call fallback; ignored on Arbitrum. */
+  SIM_BACKEND: z.enum(['eth_call', 'revm']).default('eth_call'),
   REVM_SIDECAR_SOCKET: z.string().default('/run/arbitron/revm.sock'),
 
   // --- monitoring ---

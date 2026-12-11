@@ -175,7 +175,9 @@ That profit comes from a dislocation we created ourselves on a fork. It shows th
 5. **Race meter.** Watches every swap on the chain and records each rival arbitrage on our pools: their profit, gas, tip, contract, and why we didn't get it. It answers "are we too slow, too picky, or not looking?" in money, not guesses.
 6. **Aave liquidations** (on by default). See `src/workers/README.md`.
 7. **Aerodrome stable pools** as a venue (USDC/USDT, cbETH/WETH and similar). A line-by-line port of the pool's own math.
-8. **Both chains at once.** `ENABLED_CHAINS=base,arbitrum` runs both in one service, with one owner and one execution wallet.
+8. **Liquidations react to price updates.** A Chainlink price update re-checks near-edge borrowers at once instead of waiting for the 1 s timer.
+9. **revm simulator interface** (`SIM_BACKEND=revm`): optional local sidecar, always falling back to eth_call; never used on Arbitrum.
+10. **Both chains at once.** `ENABLED_CHAINS=base,arbitrum` runs both in one service, with one owner and one execution wallet.
 
 **Measured results.**
 
@@ -185,9 +187,9 @@ That profit comes from a dislocation we created ourselves on a fork. It shows th
 | Fork: arbitrage with Aave as the only flash source | Realised = expected to the wei; fee 5 bps |
 | Aerodrome stable math vs the pools' own `getAmountOut` (Base, 18 pools, both directions, dust to 30% of reserve) | **527 / 527 exact**; cases the contract reverts on return "no quote" locally too |
 | Live, Base + Arbitrum together, watch-only, public nodes, 2.5 min | Base 65 pools, about 0.3 s behind; Arbitrum 47 pools, about 0.7 s behind; 0 self-check mismatches on either |
-| Unit tests | 223 pass; typecheck clean |
+| Unit tests | 230 pass; typecheck clean |
 
-**Deferred.** Curve and Balancer pools as trade venues, and the optional revm simulator. Both are more speed and coverage, not correctness; they're listed for a later phase.
+**Not built, on purpose.** Curve and Balancer pools as trade venues. The Curve pools among our tokens hold about $120k (Base) and $550k (Arbitrum) of stablecoins; gaps there are worth cents. Balancer V2 pools are thin on these chains and its stable pools were exploited in November 2025. The flash loans from the Balancer vaults are unaffected and still used.
 
 ## Field notes applied (lessons from a live bot)
 
