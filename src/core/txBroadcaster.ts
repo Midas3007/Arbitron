@@ -456,6 +456,7 @@ export class TxBroadcaster {
     let lastSend = started;
     let bumps = 0;
     let cancelled = false;
+    let cancelBumps = 0;
 
     for (;;) {
       const receipt = await this.findReceipt(hashes);
@@ -494,6 +495,20 @@ export class TxBroadcaster {
             fees = cancelFees;
             cancelled = true;
             log.warn({ hash: signed.hash, pastDeadline, bumps }, 'cancel sent');
+          } else if (cancelled && next && cancelBumps < cfg.maxBumps) {
+            // The cancel itself is stuck: re-send it with a higher fee (within the fee caps). It is
+            // a 21k-gas self-transfer, so each bump costs cents and frees the wallet sooner.
+            const signed = await signer!.sign(
+              { chainId: chain.chainId, to: this.d.wallet, data: '0x', nonce, gas: await this.cancelGas(), ...next },
+              { kind: 'cancel', opportunityId: req.id },
+            );
+            await this.broadcast(signed.rawTx).catch((e: unknown) => {
+              if (!sendErrorMessages(e).some((m) => RETRYABLE_SEND.test(m))) throw e;
+            });
+            hashes.push(signed.hash);
+            fees = next;
+            cancelBumps++;
+            log.warn({ hash: signed.hash, cancelBumps, tip: next.maxPriorityFeePerGas }, 'cancel re-sent with a higher fee');
           } else if (!cancelled && next) {
             const signed = await signExecute(next);
             await this.broadcast(signed.rawTx).catch((e: unknown) => {

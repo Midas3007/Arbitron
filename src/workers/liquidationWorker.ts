@@ -44,6 +44,9 @@ const DP_ABI = parseAbi([
   'function getReserveConfigurationData(address asset) view returns (uint256 decimals, uint256 ltv, uint256 liquidationThreshold, uint256 liquidationBonus, uint256 reserveFactor, bool usageAsCollateralEnabled, bool borrowingEnabled, bool stableBorrowRateEnabled, bool isActive, bool isFrozen)',
   'function getLiquidationProtocolFee(address asset) view returns (uint256)',
 ]);
+/** Aave LiquidationLogic: MIN_BASE_MAX_CLOSE_FACTOR_THRESHOLD and MIN_LEFTOVER_BASE (USD, 8 decimals). */
+const MIN_FULL_BASE = 2_000n * 10n ** 8n;
+const MIN_LEFTOVER_BASE = 1_000n * 10n ** 8n;
 const ORACLE_ABI = parseAbi(['function getAssetsPrices(address[]) view returns (uint256[])']);
 // Every pool event that names the position owner in topic 2: anyone who borrows, supplies, repays
 // or withdraws. Free nodes keep only ~10 days of logs, so this catches every *active* borrower;
@@ -118,7 +121,7 @@ export interface LiquidationOpportunity {
 }
 
 export class LiquidationWorker {
-  readonly stats = { users: 0, active: 0, hot: 0, liquidatable: 0, sweeps: 0, hotSweeps: 0, lastHfMin: Infinity, scannedTo: 0n, noRoute: 0, noFlash: 0, belowMin: 0, submitted: 0, errors: 0, priceTriggers: 0 };
+  readonly stats = { users: 0, active: 0, hot: 0, liquidatable: 0, sweeps: 0, hotSweeps: 0, lastHfMin: Infinity, scannedTo: 0n, noRoute: 0, noFlash: 0, belowMin: 0, dust: 0, submitted: 0, errors: 0, priceTriggers: 0 };
   private users = new Set<string>();
   /** user -> last health factor (1e18 = 1.0); users with no debt are dropped after a full sweep. */
   private readonly hf = new Map<string, bigint>();
@@ -355,22 +358,25 @@ export class LiquidationWorker {
     // Filter before taking the top 5, so borrowers in flight or backing off don't crowd out the rest.
     const now = this.clock();
     const ready = under.filter((u) => !this.pending.has(u.user) && now >= (this.retryAt.get(u.user) ?? 0));
-    for (const u of ready.slice(0, 5)) {
-      if (this.pending.has(u.user)) continue; // claimed by an overlapping sweep during an await below
-      this.pending.add(u.user); // claimed before the first await, so a parallel sweep skips this borrower
-      const opp = await this.build(getAddress(u.user), u.hf).catch((e) => {
-        this.stats.errors++;
-        this.o.logger.debug({ user: u.user, err: (e as Error).message.split('\n')[0] }, 'liquidation build failed');
-        return null;
-      });
-      if (!opp) this.pending.delete(u.user);
-      // At most one try per user per ~10 blocks; a borrower with no profitable plan (usually dust)
-      // is re-priced every 15 s, or sooner if their health factor falls further.
-      this.retryAt.set(u.user, this.clock() + (opp ? 2_000 : 15_000));
-      this.retryHf.set(u.user, u.hf);
-      if (!opp) continue;
-      this.submit(opp);
-    }
+    // Claim all five first (no await in between), then build them in parallel: each build is a
+    // round trip to the node, so five in a row would delay the last one by four round trips.
+    const batch = ready.slice(0, 5).filter((u) => !this.pending.has(u.user));
+    for (const u of batch) this.pending.add(u.user); // a parallel sweep now skips these borrowers
+    await Promise.all(
+      batch.map(async (u) => {
+        const opp = await this.build(getAddress(u.user), u.hf).catch((e) => {
+          this.stats.errors++;
+          this.o.logger.debug({ user: u.user, err: (e as Error).message.split('\n')[0] }, 'liquidation build failed');
+          return null;
+        });
+        if (!opp) this.pending.delete(u.user);
+        // At most one try per user per ~10 blocks; a borrower with no profitable plan (usually dust)
+        // is re-priced every 15 s, or sooner if their health factor falls further.
+        this.retryAt.set(u.user, this.clock() + (opp ? 2_000 : 15_000));
+        this.retryHf.set(u.user, u.hf);
+        if (opp) this.submit(opp);
+      }),
+    );
   }
 
   /** Builds the most profitable liquidation for `user` (top 2 debts x top 2 collaterals by value). Exposed for tests. */
@@ -416,24 +422,46 @@ export class LiquidationWorker {
   ): LiquidationOpportunity | null {
     const debtTok = this.tok.get(d.r.asset.toLowerCase())!;
     const usdPerDebt = Number(d.price) / 1e8; // Aave V3 base currency: USD, 8 decimals
+    const val = (amt: bigint, price: bigint, decimals: number) => (amt * price) / 10n ** BigInt(decimals);
+    const debtBase = val(d.debt, d.price, d.r.decimals);
+    const collBase = val(k.coll, k.price, k.r.decimals);
+    // Aave's own close factor (LiquidationLogic, v3.3+): the whole reserve debt, unless this
+    // collateral and this debt are both >= $2,000 and HF > 0.95; then at most 50% of the user's
+    // TOTAL debt (all reserves), converted to this asset.
+    let maxDebt = d.debt;
+    if (collBase >= MIN_FULL_BASE && debtBase >= MIN_FULL_BASE && hf > (95n * WAD) / 100n) {
+      const half = totalDebtBase / 2n;
+      if (debtBase > half) maxDebt = (half * 10n ** BigInt(d.r.decimals)) / d.price;
+    }
     // Cap by MAX_TRADE_USD and by what the free flash sources can lend.
-    let debtToCover = d.debt;
+    let covered = maxDebt;
     const capRaw = BigInt(Math.floor((this.o.cfg.maxTradeUsd / usdPerDebt) * 10 ** d.r.decimals));
-    if (capRaw < debtToCover) debtToCover = capRaw;
+    if (capRaw < covered) covered = capRaw;
     const avail = (this.o.flash.maxAvailable(d.r.asset) * 99n) / 100n;
-    if (avail < debtToCover) debtToCover = avail;
-    if (debtToCover <= 0n) {
+    if (avail < covered) covered = avail;
+    if (covered <= 0n) {
       this.stats.noFlash++;
       return null;
     }
-    // Aave 3.3+: 100% close factor below HF 0.95 or for positions under $2,000; else 50%.
-    const full = hf < (95n * WAD) / 100n || totalDebtBase < 2_000n * 10n ** 8n;
-    let covered = full ? d.debt : d.debt / 2n;
-    if (covered > debtToCover) covered = debtToCover;
     // Collateral for `covered` incl. bonus; limited by what the user holds.
     const bonus = 10_000n + BigInt(k.r.bonusBps);
     const collFor = (amt: bigint) => (amt * d.price * bonus * 10n ** BigInt(k.r.decimals)) / (k.price * 10_000n * 10n ** BigInt(d.r.decimals));
-    if (collFor(covered) > k.coll) covered = (k.coll * k.price * 10_000n * 10n ** BigInt(d.r.decimals)) / (d.price * bonus * 10n ** BigInt(k.r.decimals));
+    const allColl = collFor(covered) >= k.coll;
+    if (allColl) covered = (k.coll * k.price * 10_000n * 10n ** BigInt(d.r.decimals)) / (d.price * bonus * 10n ** BigInt(k.r.decimals));
+    // Aave reverts (MustNotLeaveDust) a partial liquidation that leaves under $1,000 of this debt
+    // or this collateral. Don't build what can't land.
+    if (covered < d.debt && !allColl) {
+      const leftDebt = val(d.debt - covered, d.price, d.r.decimals);
+      const leftColl = val(k.coll - collFor(covered), k.price, k.r.decimals);
+      if (leftDebt < MIN_LEFTOVER_BASE || leftColl < MIN_LEFTOVER_BASE) {
+        this.stats.dust++;
+        return null;
+      }
+    }
+    // Ask Aave for a hair more than planned: interest accrues between our read and the block, and
+    // Aave clamps to what it allows. Without this, a "repay everything" liquidation would leave a
+    // few wei of interest behind and revert as dust. The unused part is returned with the flash loan.
+    const debtToCover = covered + covered / 10_000n + 1n;
     const gross = collFor(covered);
     const fee = ((gross - (gross * 10_000n) / bonus) * BigInt(k.r.protocolFeeBps)) / 10_000n; // protocol's cut of the bonus
     const received = gross - fee;
@@ -557,7 +585,7 @@ export class LiquidationWorker {
         indexedTo: this.stats.scannedTo,
         submitted: this.stats.submitted,
         priceTriggers: this.stats.priceTriggers,
-        skipped: { noRoute: this.stats.noRoute, noFlash: this.stats.noFlash, belowMin: this.stats.belowMin },
+        skipped: { noRoute: this.stats.noRoute, noFlash: this.stats.noFlash, belowMin: this.stats.belowMin, dust: this.stats.dust },
       },
     };
   }

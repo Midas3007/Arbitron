@@ -185,6 +185,16 @@ describe('TxBroadcaster', () => {
     expect(out).toMatchObject({ status: 'included', cancelled: true });
   });
 
+  it('live: a stuck cancel is re-sent with a higher fee on the same nonce', async () => {
+    const { b, sent, stop } = harness({ includeOnSend: 4 });
+    const out = await b.submit(req);
+    stop();
+    expect(sent.map((s) => s.meta.kind)).toEqual(['execute', 'execute', 'execute', 'cancel', 'cancel']);
+    expect(sent[4]!.tx.nonce).toBe(12);
+    expect(sent[4]!.tx.maxPriorityFeePerGas).toBeGreaterThan(sent[3]!.tx.maxPriorityFeePerGas);
+    expect(out).toMatchObject({ status: 'included', cancelled: true });
+  });
+
   it('live: trips the breaker on a stuck nonce', async () => {
     const { b, breaker, stop } = harness({}, { stuckTimeoutMs: 300 });
     const out = await b.submit(req);

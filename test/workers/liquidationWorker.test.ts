@@ -127,12 +127,13 @@ describe('LiquidationWorker pricing', () => {
     const out = amountOut(wethUsdc, wethUsdc.meta.token0.toLowerCase() === WETH.toLowerCase(), opp.expectedCollateral)!;
     expect(opp.expectedOut).toBe(out);
     expect(opp.profitUsd).toBeCloseTo(Number(out - usdc(5_000)) / 1e6, 6);
-    // plan: flash the debt token, pass the full debt (Aave caps it), swap collateral -> debt
+    // plan: flash only what is covered (+0.01% for interest accrued meanwhile), swap collateral -> debt
+    const ask = usdc(5_000) + usdc(5_000) / 10_000n + 1n;
     expect(opp.plan.flashToken).toBe(USDC);
-    expect(opp.plan.flashAmount).toBe(usdc(10_000));
+    expect(opp.plan.flashAmount).toBe(ask);
     expect(opp.plan.hops).toHaveLength(1);
     expect(opp.plan.hops[0]!.tokenIn).toBe(WETH);
-    expect(decodeLiquidation(opp.plan.extra)).toEqual({ collateralAsset: WETH, debtAsset: USDC, user: getAddress(ALICE), debtToCover: usdc(10_000) });
+    expect(decodeLiquidation(opp.plan.extra)).toEqual({ collateralAsset: WETH, debtAsset: USDC, user: getAddress(ALICE), debtToCover: ask });
   });
 
   it('HF under 0.95: the whole debt is covered', async () => {
@@ -151,6 +152,33 @@ describe('LiquidationWorker pricing', () => {
     expect((await w.build(ALICE, 99n * 10n ** 16n))!.expectedCovered).toBe(usdc(1_500));
   });
 
+  it('50% is of the TOTAL debt: a user with two debts can lose all of the smaller one', async () => {
+    // $4,000 USDC + $6,000 of WETH debt: half the total is $5,000 > the USDC debt, so all of it goes.
+    const client = fakeClient({ positions: { [ALICE.toLowerCase()]: { coll: { [cbBTC.toLowerCase()]: E18 / 2n }, debt: { [USDC.toLowerCase()]: usdc(4_000), [WETH.toLowerCase()]: 3n * E18 }, hf: 97n * 10n ** 16n, debtBase: 10_000n * 10n ** 8n } } });
+    const { w, priv } = makeWorker(client, [v2Pool(tok('cbBTC'), tok('USDC'), 60_000, 100), v2Pool(tok('cbBTC'), tok('WETH'), 30, 100)]);
+    await priv.loadReserves();
+    const opp = (await w.build(ALICE, 97n * 10n ** 16n))!;
+    expect(opp.debt.asset).toBe(WETH); // the bigger debt: capped at $5,000 = 2.5 WETH
+    expect(opp.expectedCovered).toBe(25n * 10n ** 17n);
+  });
+
+  it('a small collateral (< $2,000) lets the whole debt go even at HF 0.99', async () => {
+    const client = fakeClient({ positions: { [ALICE.toLowerCase()]: { coll: { [WETH.toLowerCase()]: E18 / 2n, [cbBTC.toLowerCase()]: E18 / 4n }, debt: { [USDC.toLowerCase()]: usdc(900) }, hf: 99n * 10n ** 16n, debtBase: 900n * 10n ** 8n } } });
+    const { w, priv } = makeWorker(client, [wethUsdc]);
+    await priv.loadReserves();
+    expect((await w.build(ALICE, 99n * 10n ** 16n))!.expectedCovered).toBe(usdc(900));
+  });
+
+  it("skips a partial liquidation Aave would refuse for leaving dust (< $1,000 collateral left)", async () => {
+    // $10,000 debt, $10,800 of WETH at HF 0.97: 50% takes $5,250 of WETH, leaving $5,550: fine.
+    // With $6,000 of WETH the 50% takes $5,250 and leaves $750: Aave reverts, so no plan.
+    const client = fakeClient({ positions: { [ALICE.toLowerCase()]: { coll: { [WETH.toLowerCase()]: 3n * E18, [cbBTC.toLowerCase()]: E18 / 10n }, debt: { [USDC.toLowerCase()]: usdc(10_000) }, hf: 97n * 10n ** 16n, debtBase: 10_000n * 10n ** 8n } } });
+    const { w, priv } = makeWorker(client, [wethUsdc]);
+    await priv.loadReserves();
+    expect(await w.build(ALICE, 97n * 10n ** 16n)).toBeNull();
+    expect(w.stats.dust).toBe(1);
+  });
+
   it('caps the covered debt at what the collateral can pay for (bonus included)', async () => {
     const client = fakeClient({ positions: { [ALICE.toLowerCase()]: { coll: { [WETH.toLowerCase()]: 4n * E18 }, debt: { [USDC.toLowerCase()]: usdc(10_000) }, hf: 8n * 10n ** 17n, debtBase: 10_000n * 10n ** 8n } } });
     const { w, priv } = makeWorker(client, [wethUsdc]);
@@ -165,7 +193,7 @@ describe('LiquidationWorker pricing', () => {
     const a = makeWorker(client, [wethUsdc], { cfg: { ...cfg, maxTradeUsd: 3_000 } });
     await a.priv.loadReserves();
     const oa = (await a.w.build(ALICE, 9n * 10n ** 17n))!;
-    expect(oa.plan.flashAmount).toBe(usdc(3_000));
+    expect(oa.plan.flashAmount).toBe(usdc(3_000) + usdc(3_000) / 10_000n + 1n);
     expect(oa.expectedCovered).toBe(usdc(3_000));
     const b = makeWorker(client, [wethUsdc], { flash: { maxAvailable: () => 0n, choose: () => null } as unknown as FlashBook });
     await b.priv.loadReserves();

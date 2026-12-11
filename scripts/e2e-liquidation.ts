@@ -47,7 +47,9 @@ const OPERATOR_KEY: Hex = '0x59c6995e998f97a5a0044966f0945389dc9e86dae88c7a8412f
 const BORROWER_KEY: Hex = '0x7c852118294e51e653712a81e05800f419141751be58f605c371e15141b007a6';
 // Price drop is sized so HF lands at 0.995: a realistic just-underwater borrower whose edge is
 // about the liquidation bonus (the breaker's 10% sanity ceiling stays at its real value).
-const TARGET_HF = 995n * 10n ** 15n;
+const TARGET_HF = BigInt(Math.round(Number(process.env.E2E_TARGET_HF ?? '0.995') * 1e6)) * 10n ** 12n;
+// Below HF 0.95 Aave lets the whole debt go: run with E2E_TARGET_HF=0.93 to test that path.
+const FULL = TARGET_HF <= 95n * 10n ** 16n;
 
 const log = createLogger('e2e-liquidation');
 const chain = CHAINS.base;
@@ -194,7 +196,7 @@ async function main(): Promise<void> {
       client,
       simulator: new EthCallSimulator(client),
       prices: universe.prices,
-      breaker: new CircuitBreaker({ revertRateThreshold: 0.5, revertWindow: 20, dailyGasCapUsd: 50, dailyDrawdownCapUsd: 100, sanityMaxProfitBps: 1_000 }),
+      breaker: new CircuitBreaker({ revertRateThreshold: 0.5, revertWindow: 20, dailyGasCapUsd: 50, dailyDrawdownCapUsd: 100, sanityMaxProfitBps: FULL ? 2_500 : 1_000 }), // FULL: the test drops the oracle 7% but not DEX prices, a fake extra edge
       executor,
       wallet: operator,
       cfg,
@@ -264,6 +266,7 @@ async function main(): Promise<void> {
     must(won.out.status === 'included' && profit === won.out.realizedProfit, `owner received ${profit}, executor reported ${won.out.status === 'included' ? won.out.realizedProfit : '?'}`);
     must(floats.every((f) => f === 0n), `executor kept a float: ${floats.join(', ')}`);
     must(debtAfter < debtBefore, 'borrower debt did not go down');
+    if (FULL) must(debtAfter === 0n, `full liquidation left ${debtAfter} of debt (Aave would revert on dust)`);
     log.info('E2E LIQUIDATION PASSED');
   } finally {
     worker?.stop();
