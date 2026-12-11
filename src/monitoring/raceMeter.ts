@@ -25,6 +25,7 @@ import type { Pool } from '../venues/pools.js';
 import type { Head, RawLog } from '../watcher/feeds.js';
 import { TOPIC } from '../watcher/chainWatcher.js';
 import { appendCsv } from './csv.js';
+import { scrubUrls } from '../utils/logger.js';
 import { Rolling } from './rolling.js';
 import { join } from 'node:path';
 import { keccak256, toHex } from 'viem';
@@ -535,7 +536,7 @@ export class RaceMeter {
       f.gasUsed,
       f.pools.length,
       reason ?? '',
-      (detail ?? '').replace(/[",\n]/g, ' '),
+      scrubUrls(detail ?? '').replace(/[",\n]/g, ' '),
     ].join(',');
     const file = join(this.o.dir, `fills-${day}.csv`);
     try {

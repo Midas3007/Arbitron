@@ -163,7 +163,9 @@ export async function discoverPools(r: Reader, p: ChainProtocols, tokens: readon
             const poolId = v4PoolId(key);
             const pseudo = v4PseudoAddress(poolId);
             push(
-              { kind: 'uniV4', address: pseudo, token0: t0, token1: t1, venueKey: p.uniswapV4.poolManager, hopData: hopData.v4(key), feeTier: fee, tickSpacing: ts, v4: { poolId, key } },
+              // token0/token1 follow the PoolKey's order (native ETH stands for WETH and sorts first),
+              // so they match the pool's sqrtPrice direction even when the paired token sorts below WETH.
+              { kind: 'uniV4', address: pseudo, token0: c0 === zeroAddress ? weth : c0, token1: c1, venueKey: p.uniswapV4.poolManager, hopData: hopData.v4(key), feeTier: fee, tickSpacing: ts, v4: { poolId, key } },
               { address: p.uniswapV4.stateView, abi: STATE_VIEW_ABI, functionName: 'getLiquidity', args: [poolId] },
             );
           }

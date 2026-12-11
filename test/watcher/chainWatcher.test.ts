@@ -3,7 +3,7 @@ import { encodeAbiParameters, type Address, type Hex } from 'viem';
 import { hopData, VENUE } from '../../src/core/planCodec.js';
 import { Q96 } from '../../src/venues/math/v3math.js';
 import { makeClState, type Pool } from '../../src/venues/pools.js';
-import { sameState, TOPIC } from '../../src/watcher/chainWatcher.js';
+import { sameState, TOPIC, trimSet } from '../../src/watcher/chainWatcher.js';
 import type { RawLog } from '../../src/watcher/feeds.js';
 import { head, makeWatcher, tok, v2Pool } from '../engine/helpers.js';
 
@@ -95,6 +95,30 @@ describe('ChainWatcher event application', () => {
     expect(w.stats.reorgs).toBe(1);
     expect(p.dirty).toBe(true);
     w.stop();
+  });
+
+  it('an older block from a slow feed is not a reorg and does not move the head back', () => {
+    const p = v2Pool(tok('WETH'), tok('USDC'), 3000, 10);
+    const w = makeWatcher([p]);
+    w.onHead(head(10n));
+    w.onHead(head(12n)); // fast feed skipped 11
+    const refetches = w.stats.refetches;
+    w.onHead(head(11n)); // slow feed delivers it late; consistent with what we hold
+    expect(w.stats.reorgs).toBe(0);
+    expect(w.stats.refetches).toBe(refetches);
+    expect(w.head?.number).toBe(12n);
+    // A different block at a height we hold is still a reorg.
+    w.onHead({ ...head(12n), hash: `0x${'cc'.repeat(32)}` });
+    expect(w.stats.reorgs).toBe(1);
+    w.stop();
+  });
+
+  it('dedup sets drop their oldest half when full, keeping recent entries', () => {
+    const s = new Set([1, 2, 3, 4, 5]);
+    trimSet(s, 4);
+    expect([...s]).toEqual([4, 5]);
+    trimSet(s, 4);
+    expect([...s]).toEqual([4, 5]);
   });
 
   it('freshness: a stale head makes every pool untradeable', () => {

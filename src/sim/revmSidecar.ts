@@ -24,6 +24,9 @@ import { UNIFIED_EXECUTOR_ABI } from '../core/executorAbi.js';
 import type { Logger } from '../utils/logger.js';
 import type { SimRequest, SimResult, Simulator } from './simulator.js';
 
+/** Longest reply line accepted (a real answer is well under 1 KB plus the return data). */
+const MAX_LINE_BYTES = 256 * 1024;
+
 interface Pending {
   resolve: (v: SidecarReply | null) => void;
   timer: NodeJS.Timeout;
@@ -156,7 +159,14 @@ export class RevmSidecarSimulator implements Simulator {
   private onData(chunk: string): void {
     this.buf += chunk;
     let nl: number;
-    while ((nl = this.buf.indexOf('\n')) >= 0) {
+    while ((nl = this.buf.indexOf('\n')) >= 0 || this.buf.length > MAX_LINE_BYTES) {
+      if (nl < 0 || nl > MAX_LINE_BYTES) {
+        // A misbehaving sidecar can't grow our memory: drop it; pending requests fall back to eth_call.
+        this.stats.errors++;
+        this.buf = '';
+        this.sock?.destroy();
+        return;
+      }
       const line = this.buf.slice(0, nl);
       this.buf = this.buf.slice(nl + 1);
       let msg: { id?: number; result?: { success?: boolean; output?: string; gasUsed?: string; blockNumber?: string }; error?: unknown };

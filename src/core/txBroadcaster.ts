@@ -170,6 +170,13 @@ function sqrtBand(sqrtP: bigint, bps: number): { min: bigint; max: bigint } {
 }
 
 const RETRYABLE_SEND = /already known|nonce too low|replacement transaction underpriced|known transaction/i;
+const ALREADY_SENT = /already known|known transaction/i;
+
+/** Every endpoint's error message: Promise.any wraps them in an AggregateError whose own message says nothing. */
+export function sendErrorMessages(e: unknown): string[] {
+  if (e instanceof AggregateError) return e.errors.flatMap(sendErrorMessages);
+  return [e instanceof Error ? e.message : String(e)];
+}
 
 export class TxBroadcaster {
   readonly stats = { submitted: 0, skipped: 0, dryRun: 0, dryRunNetUsd: 0, included: 0, reverted: 0, realizedNetUsd: 0 };
@@ -238,6 +245,9 @@ export class TxBroadcaster {
       return { status: 'dry-run', assessment: a };
     }
 
+    // Re-check after the await: another trade on the same pool may have gone out while we were
+    // simulating. Nothing below until the pools are claimed awaits, so the check and claim are atomic.
+    if (pools.some((p) => this.inFlightPools.has(p))) return this.skip(req, 'route shares a pool with a trade in flight');
     const release = this.d.nonces!.tryAcquireSlot();
     if (!release) return this.skip(req, 'no in-flight slot free');
     for (const p of pools) this.inFlightPools.add(p);
@@ -408,9 +418,11 @@ export class TxBroadcaster {
     const failure = await this.d.nonces!.withNonce(async (n) => {
       nonce = n;
       log = logger.child({ id: req.id, nonce });
+      let signedHash: Hex | undefined;
       try {
         const ts = this.clock();
         const signed = await signExecute(fees);
+        signedHash = signed.hash;
         const tSigned = this.clock();
         await this.broadcast(signed.rawTx);
         a.timing.signMs = tSigned - ts;
@@ -419,8 +431,17 @@ export class TxBroadcaster {
         log.info({ hash: signed.hash, tip: fees.maxPriorityFeePerGas, maxFee: fees.maxFeePerGas, netUsd: a.netUsd.toFixed(4) }, 'tx sent');
         return { consumed: true, value: null };
       } catch (e) {
-        const msg = (e as Error).message;
-        if (/nonce too low/i.test(msg)) this.d.nonces!.invalidate();
+        const msgs = sendErrorMessages(e);
+        const msg = msgs.join('; ');
+        if (signedHash && msgs.some((m) => ALREADY_SENT.test(m))) {
+          // A node already holds this exact tx: it was sent, so the nonce is used. Track it.
+          hashes.push(signedHash);
+          log.info({ hash: signedHash, err: msg }, 'tx sent (node already had it)');
+          return { consumed: true, value: null };
+        }
+        // After signing, a timeout or dropped connection may still have delivered the tx. Re-read
+        // the nonce from the node rather than risk reusing it.
+        if (signedHash || msgs.some((m) => /nonce too low/i.test(m))) this.d.nonces!.invalidate();
         log.warn({ err: msg }, 'send failed');
         return { consumed: false, value: msg };
       }
@@ -466,8 +487,8 @@ export class TxBroadcaster {
               { chainId: chain.chainId, to: this.d.wallet, data: '0x', nonce, gas: await this.cancelGas(), ...cancelFees },
               { kind: 'cancel', opportunityId: req.id },
             );
-            await this.broadcast(signed.rawTx).catch((e: Error) => {
-              if (!RETRYABLE_SEND.test(e.message)) throw e;
+            await this.broadcast(signed.rawTx).catch((e: unknown) => {
+              if (!sendErrorMessages(e).some((m) => RETRYABLE_SEND.test(m))) throw e;
             });
             hashes.push(signed.hash);
             fees = cancelFees;
@@ -475,8 +496,8 @@ export class TxBroadcaster {
             log.warn({ hash: signed.hash, pastDeadline, bumps }, 'cancel sent');
           } else if (!cancelled && next) {
             const signed = await signExecute(next);
-            await this.broadcast(signed.rawTx).catch((e: Error) => {
-              if (!RETRYABLE_SEND.test(e.message)) throw e;
+            await this.broadcast(signed.rawTx).catch((e: unknown) => {
+              if (!sendErrorMessages(e).some((m) => RETRYABLE_SEND.test(m))) throw e;
             });
             hashes.push(signed.hash);
             fees = next;

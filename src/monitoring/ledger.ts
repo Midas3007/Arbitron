@@ -3,6 +3,7 @@
  * one file per UTC day under LEDGER_DIR. This file drives tuning: gross, base gas, tip, L1 fee,
  * net, cost as % of gross, gwei bid, route, revert class and the timing breakdown.
  */
+import { scrubUrls } from '../utils/logger.js';
 import { appendCsv } from './csv.js';
 import { join } from 'node:path';
 
@@ -45,7 +46,7 @@ export type LedgerRow = Partial<Record<(typeof LEDGER_COLUMNS)[number], string |
 
 const cell = (v: unknown): string => {
   if (v === undefined || v === null) return '';
-  const s = typeof v === 'number' ? (Number.isInteger(v) ? String(v) : v.toFixed(4)) : String(v);
+  const s = typeof v === 'number' ? (Number.isInteger(v) ? String(v) : v.toFixed(4)) : scrubUrls(String(v));
   return /[",\n]/.test(s) ? `"${s.replace(/"/g, '""')}"` : s;
 };
 

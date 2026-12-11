@@ -253,6 +253,41 @@ describe('TxBroadcaster', () => {
   });
 });
 
+describe('TxBroadcaster: send errors from several endpoints', () => {
+  it('treats "already known" inside an AggregateError as sent, and tracks the tx', async () => {
+    const { b, sent, stop } = harness({ includeOnSend: 0 }, {}, undefined, {
+      send: async () => {
+        throw new AggregateError([new Error('timeout'), new Error('already known')], 'All promises were rejected');
+      },
+    });
+    const out = await b.submit(req);
+    stop();
+    expect(out.status).toBe('included');
+    expect(sent[0]!.tx.nonce).toBe(12);
+  });
+
+  it('re-reads the nonce from the node after a signed tx fails to send', async () => {
+    let reads = 0;
+    let fail = true;
+    const { b, sent, stop } = harness({ includeOnSend: 1 }, {}, undefined, {
+      nonces: new NonceManager({ getTransactionCount: async () => (reads++ === 0 ? 12 : 13) }, ANVIL_ADDR),
+      send: async (raw) => {
+        if (fail) {
+          fail = false;
+          throw new AggregateError([new Error('fetch failed'), new Error('timeout')], 'All promises were rejected');
+        }
+        return keccak256(raw);
+      },
+    });
+    expect((await b.submit(req)).status).toBe('send-failed');
+    expect((await b.submit(req)).status).toBe('included');
+    stop();
+    // The first tx may have reached a node: the second must not blindly reuse nonce 12.
+    expect(reads).toBe(2);
+    expect(sent.map((s) => s.tx.nonce)).toEqual([12, 13]);
+  });
+});
+
 describe('TxBroadcaster: two trades in flight', () => {
   it('sends a second trade on the next nonce while the first is landing, and refuses a third', async () => {
     const sent: { nonce: number; hash: Hex }[] = [];
@@ -304,5 +339,50 @@ describe('TxBroadcaster: two trades in flight', () => {
     expect((await p1).status).toBe('included');
     expect((await p2).status).toBe('included');
     expect(nonces.inFlightCount).toBe(0);
+  });
+
+  it('two trades on the same pool assessed at once: only one is sent', async () => {
+    const sent: Hex[] = [];
+    let release!: () => void;
+    const gate = new Promise<void>((r) => (release = r));
+    const key = new EnvKeySigner(ANVIL_KEY);
+    const b = new TxBroadcaster({
+      chain,
+      client: {
+        getBlock: async () => ({ baseFeePerGas: 5_000_000n, number: 1n }),
+        getBalance: async () => 10n ** 18n,
+        readContract: async ({ functionName }: { functionName: string }) =>
+          functionName === 'slot0' ? 79_228_162_514_264_337_593_543_950_336n : 2_000_000_000n,
+        estimateGas: async () => 21_000n,
+        getTransactionReceipt: async ({ hash }: { hash: Hex }) => {
+          if (hash !== sent[0]) throw new Error('not found');
+          return { transactionHash: hash, blockNumber: 2n, status: 'success', to: EXECUTOR, gasUsed: 450_000n, effectiveGasPrice: 6_000_000n, logs: [executedLog(9_000_000n)] };
+        },
+      } as unknown as PublicClient,
+      // Both submits pass the first pool check, then wait here together.
+      simulator: { simulate: async () => (await gate, { ok: true, profit: 10_000_000n, gasUsed: 450_000n }) },
+      prices,
+      breaker: new CircuitBreaker({ revertRateThreshold: 0.3, revertWindow: 20, dailyGasCapUsd: 50, dailyDrawdownCapUsd: 100, sanityMaxProfitBps: 1_000 }),
+      executor: EXECUTOR,
+      wallet: ANVIL_ADDR,
+      cfg: { ...cfg, replaceAfterMs: 10_000 },
+      logger: nullLogger,
+      signer: {
+        address: async () => ANVIL_ADDR,
+        sign: async (tx) => {
+          const rawTx = await key.signTransaction({ type: 'eip1559', value: 0n, ...tx });
+          sent.push(keccak256(rawTx));
+          return { rawTx, hash: keccak256(rawTx), from: ANVIL_ADDR };
+        },
+      },
+      nonces: new NonceManager({ getTransactionCount: async () => 40 }, ANVIL_ADDR, 2),
+      send: async (raw) => keccak256(raw),
+    });
+    const p1 = b.submit(req);
+    const p2 = b.submit({ ...req, id: 'opp-2' });
+    release();
+    const outs = await Promise.all([p1, p2]);
+    expect(outs.map((o) => o.status).sort()).toEqual(['included', 'skipped']);
+    expect(sent).toHaveLength(1);
   });
 });

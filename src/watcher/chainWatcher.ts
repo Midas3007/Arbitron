@@ -184,12 +184,18 @@ export class ChainWatcher {
     // Field notes §4.8: when the node delivered the block vs when it was made (first copy only).
     // Block timestamps are whole seconds, so single values are coarse; the median is what counts.
     if (h.timestamp > 0n) this.headLag.push(h.receivedAt - Number(h.timestamp) * 1000);
-    if (this.seenHeads.size > 4_096) this.seenHeads.clear();
+    trimSet(this.seenHeads, 4_096);
     this.stats.heads++;
     for (const t of this.taps) t.head?.(h);
     const prev = this.head;
     const knownParent = this.hashes.get(h.number - 1n);
-    const reorg = (knownParent !== undefined && knownParent.toLowerCase() !== h.parentHash.toLowerCase()) || (prev !== undefined && h.number <= prev.number);
+    const knownHere = this.hashes.get(h.number);
+    const parentConflict = knownParent !== undefined && knownParent.toLowerCase() !== h.parentHash.toLowerCase();
+    const older = prev !== undefined && h.number <= prev.number;
+    // An older block is a reorg only if it contradicts a block we hold. Otherwise it is a slow
+    // feed catching up: ignore it rather than refetch pools and move our head backwards.
+    if (older && !parentConflict && (knownHere === undefined || knownHere.toLowerCase() === key)) return;
+    const reorg = parentConflict || older;
     if (reorg) {
       this.stats.reorgs++;
       const ids = new Set<string>();
@@ -218,7 +224,7 @@ export class ChainWatcher {
       return;
     }
     this.seenLogs.add(key);
-    if (this.seenLogs.size > 50_000) this.seenLogs.clear();
+    trimSet(this.seenLogs, 50_000);
     this.stats.logs++;
     const pool = this.route(l);
     if (!pool) return;
@@ -433,4 +439,14 @@ export function sameState(a: PoolState | null, b: PoolState | null): boolean {
     return true;
   }
   return false;
+}
+
+/** Drops the oldest half of a Set (insertion order) once it exceeds `max`, keeping recent entries for dedup. */
+export function trimSet<T>(set: Set<T>, max: number): void {
+  if (set.size <= max) return;
+  let drop = set.size - Math.floor(max / 2);
+  for (const v of set) {
+    if (drop-- <= 0) break;
+    set.delete(v);
+  }
 }

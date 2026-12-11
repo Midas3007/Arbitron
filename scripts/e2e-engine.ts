@@ -106,14 +106,15 @@ async function main(): Promise<void> {
   let watcher: ChainWatcher | undefined;
   try {
     const client = makePublicClient('base', [RPC], 30_000);
-    log.info({ block: await client.getBlockNumber() }, 'anvil fork up');
+    const forkBlock = await client.getBlockNumber(); // nothing mined yet: the block the fork copies
+    log.info({ block: forkBlock }, 'anvil fork up');
     const executor = deploy();
     const owner = privateKeyToAccount(OWNER_KEY).address;
     const operator = privateKeyToAccount(OPERATOR_KEY).address;
     log.info({ executor }, 'executor deployed');
 
     // --- 2. universe + watcher on anvil's WebSocket
-    const universe = await buildUniverse({ client, protocols: P, tokens, weth: WETH, oracle: P.aaveV3.oracle, minDepthUsd: 1_000, maxPools: 150, windowWords: 2, logger: log, reader: READER, discoveryClient: makePublicClient('base', [FORK_RPC], 30_000), trustDiscoveryStates: true });
+    const universe = await buildUniverse({ client, protocols: P, tokens, weth: WETH, oracle: P.aaveV3.oracle, minDepthUsd: 1_000, maxPools: 150, windowWords: 2, logger: log, reader: READER, discoveryClient: makePublicClient('base', [FORK_RPC], 30_000), trustDiscoveryStates: true, discoveryBlock: forkBlock });
     watcher = new ChainWatcher({
       chain,
       client,

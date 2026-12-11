@@ -21,7 +21,7 @@
  * ideal). That is exact but adds up to hotSweepMs of delay after a price move; see README.
  */
 import { existsSync, readFileSync } from 'node:fs';
-import { mkdir, writeFile } from 'node:fs/promises';
+import { mkdir, rename, writeFile } from 'node:fs/promises';
 import { dirname } from 'node:path';
 import { encodeEventTopics, getAddress, parseAbi, parseAbiItem, type Address, type Hex, type PublicClient } from 'viem';
 import type { AaveV3Deployment, TokenInfo } from '../config/types.js';
@@ -262,7 +262,10 @@ export class LiquidationWorker {
     if (!this.o.stateFile) return;
     try {
       await mkdir(dirname(this.o.stateFile), { recursive: true });
-      await writeFile(this.o.stateFile, JSON.stringify({ lastBlock: (this.lastBlock ?? 0n).toString(), users: [...this.users] }));
+      // Write then rename: a crash mid-write leaves the old cache intact instead of a torn file.
+      const tmp = `${this.o.stateFile}.tmp`;
+      await writeFile(tmp, JSON.stringify({ lastBlock: (this.lastBlock ?? 0n).toString(), users: [...this.users] }));
+      await rename(tmp, this.o.stateFile);
     } catch (e) {
       this.o.logger.warn({ err: (e as Error).message }, 'borrower cache write failed');
     }
@@ -349,9 +352,11 @@ export class LiquidationWorker {
     }
     this.stats.liquidatable = [...this.hf.values()].filter((h) => h < WAD).length;
     under.sort((a, b) => (b.debtBase > a.debtBase ? 1 : -1));
-    for (const u of under.slice(0, 5)) {
-      if (this.pending.has(u.user)) continue; // being built or in flight (sweeps can overlap)
-      if (this.clock() < (this.retryAt.get(u.user) ?? 0)) continue;
+    // Filter before taking the top 5, so borrowers in flight or backing off don't crowd out the rest.
+    const now = this.clock();
+    const ready = under.filter((u) => !this.pending.has(u.user) && now >= (this.retryAt.get(u.user) ?? 0));
+    for (const u of ready.slice(0, 5)) {
+      if (this.pending.has(u.user)) continue; // claimed by an overlapping sweep during an await below
       this.pending.add(u.user); // claimed before the first await, so a parallel sweep skips this borrower
       const opp = await this.build(getAddress(u.user), u.hf).catch((e) => {
         this.stats.errors++;
@@ -385,6 +390,8 @@ export class LiquidationWorker {
       const v = d.result as readonly [bigint, bigint, bigint, bigint, bigint, bigint, bigint, number, boolean];
       pos.push({ r: this.reserves.get(a.toLowerCase())!, price: prices[i]!, coll: v[0], debt: v[1] + v[2], collEnabled: v[8] });
     });
+    // A zero price means a broken feed: every value below would be wrong. Don't trade on it.
+    if (pos.some((p) => p.price <= 0n && (p.debt > 0n || p.coll > 0n))) return null;
     const valueBase = (amt: bigint, p: Pos) => (amt * p.price) / 10n ** BigInt(p.r.decimals);
     const debts = pos.filter((p) => p.debt > 0n).sort((a, b) => (valueBase(b.debt, b) > valueBase(a.debt, a) ? 1 : -1));
     const colls = pos.filter((p) => p.coll > 0n && p.collEnabled).sort((a, b) => (valueBase(b.coll, b) > valueBase(a.coll, a) ? 1 : -1));

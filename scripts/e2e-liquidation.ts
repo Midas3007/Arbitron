@@ -112,7 +112,8 @@ async function main(): Promise<void> {
   let worker: LiquidationWorker | undefined;
   try {
     const client = makePublicClient('base', [RPC], 30_000);
-    log.info({ block: await client.getBlockNumber() }, 'anvil fork up');
+    const forkBlock = await client.getBlockNumber(); // nothing mined yet: the block the fork copies
+    log.info({ block: forkBlock }, 'anvil fork up');
     const executor = await deploy(client);
     const owner = privateKeyToAccount(OWNER_KEY).address;
     const operator = privateKeyToAccount(OPERATOR_KEY).address;
@@ -148,7 +149,7 @@ async function main(): Promise<void> {
     await client.request({ method: 'evm_setIntervalMining' as never, params: [1] as never });
 
     // --- 4. universe + watcher, signer, broadcaster, worker
-    const universe = await buildUniverse({ client, protocols: P, tokens, weth: WETH, oracle: AAVE.oracle, minDepthUsd: 1_000, maxPools: 150, windowWords: 2, logger: log, reader: READER, discoveryClient: makePublicClient('base', [FORK_RPC], 30_000), trustDiscoveryStates: true });
+    const universe = await buildUniverse({ client, protocols: P, tokens, weth: WETH, oracle: AAVE.oracle, minDepthUsd: 1_000, maxPools: 150, windowWords: 2, logger: log, reader: READER, discoveryClient: makePublicClient('base', [FORK_RPC], 30_000), trustDiscoveryStates: true, discoveryBlock: forkBlock });
     watcher = new ChainWatcher({
       chain,
       client,

@@ -32,7 +32,7 @@ import { TradeLedger } from './monitoring/ledger.js';
 import { RaceMeter } from './monitoring/raceMeter.js';
 import { formatDaily } from './monitoring/summary.js';
 import { TradeMonitor } from './monitoring/tradeMonitor.js';
-import { createLogger, type Logger } from './utils/logger.js';
+import { createLogger, scrubUrls, type Logger } from './utils/logger.js';
 import { LiquidationWorker } from './workers/liquidationWorker.js';
 import { ChainWatcher } from './watcher/chainWatcher.js';
 import { PollFeed, WsFeed, type Feed } from './watcher/feeds.js';
@@ -414,6 +414,6 @@ async function main(): Promise<void> {
 
 main().catch((e) => {
   // eslint-disable-next-line no-console
-  console.error('engine failed to start:', (e as Error).message);
+  console.error('engine failed to start:', scrubUrls((e as Error).message));
   process.exit(1);
 });

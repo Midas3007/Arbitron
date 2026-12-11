@@ -8,6 +8,7 @@
  *
  * Pure apart from the injected clock; unit tested in test/signer/validator.test.ts.
  */
+import { CHAINS } from '../config/chains.js';
 import { getAddress, isAddressEqual, type Address } from 'viem';
 import { buildAllowlist } from '../config/allowlist.js';
 import { ZERO_ADDRESS } from '../config/address.js';
@@ -61,6 +62,7 @@ export interface ChainPolicy {
   balancerV2Vault: Address;
   balancerV3Vault: Address;
   aavePool: Address;
+  wrappedNative: Address;
 }
 
 const lc = (a: string) => a.toLowerCase();
@@ -97,6 +99,7 @@ export function buildChainPolicy(chain: ChainKey, executor: Address): ChainPolic
     balancerV2Vault: a.balancerV2Vault,
     balancerV3Vault: a.balancerV3Vault,
     aavePool: a.aavePool,
+    wrappedNative: CHAINS[chain].wrappedNative,
   };
 }
 
@@ -136,6 +139,7 @@ export function validateTx(
   if (tx.chainId !== policy.chainId) reject(`chainId ${tx.chainId} does not match policy ${policy.chainId}`);
   if (tx.value !== 0n) reject('msg.value must be 0');
   if (tx.gas <= 0n || tx.gas > limits.maxGas) reject(`gas ${tx.gas} outside (0, ${limits.maxGas}]`);
+  if (tx.maxFeePerGas < 0n || tx.maxPriorityFeePerGas < 0n) reject('fees must be non-negative');
   if (tx.maxPriorityFeePerGas > limits.maxPriorityFeePerGas) {
     reject(`maxPriorityFeePerGas ${tx.maxPriorityFeePerGas} > cap ${limits.maxPriorityFeePerGas}`);
   }
@@ -189,6 +193,7 @@ export function validateTx(
     reject(`flash source ${plan.flashSource} not configured on ${policy.chain}`);
   }
   if (plan.flashNative && plan.flashSource !== FLASH_SOURCE.UNIV4) reject('flashNative requires the v4 flash source');
+  if (plan.flashNative && !isAddressEqual(plan.flashToken, policy.wrappedNative)) reject('flashNative requires flashToken = wrapped native');
 
   const hops = plan.hops;
   if (hops.length === 0 || hops.length > MAX_HOPS) reject(`hop count ${hops.length} outside 1..${MAX_HOPS}`);
@@ -225,13 +230,19 @@ export function validateTx(
         break;
       case VENUE.UNIV4: {
         if (policy.poolManager === ZERO_ADDRESS) reject(`hop ${i}: uniswap v4 not configured`);
-        let hooks: Address;
+        let key: ReturnType<typeof decodeV4HopData>['key'];
         try {
-          hooks = decodeV4HopData(h.data).key.hooks;
+          key = decodeV4HopData(h.data).key;
         } catch {
           reject(`hop ${i}: undecodable v4 pool key`);
         }
+        const hooks = key.hooks;
         if (hooks !== ZERO_ADDRESS && !policy.v4Hooks.has(lc(hooks))) reject(`hop ${i}: v4 hook ${hooks} not allowlisted`);
+        // The pool's two currencies (native ETH standing for wrapped native) must be this hop's tokens.
+        const cur = (c: Address) => lc(c === ZERO_ADDRESS ? policy.wrappedNative : c);
+        const pair = new Set([cur(key.currency0), cur(key.currency1)]);
+        if (lc(key.currency0) >= lc(key.currency1) && key.currency0 !== ZERO_ADDRESS) reject(`hop ${i}: v4 currencies not sorted`);
+        if (!pair.has(lc(h.tokenIn)) || !pair.has(lc(h.tokenOut))) reject(`hop ${i}: v4 pool currencies do not match the hop tokens`);
         break;
       }
       default:
@@ -242,7 +253,10 @@ export function validateTx(
 
   // Price checks may only read pools the route itself trades on (the executor authenticates those).
   if (plan.checks.length > MAX_PRICE_CHECKS) reject(`more than ${MAX_PRICE_CHECKS} price checks`);
-  const hopPools = new Set(hops.map((h) => lc(h.pool)));
+  // Only V3-style hops: their pool address is authenticated by the executor (CREATE2 / factory) and
+  // has slot0(). A v4 / Balancer / Curve hop's `pool` field isn't, so it may not be a check target.
+  const V3_LIKE = new Set<number>([VENUE.UNIV3, VENUE.PANCAKE_V3, VENUE.SLIPSTREAM]);
+  const hopPools = new Set(hops.filter((h) => V3_LIKE.has(h.venue)).map((h) => lc(h.pool)));
   plan.checks.forEach((c, i) => {
     if (!hopPools.has(lc(c.pool)) || c.pool === ZERO_ADDRESS) reject(`price check ${i}: pool ${c.pool} is not a hop pool`);
     if (c.minSqrtPriceX96 > c.maxSqrtPriceX96) reject(`price check ${i}: min > max`);
@@ -274,6 +288,7 @@ export function validateTx(
       if (!knownToken(lp.collateralAsset)) reject('liquidation collateral not allowlisted');
       if (!isAddressEqual(hops[0]!.tokenIn, lp.collateralAsset)) reject('liquidation route must start with collateral');
       if (lp.debtToCover <= 0n) reject('debtToCover must be > 0');
+      if (lp.debtToCover > plan.flashAmount) reject('debtToCover exceeds flashAmount');
       break;
     }
     default:

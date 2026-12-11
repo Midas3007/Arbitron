@@ -133,6 +133,12 @@ export interface UniverseOptions {
    * `client`. Only valid when both serve the same chain state at `block` (a fork of that block).
    */
   trustDiscoveryStates?: boolean;
+  /**
+   * The block `discoveryClient` reads states at. For a fork: the block it was forked from. The
+   * fork's own head is later (it mined our setup txs), and upstream that number holds other
+   * people's trades the fork never saw.
+   */
+  discoveryBlock?: bigint;
 }
 
 export interface Universe {
@@ -148,7 +154,7 @@ export async function buildUniverse(o: UniverseOptions): Promise<Universe> {
   const t0 = Date.now();
   const metas = await discoverPools({ client: dc, ...dr }, o.protocols, o.tokens.map((t) => t.address), o.weth);
   o.logger.debug({ discovered: metas.length, ms: Date.now() - t0 }, 'pools discovered');
-  const states = await fetchStates({ client: dc, ...dr }, o.protocols, metas, block, o.windowWords);
+  const states = await fetchStates({ client: dc, ...dr }, o.protocols, metas, o.discoveryClient ? (o.discoveryBlock ?? block) : block, o.windowWords);
   const now = Date.now();
   const all: Pool[] = metas.map((meta: PoolMeta) => ({ meta, state: states.get(meta.id) ?? null, block, updatedAtMs: now, dirty: false }));
   const prices = new PriceBook();

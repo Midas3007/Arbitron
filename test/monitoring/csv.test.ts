@@ -13,4 +13,10 @@ describe('appendCsv', () => {
     expect(lines[0]).toBe('a,b');
     expect(lines).toHaveLength(4);
   });
+
+  it('many concurrent writes land in call order, header first', async () => {
+    const file = join(mkdtempSync(join(tmpdir(), 'csv-')), 'deep', 'er', 'race.csv');
+    await Promise.all(Array.from({ length: 50 }, (_, i) => appendCsv(file, 'n', `${i}\n`)));
+    expect(readFileSync(file, 'utf8').trim().split('\n')).toEqual(['n', ...Array.from({ length: 50 }, (_, i) => String(i))]);
+  });
 });

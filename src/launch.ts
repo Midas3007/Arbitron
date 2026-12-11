@@ -79,6 +79,7 @@ async function main(): Promise<void> {
   const env = process.env;
   const socketPath = env.SIGNER_SOCKET_PATH || '/tmp/arbitron/signer.sock';
   const hasKey = Boolean(env.EXECUTOR_PRIVATE_KEY || env.SIGNER_KMS_KEY_ID);
+  const backend = env.SIGNER_KMS_KEY_ID ? 'kms' : 'local-key'; // read now: signer vars are wiped below
   const dryRun = env.DRY_RUN !== 'false' && env.DRY_RUN !== '0';
   if (!hasKey && !dryRun) throw new Error('DRY_RUN=false but no EXECUTOR_PRIVATE_KEY / SIGNER_KMS_KEY_ID configured');
 
@@ -128,7 +129,7 @@ async function main(): Promise<void> {
     signer.stdin!.end(JSON.stringify(signerSettings));
     for (const k of Object.keys(signerSettings)) delete signerSettings[k];
     if (!(await waitForFile(socketPath, 15_000))) return stopAll(1, 'signer socket did not appear');
-    log('signer up', { backend: env.SIGNER_KMS_KEY_ID ? 'kms' : 'local-key' });
+    log('signer up', { backend });
   } else {
     log('no signing key configured: engine only (dry-run / watch-only)');
   }

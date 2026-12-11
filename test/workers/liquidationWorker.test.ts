@@ -36,7 +36,7 @@ interface Position {
 }
 
 /** A fake chain: Aave reserves WETH (5% bonus, 10% protocol fee) / USDC / cbBTC, oracle prices, positions. */
-function fakeClient(o: { positions: Record<string, Position>; logs?: { block: bigint; user: Address }[]; maxSpan?: bigint; head?: bigint }): PublicClient & { spans: bigint[] } {
+function fakeClient(o: { positions: Record<string, Position>; logs?: { block: bigint; user: Address }[]; maxSpan?: bigint; head?: bigint; zeroPrice?: Address }): PublicClient & { spans: bigint[] } {
   const prices: Record<string, bigint> = { [WETH.toLowerCase()]: 2_000n * 10n ** 8n, [USDC.toLowerCase()]: 10n ** 8n, [cbBTC.toLowerCase()]: 60_000n * 10n ** 8n };
   const reserves: Record<string, { decimals: bigint; bonus: bigint; fee: bigint }> = {
     [WETH.toLowerCase()]: { decimals: 18n, bonus: 10_500n, fee: 1_000n },
@@ -51,7 +51,7 @@ function fakeClient(o: { positions: Record<string, Position>; logs?: { block: bi
     getBlockNumber: async () => o.head ?? 1_000n,
     readContract: async ({ functionName, args }: { functionName: string; args?: readonly unknown[] }) => {
       if (functionName === 'getReservesList') return [WETH, USDC, cbBTC];
-      if (functionName === 'getAssetsPrices') return (args![0] as Address[]).map((a) => prices[a.toLowerCase()]!);
+      if (functionName === 'getAssetsPrices') return (args![0] as Address[]).map((a) => (a.toLowerCase() === o.zeroPrice?.toLowerCase() ? 0n : prices[a.toLowerCase()]!));
       throw new Error(`readContract ${functionName}`);
     },
     multicall: async ({ contracts }: { contracts: { functionName: string; args: readonly unknown[] }[] }) =>
@@ -278,6 +278,29 @@ describe('LiquidationWorker miner + sentry', () => {
     now += 16_000;
     await priv.sweep(true);
     expect(w.stats.belowMin).toBe(3);
+  });
+
+  it('borrowers backing off do not crowd out the next ones in line', async () => {
+    let now = 1_000_000;
+    const positions: Record<string, Position> = {};
+    // Five big borrowers with no plan (debt and collateral in the same asset), then a smaller good one.
+    const big = [1, 2, 3, 4, 5].map((i) => `0x00000000000000000000000000000000000000b${i}` as Address);
+    for (const u of big) positions[u] = { coll: { [USDC.toLowerCase()]: usdc(50_000) }, debt: { [USDC.toLowerCase()]: usdc(49_000) }, hf: 9n * 10n ** 17n, debtBase: 49_000n * 10n ** 8n };
+    positions[ALICE.toLowerCase()] = { coll: { [WETH.toLowerCase()]: 6n * E18 }, debt: { [USDC.toLowerCase()]: usdc(10_000) }, hf: 9n * 10n ** 17n, debtBase: 10_000n * 10n ** 8n };
+    const { sent, priv } = makeWorker(fakeClient({ positions }), [v2Pool(tok('WETH'), tok('USDC'), 2_000, 10_000)], { seedUsers: [...big, ALICE], clock: () => now });
+    await priv.loadReserves();
+    await priv.sweep(false); // tries the five biggest, none has a plan
+    expect(sent).toHaveLength(0);
+    now += 1_000;
+    await priv.sweep(true); // they back off for 15 s; Alice is next in line
+    expect(sent).toHaveLength(1);
+  });
+
+  it('a zero oracle price means no plan', async () => {
+    const positions = { [ALICE.toLowerCase()]: { coll: { [WETH.toLowerCase()]: 6n * E18 }, debt: { [USDC.toLowerCase()]: usdc(10_000) }, hf: 9n * 10n ** 17n, debtBase: 10_000n * 10n ** 8n } };
+    const { w } = makeWorker(fakeClient({ positions, zeroPrice: WETH }), [v2Pool(tok('WETH'), tok('USDC'), 2_000, 10_000)]);
+    await (w as unknown as { loadReserves(): Promise<void> }).loadReserves();
+    expect(await w.build(ALICE, 9n * 10n ** 17n)).toBeNull();
   });
 
   it('overlapping sweeps never send two liquidations of the same borrower', async () => {

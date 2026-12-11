@@ -55,21 +55,25 @@ export function enumerateCycles(
     if (cycles.length >= opts.maxCycles) return;
     cycles.push({ key: legs.map((l) => `${l.pool.meta.id}${l.zeroForOne ? '>' : '<'}`).join('|'), strategyId, start: legs[0]!.tokenIn, legs });
   };
-  for (const h of startTokens) {
-    const out1 = edges.get(lc(h)) ?? [];
-    for (const a of out1) {
-      const x = lc(a.tokenOut);
-      for (const b of edges.get(x) ?? []) {
-        if (b.pool === a.pool) continue;
-        const y = lc(b.tokenOut);
-        if (y === lc(h)) {
-          if (opts.crossDex) add(STRATEGY.CROSS_DEX, [a, b]);
-          continue;
-        }
-        if (!opts.triangular || y === x) continue;
-        for (const c of edges.get(y) ?? []) {
-          if (lc(c.tokenOut) !== lc(h) || c.pool === a.pool || c.pool === b.pool) continue;
-          add(STRATEGY.TRIANGULAR, [a, b, c]);
+  // Two passes: every 2-hop cycle first (cheapest, most common), then 3-hop ones. If MAX_CYCLES
+  // is reached, it cuts the longer cycles, not the 2-hop cycles of later start tokens.
+  for (const pass of [2, 3] as const) {
+    if (pass === 2 ? !opts.crossDex : !opts.triangular) continue;
+    for (const h of startTokens) {
+      for (const a of edges.get(lc(h)) ?? []) {
+        const x = lc(a.tokenOut);
+        for (const b of edges.get(x) ?? []) {
+          if (b.pool === a.pool) continue;
+          const y = lc(b.tokenOut);
+          if (y === lc(h)) {
+            if (pass === 2) add(STRATEGY.CROSS_DEX, [a, b]);
+            continue;
+          }
+          if (pass === 2 || y === x) continue;
+          for (const c of edges.get(y) ?? []) {
+            if (lc(c.tokenOut) !== lc(h) || c.pool === a.pool || c.pool === b.pool) continue;
+            add(STRATEGY.TRIANGULAR, [a, b, c]);
+          }
         }
       }
     }

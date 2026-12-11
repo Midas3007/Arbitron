@@ -99,6 +99,28 @@ describe('signer validator: rejects', () => {
     ['broken route', () => run(executeTx(crossDexPlan({ hops: [crossDexPlan().hops[0]!, { ...crossDexPlan().hops[1]!, tokenIn: USDC, tokenOut: WETH }] }))), /tokenIn == tokenOut|broken route/],
     ['wrong strategy shape', () => run(executeTx(crossDexPlan(), {}, STRATEGY.TRIANGULAR)), /triangular/],
     ['flashNative without v4', () => run(executeTx(crossDexPlan({ flashSource: FLASH_SOURCE.AAVE_V3, flashNative: true }))), /flashNative/],
+    ['flashNative with a non-WETH flash token', () => run(executeTx(crossDexPlan({ flashNative: true }))), /wrapped native/],
+    ['negative fee', () => run(executeTx(undefined, { maxPriorityFeePerGas: -1n })), /non-negative/],
+    [
+      'v4 pool whose currencies are not the hop tokens',
+      () => run(executeTx(crossDexPlan({ hops: [crossDexPlan().hops[0]!, { venue: VENUE.UNIV4, venueKey: ZERO, pool: ZERO, tokenIn: WETH, tokenOut: USDC, minOut: 1n, data: hopData.v4({ currency0: ZERO, currency1: '0x833589fcd6edb6e08f4c7c32d4f71b54bda02914', fee: 500, tickSpacing: 10, hooks: ZERO }) }] }))),
+      /currencies do not match/,
+    ],
+    [
+      'liquidation covering more debt than the flash loan',
+      () =>
+        run(
+          executeTx(
+            crossDexPlan({
+              hops: [{ venue: VENUE.UNIV3, venueKey: UNIV3_KEY, pool: ZERO, tokenIn: WETH, tokenOut: USDC, minOut: 1n, data: hopData.v3Fee(500) }],
+              extra: encodeLiquidation({ collateralAsset: WETH, debtAsset: USDC, user: '0x2222222222222222222222222222222222222222', debtToCover: 30_000_000_000n }),
+            }),
+            {},
+            STRATEGY.LIQUIDATION,
+          ),
+        ),
+      /exceeds flashAmount/,
+    ],
     ['cancel to a third party', () => run(executeTx(undefined, { to: EXECUTOR, data: '0x', gas: 21_000n }), { kind: 'cancel' }), /self-transfer/],
     ['cancel with calldata', () => run(executeTx(undefined, { to: ANVIL_ADDR, data: '0x01', gas: 21_000n }), { kind: 'cancel' }), /empty calldata/],
   ];
@@ -134,6 +156,11 @@ describe('signer validator: price checks', () => {
   });
   it('rejects a check on a pool the route does not trade', () => {
     expect(() => run(executeTx(withPools([{ pool: '0x8888888888888888888888888888888888888888', minSqrtPriceX96: 1n, maxSqrtPriceX96: 2n }])))).toThrow(/not a hop pool/);
+  });
+  it('rejects a check aimed at a v4 hop "pool" (not authenticated by the executor)', () => {
+    const v4hop = { venue: VENUE.UNIV4, venueKey: ZERO, pool, tokenIn: WETH, tokenOut: USDC, minOut: 1n, data: hopData.v4({ currency0: ZERO, currency1: USDC, fee: 500, tickSpacing: 10, hooks: ZERO }) };
+    const plan = crossDexPlan({ hops: [crossDexPlan().hops[0]!, v4hop], checks: [{ pool, minSqrtPriceX96: 1n, maxSqrtPriceX96: 2n }] });
+    expect(() => run(executeTx(plan))).toThrow(/not a hop pool/);
   });
   it('rejects an inverted band', () => {
     expect(() => run(executeTx(withPools([{ pool, minSqrtPriceX96: 3n, maxSqrtPriceX96: 2n }])))).toThrow(/min > max/);

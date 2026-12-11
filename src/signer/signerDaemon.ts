@@ -11,7 +11,7 @@ import { chmodSync, existsSync, unlinkSync } from 'node:fs';
 import { createConnection, createServer, type Server, type Socket } from 'node:net';
 import { fileURLToPath } from 'node:url';
 import { keccak256, type Address } from 'viem';
-import { createLogger, type Logger } from '../utils/logger.js';
+import { createLogger, type Logger, scrubUrls } from '../utils/logger.js';
 import { EnvKeySigner, KmsSigner, type SignerBackend } from './backends.js';
 import { loadSignerEnv, parseSignerEnv, type SignerEnv } from './env.js';
 import {
@@ -52,10 +52,17 @@ export class SignerDaemon {
     await removeStaleSocket(env.socketPath);
 
     this.server = createServer((sock) => this.onConnection(sock));
-    await new Promise<void>((resolve, reject) => {
-      this.server!.once('error', reject);
-      this.server!.listen(env.socketPath, () => resolve());
-    });
+    // Create the socket owner-only (umask 077), then open it to exactly socketMode: no window in
+    // which it exists with the default, wider permissions.
+    const oldMask = process.umask(0o077);
+    try {
+      await new Promise<void>((resolve, reject) => {
+        this.server!.once('error', reject);
+        this.server!.listen(env.socketPath, () => resolve());
+      });
+    } finally {
+      process.umask(oldMask);
+    }
     chmodSync(env.socketPath, env.socketMode);
     logger.info(
       {
@@ -223,7 +230,7 @@ async function main(): Promise<void> {
 
 if (process.argv[1] && fileURLToPath(import.meta.url) === process.argv[1]) {
   main().catch((e) => {
-    console.error(e);
+    console.error(scrubUrls(e instanceof Error ? `${e.name}: ${e.message}` : String(e)));
     process.exit(1);
   });
 }

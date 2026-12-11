@@ -80,7 +80,8 @@ export class LineDecoder {
     this.buf += chunk;
     const lines = this.buf.split('\n');
     this.buf = lines.pop() ?? '';
-    if (Buffer.byteLength(this.buf) > this.maxBytes) {
+    // Complete lines too: a whole oversized frame can arrive in one chunk.
+    if (Buffer.byteLength(this.buf) > this.maxBytes || lines.some((l) => Buffer.byteLength(l) > this.maxBytes)) {
       this.buf = '';
       throw new Error('message too large');
     }

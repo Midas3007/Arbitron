@@ -88,4 +88,10 @@ describe('RevmSidecarSimulator', () => {
     expect(await absent.sim.simulate(REQ)).toEqual(FALLBACK);
     expect(absent.fallbacks()).toBe(1);
   });
+
+  it('drops a sidecar that sends an oversized line and falls back', async () => {
+    const big = await setup((r) => `${JSON.stringify({ id: r.id, result: { success: true, output: `0x${'00'.repeat(200_000)}` } })}\n` as unknown as object);
+    expect(await big.sim.simulate(REQ)).toEqual(FALLBACK);
+    expect(big.sim.stats.errors).toBeGreaterThan(0);
+  });
 });
