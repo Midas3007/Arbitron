@@ -24,7 +24,7 @@ No coding is needed. You will copy and paste a few values and click through two 
 
 - **Blockchain connection (RPC).** The free public node `publicnode.com` needs no account. It was tested with this bot: it sees new blocks about 0.15 s after they happen and its data matched the chain exactly. A free-tier key from Alchemy, QuickNode or dRPC is **recommended but optional**. A private node usually answers faster and doesn't throttle you, and in a race a few milliseconds decide who wins the trade. Put your own key first in the list and keep publicnode as the backup.
 - **Prices.** These are read on-chain from the Aave price oracle and from the pools themselves, so there's no price API.
-- **Telegram.** Optional. Alerts are planned for Phase 5 and nothing sends them yet.
+- **Telegram.** Optional, free. Sends trade alerts, warnings and a daily summary to your phone (see "Optional: alerts on your phone" below). Alerts only: the bot never takes orders from chat.
 
 ---
 
