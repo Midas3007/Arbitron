@@ -15,7 +15,7 @@ No coding is needed. You will copy and paste a few values and click through two 
 | A GitHub account with this repo | free | Railway builds the bot from it |
 | A Railway account | paid by usage (see railway.com/pricing) | runs the bot 24/7 |
 | Two crypto wallets (e.g. MetaMask) | free | see step 1 |
-| A little ETH on Base | your choice, e.g. $10–20 to start | pays gas; trades themselves use free flash loans |
+| A little ETH on Base and on Arbitrum | about $6 per chain in the execution wallet, $1 per chain in the owner wallet | pays gas; trades themselves use free flash loans, and the contract refills the gas wallet from profit |
 | An RPC account (Alchemy, QuickNode or dRPC) | free tier | **optional**, faster than the public node |
 
 ### Do I need any API keys?
@@ -77,7 +77,27 @@ CHAIN=arbitrum OWNER_ADDRESS=0xYourOwnerWallet EXECUTION_WALLET=0xYourExecutionW
 
 The owner wallet needs a little ETH **on each chain** to deploy (well under $1 each), and the execution wallet needs gas ETH **on each chain** to trade. ETH on Base can't pay for Arbitrum gas: bridge or withdraw some to each.
 
-Deploying costs a small amount of gas from the owner wallet. Because the owner deployed it, there is nothing to "accept" afterwards.
+Deploying costs a small amount of gas from the owner wallet: about $0.15 on Base and $0.40 on Arbitrum (December 2026). Because the owner deployed it, there is nothing to "accept" afterwards.
+
+### If someone else deployed it for you: accept ownership
+
+When a different wallet deploys, ownership is only *offered* to your owner wallet. Until you accept it, profit would go to the deploying wallet, so the bot **refuses to trade live** until you do. Do this once per chain, from the **owner wallet** in MetaMask:
+
+1. MetaMask *Settings*, then *Advanced*, and turn on **Show hex data**.
+2. Pick the right network (Base, then Arbitrum), then *Send* to the **executor address** for that chain.
+3. Amount **0**. In the **Hex data** box paste `0x79ba5097` (this means `acceptOwnership()`).
+4. Confirm. It costs about a cent.
+
+### Gas wallet refill (automatic)
+
+The contract keeps the execution wallet topped up by itself. When a trade's profit is in WETH and the execution wallet holds **less than 0.002 ETH**, the contract sends it enough of that profit to bring it back to **0.004 ETH**. The rest goes to the owner as usual. A refill is only ever paid out of that trade's own profit, never out of anything else.
+
+- Trades whose profit is in USDC or another token don't refill (most arbitrage on Base runs through WETH, so refills come often).
+- To change the levels, the owner calls `setTopUp(below, to)` (amounts in wei), or set `TOPUP_BELOW_WEI` / `TOPUP_TO_WEI` when deploying. `setTopUp(0, 0)` turns it off.
+- If the wallet is too low for the bot's full tip, it bids what it can afford instead of skipping the trade.
+- You get a Telegram warning if it ever falls below 0.001 ETH (`LOW_GAS_BALANCE_ETH`).
+
+Start the execution wallet with about **$6 of ETH per chain**: enough for the bot to bid at full strength. Less works too; the bot then bids lower until the first refill.
 
 ---
 

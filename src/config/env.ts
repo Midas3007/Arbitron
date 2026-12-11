@@ -118,7 +118,7 @@ const engineSchema = z.object({
   TELEGRAM_BOT_TOKEN: z.string().optional(),
   TELEGRAM_CHAT_ID: z.string().optional(),
   ALERT_WEBHOOK_URL: z.url().optional(),
-  LOW_GAS_BALANCE_ETH: z.coerce.number().positive().default(0.02),
+  LOW_GAS_BALANCE_ETH: z.coerce.number().positive().default(0.001),
   /** Trade ledger CSV directory (defaults to CB_STATE_DIR/ledger; unset both = no ledger). */
   LEDGER_DIR: z.string().optional(),
   /** Dead-man's-switch URL pinged every HEARTBEAT_MS while healthy (e.g. healthchecks.io). */

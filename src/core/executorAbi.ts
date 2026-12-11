@@ -379,6 +379,24 @@ export const UNIFIED_EXECUTOR_ABI = [
   },
   {
     "type": "function",
+    "name": "setTopUp",
+    "inputs": [
+      {
+        "name": "below",
+        "type": "uint128",
+        "internalType": "uint128"
+      },
+      {
+        "name": "to",
+        "type": "uint128",
+        "internalType": "uint128"
+      }
+    ],
+    "outputs": [],
+    "stateMutability": "nonpayable"
+  },
+  {
+    "type": "function",
     "name": "setV4Hooks",
     "inputs": [
       {
@@ -438,6 +456,32 @@ export const UNIFIED_EXECUTOR_ABI = [
         "name": "",
         "type": "bool",
         "internalType": "bool"
+      }
+    ],
+    "stateMutability": "view"
+  },
+  {
+    "type": "function",
+    "name": "topUpBelow",
+    "inputs": [],
+    "outputs": [
+      {
+        "name": "",
+        "type": "uint128",
+        "internalType": "uint128"
+      }
+    ],
+    "stateMutability": "view"
+  },
+  {
+    "type": "function",
+    "name": "topUpTo",
+    "inputs": [],
+    "outputs": [
+      {
+        "name": "",
+        "type": "uint128",
+        "internalType": "uint128"
       }
     ],
     "stateMutability": "view"
@@ -747,6 +791,44 @@ export const UNIFIED_EXECUTOR_ABI = [
   },
   {
     "type": "event",
+    "name": "TopUp",
+    "inputs": [
+      {
+        "name": "operator",
+        "type": "address",
+        "indexed": true,
+        "internalType": "address"
+      },
+      {
+        "name": "amount",
+        "type": "uint256",
+        "indexed": false,
+        "internalType": "uint256"
+      }
+    ],
+    "anonymous": false
+  },
+  {
+    "type": "event",
+    "name": "TopUpSet",
+    "inputs": [
+      {
+        "name": "below",
+        "type": "uint256",
+        "indexed": false,
+        "internalType": "uint256"
+      },
+      {
+        "name": "to",
+        "type": "uint256",
+        "indexed": false,
+        "internalType": "uint256"
+      }
+    ],
+    "anonymous": false
+  },
+  {
+    "type": "event",
     "name": "V4HookSet",
     "inputs": [
       {
@@ -808,6 +890,11 @@ export const UNIFIED_EXECUTOR_ABI = [
   {
     "type": "error",
     "name": "BadStrategy",
+    "inputs": []
+  },
+  {
+    "type": "error",
+    "name": "BadTopUp",
     "inputs": []
   },
   {

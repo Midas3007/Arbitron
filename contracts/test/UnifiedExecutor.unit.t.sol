@@ -523,3 +523,144 @@ contract UnifiedExecutorV3HopTest is Test {
         ex.execute(Strategy.CROSS_DEX, abi.encode(p));
     }
 }
+
+/// @dev Wrapped-native stand-in: withdraw() burns tokens and pays out ETH it was dealt.
+contract MockWETH is MockToken {
+    function deposit() external payable {
+        this.mintTo(msg.sender, msg.value);
+    }
+
+    function mintTo(address to, uint256 amt) external {
+        require(msg.sender == address(this), "only self");
+        balanceOf[to] += amt;
+    }
+
+    function withdraw(uint256 amt) external {
+        this.burnFrom(msg.sender, amt);
+        (bool ok,) = msg.sender.call{value: amt}("");
+        require(ok, "eth send");
+    }
+
+    function burnFrom(address from, uint256 amt) external {
+        require(msg.sender == address(this), "only self");
+        balanceOf[from] -= amt;
+    }
+}
+
+/// @notice Gas-wallet self-refill: paid only from wrapped-native profit, only when the operator is
+///         low, never more than `topUpTo - balance`, and the executor still keeps zero float.
+contract UnifiedExecutorTopUpTest is Test {
+    UnifiedExecutor ex;
+    MockV3Deployer deployer;
+    MockToken t0;
+    MockToken t1;
+    MockWETH weth;
+    MockV3Pool pool;
+    address operator = makeAddr("operator");
+    address owner = makeAddr("owner");
+
+    function setUp() public {
+        weth = new MockWETH();
+        MockToken other = new MockToken();
+        (t0, t1) = address(weth) < address(other) ? (MockToken(weth), other) : (other, MockToken(weth));
+        ex = new UnifiedExecutor(owner, address(weth), address(0), address(0), address(0), address(0));
+        vm.startPrank(owner);
+        ex.setOperator(operator, true);
+        address[] memory toks = new address[](2);
+        (toks[0], toks[1]) = (address(t0), address(t1));
+        ex.setTokens(toks, true);
+        deployer = new MockV3Deployer();
+        ex.setVenue(address(deployer), Venue.UNIV3, 0, keccak256(type(MockV3Pool).creationCode));
+        ex.setTopUp(0.002 ether, 0.004 ether);
+        vm.stopPrank();
+        pool = MockV3Pool(deployer.deploy(keccak256(abi.encode(address(t0), address(t1), uint24(500)))));
+        pool.setTokens(address(t0), address(t1));
+        t0.mint(address(pool), 1e30);
+        t1.mint(address(pool), 1e30);
+        weth.mint(address(ex), 1e18); // self-funded loop in WETH: 1 -> 1.01 -> 1.0201 (profit 0.0201)
+        vm.deal(address(weth), 100 ether);
+    }
+
+    function _plan(address token, uint256 amount) internal view returns (Plan memory p) {
+        address o = token == address(t0) ? address(t1) : address(t0);
+        Hop[] memory hops = new Hop[](2);
+        hops[0] = Hop(Venue.UNIV3, address(deployer), address(pool), token, o, 0, abi.encode(uint24(500)));
+        hops[1] = Hop(Venue.UNIV3, address(deployer), address(pool), o, token, 0, abi.encode(uint24(500)));
+        p.flashSource = FlashSource.NONE;
+        p.flashToken = token;
+        p.flashAmount = amount;
+        p.minProfit = 1;
+        p.deadline = uint64(block.timestamp + 60);
+        p.hops = hops;
+    }
+
+    function test_topUp_refillsLowOperatorFromWethProfit() public {
+        vm.deal(operator, 0.0015 ether); // below 0.002
+        vm.prank(operator);
+        uint256 profit = ex.execute(Strategy.CROSS_DEX, abi.encode(_plan(address(weth), 1e18)));
+        assertEq(profit, 0.0201e18);
+        assertEq(operator.balance, 0.004 ether); // topped up to exactly 0.004
+        assertEq(weth.balanceOf(owner), profit - 0.0025 ether); // owner gets the rest
+        assertEq(weth.balanceOf(address(ex)), 1e18); // zero float
+        assertEq(address(ex).balance, 0);
+    }
+
+    function test_topUp_notWhenOperatorHasEnough() public {
+        vm.deal(operator, 0.002 ether);
+        vm.prank(operator);
+        uint256 profit = ex.execute(Strategy.CROSS_DEX, abi.encode(_plan(address(weth), 1e18)));
+        assertEq(operator.balance, 0.002 ether);
+        assertEq(weth.balanceOf(owner), profit);
+    }
+
+    function test_topUp_neverMoreThanTheProfit() public {
+        vm.deal(operator, 0);
+        vm.prank(operator);
+        // 0.1 WETH loop: profit 0.00201 < the 0.004 wanted
+        uint256 profit = ex.execute(Strategy.CROSS_DEX, abi.encode(_plan(address(weth), 0.1e18)));
+        assertEq(operator.balance, profit);
+        assertEq(weth.balanceOf(owner), 0);
+        assertEq(address(ex).balance, 0);
+    }
+
+    function test_topUp_onlyFromWrappedNativeProfit() public {
+        MockToken other = address(t0) == address(weth) ? t1 : t0;
+        other.mint(address(ex), 1e18);
+        vm.deal(operator, 0);
+        vm.prank(operator);
+        uint256 profit = ex.execute(Strategy.CROSS_DEX, abi.encode(_plan(address(other), 1e18)));
+        assertEq(operator.balance, 0);
+        assertEq(other.balanceOf(owner), profit);
+    }
+
+    function test_topUp_offByDefaultAndOwnerOnly() public {
+        UnifiedExecutor fresh = new UnifiedExecutor(owner, address(weth), address(0), address(0), address(0), address(0));
+        assertEq(fresh.topUpTo(), 0);
+        vm.prank(operator);
+        vm.expectRevert(abi.encodeWithSelector(Ownable.OwnableUnauthorizedAccount.selector, operator));
+        ex.setTopUp(1, 2);
+        vm.prank(owner);
+        vm.expectRevert(UnifiedExecutor.BadTopUp.selector);
+        ex.setTopUp(2, 1);
+    }
+
+    function test_topUp_failedSendGoesToOwnerNotRevert() public {
+        Rejecter r = new Rejecter();
+        vm.prank(owner);
+        ex.setOperator(address(r), true);
+        vm.deal(address(r), 0);
+        vm.prank(address(r));
+        uint256 profit = ex.execute(Strategy.CROSS_DEX, abi.encode(_plan(address(weth), 1e18)));
+        assertEq(address(r).balance, 0);
+        assertEq(weth.balanceOf(owner), profit); // the whole profit, nothing lost
+        assertEq(address(ex).balance, 0);
+        assertEq(weth.balanceOf(address(ex)), 1e18);
+    }
+}
+
+/// @dev An operator that refuses ETH (or burns gas trying): the trade must still go through.
+contract Rejecter {
+    receive() external payable {
+        revert("no");
+    }
+}

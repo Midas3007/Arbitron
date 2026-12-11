@@ -119,6 +119,9 @@ async function main(): Promise<void> {
     const executor = await deploy(client);
     const owner = privateKeyToAccount(OWNER_KEY).address;
     const operator = privateKeyToAccount(OPERATOR_KEY).address;
+    // Anvil's public test key has a sweeper contract attached on real Base (EIP-7702). Strip it:
+    // a real execution wallet is a plain account, and the sweeper would forward away any refill.
+    await client.request({ method: 'anvil_setCode' as never, params: [operator, '0x'] as never });
     log.info({ executor }, 'executor deployed');
 
     // --- 2. a borrower at the limit: supply 20 WETH, borrow 99.9% of what Aave allows in USDC

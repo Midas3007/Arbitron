@@ -16,7 +16,8 @@ import { spawn, spawnSync, type ChildProcess } from 'node:child_process';
 import { mkdtempSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { createWalletClient, http, maxUint256, parseAbi, parseEther, type Address, type Hex } from 'viem';
+import { createWalletClient, decodeEventLog, http, maxUint256, parseAbi, parseEther, type Address, type Hex } from 'viem';
+import { UNIFIED_EXECUTOR_ABI } from '../src/core/executorAbi.js';
 import { privateKeyToAccount } from 'viem/accounts';
 import { base } from 'viem/chains';
 import { CHAINS } from '../src/config/chains.js';
@@ -48,6 +49,9 @@ const RPC = `http://127.0.0.1:${PORT}`;
 const OWNER_KEY: Hex = '0xac0974bec39a17e36ba4a6b4d238ff944bacb478cbed5efcae784d7bf4f2ff80';
 const OPERATOR_KEY: Hex = '0x59c6995e998f97a5a0044966f0945389dc9e86dae88c7a8412f4603b6b78690d';
 const WHALE_KEY: Hex = '0x5de4111afa1a4b94908f83103eb1f1706367c2e68ca870fc3fb9a804cdab365a';
+
+// E2E_LOW_GAS=1: start the gas wallet at 0.0015 ETH and expect the contract to refill it to 0.004.
+const LOW_GAS = process.env.E2E_LOW_GAS === '1';
 
 const log = createLogger('e2e-engine');
 const chain = CHAINS.base;
@@ -111,6 +115,9 @@ async function main(): Promise<void> {
     const executor = deploy();
     const owner = privateKeyToAccount(OWNER_KEY).address;
     const operator = privateKeyToAccount(OPERATOR_KEY).address;
+    // Anvil's public test key has a sweeper contract attached on real Base (EIP-7702). Strip it:
+    // a real execution wallet is a plain account, and the sweeper would forward away any refill.
+    await client.request({ method: 'anvil_setCode' as never, params: [operator, '0x'] as never });
     log.info({ executor }, 'executor deployed');
 
     // --- 2. universe + watcher on anvil's WebSocket
@@ -208,6 +215,10 @@ async function main(): Promise<void> {
       await wallet.writeContract({ address: WETH, abi: erc20, functionName: 'approve', args: [P.uniswapV3.swapRouter, maxUint256] }),
     ]) must((await client.waitForTransactionReceipt({ hash: h })).status === 'success', 'setup tx reverted');
 
+    if (LOW_GAS) {
+      // Gas wallet nearly empty: the contract should refill it from this trade's WETH profit.
+      await client.request({ method: 'anvil_setBalance' as never, params: [operator, `0x${parseEther('0.0015').toString(16)}`] as never });
+    }
     const before = await client.readContract({ address: USDC, abi: erc20, functionName: 'balanceOf', args: [owner] });
     const beforeWeth = await client.readContract({ address: WETH, abi: erc20, functionName: 'balanceOf', args: [owner] });
     const t0 = Date.now();
@@ -252,7 +263,24 @@ async function main(): Promise<void> {
       const exp = won.req.expectedProfit ?? -1n;
       must(exp > 0n && realised >= exp && realised - exp <= 1n, `realised ${realised} vs engine prediction ${won.req.expectedProfit}`);
     } else {
-      must(realised === won.req.expectedProfit, `realised ${realised} != engine prediction ${won.req.expectedProfit}`);
+      // With a gas refill, the owner receives the profit less what went to the gas wallet.
+      let refill = 0n;
+      if (won.out.status === 'included') {
+        const rc = await client.getTransactionReceipt({ hash: won.out.hash });
+        for (const l of rc.logs) {
+          if (l.address.toLowerCase() !== executor.toLowerCase()) continue;
+          try {
+            const ev = decodeEventLog({ abi: UNIFIED_EXECUTOR_ABI, data: l.data, topics: l.topics });
+            if (ev.eventName === 'TopUp') refill += (ev.args as { amount: bigint }).amount;
+          } catch {}
+        }
+      }
+      if (LOW_GAS) {
+        const bal = await client.getBalance({ address: operator });
+        log.info({ refillWei: refill, operatorBalanceWei: bal }, 'gas wallet refilled from profit');
+        must(refill > 0n && bal >= parseEther('0.0039'), `gas wallet not refilled (refill ${refill}, balance ${bal})`);
+      } else must(refill === 0n, 'unexpected top-up');
+      must(realised + refill === won.req.expectedProfit, `realised ${realised} + refill ${refill} != engine prediction ${won.req.expectedProfit}`);
     }
     must(floatLeft === 0n, `executor kept a float of ${floatLeft}`);
     log.info('E2E ENGINE PASSED');

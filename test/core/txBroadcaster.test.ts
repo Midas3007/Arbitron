@@ -195,6 +195,27 @@ describe('TxBroadcaster', () => {
     expect(out).toMatchObject({ status: 'included', cancelled: true });
   });
 
+  it('a small gas wallet trims the tip to what it can afford instead of skipping', async () => {
+    let tx: UnsignedTx | undefined;
+    const { b, sent, stop } = harness({ includeOnSend: 0 }, {}, undefined, {});
+    // worst case at full bid is gasLimit x maxFee; give the wallet a fraction of that
+    (b as unknown as { d: { client: { getBalance: () => Promise<bigint> } } }).d.client.getBalance = async () => 10_000_000_000_000n; // 0.00001 ETH
+    const out = await b.submit(req);
+    stop();
+    tx = sent[0]?.tx;
+    expect(out).toMatchObject({ status: 'included' });
+    expect(tx!.gas * tx!.maxFeePerGas).toBeLessThanOrEqual(10_000_000_000_000n - 2_000_000_000n); // minus the L1 fee
+    expect(tx!.maxPriorityFeePerGas).toBeLessThan(tx!.maxFeePerGas);
+  });
+
+  it('a gas wallet that cannot cover even the base fee skips', async () => {
+    const { b, stop } = harness();
+    (b as unknown as { d: { client: { getBalance: () => Promise<bigint> } } }).d.client.getBalance = async () => 1n;
+    const out = await b.submit(req);
+    stop();
+    expect(out).toMatchObject({ status: 'skipped', reason: expect.stringMatching(/too low for gas/) });
+  });
+
   it('live: trips the breaker on a stuck nonce', async () => {
     const { b, breaker, stop } = harness({}, { stuckTimeoutMs: 300 });
     const out = await b.submit(req);

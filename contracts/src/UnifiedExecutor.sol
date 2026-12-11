@@ -82,6 +82,11 @@ contract UnifiedExecutor is Ownable2Step, IUnlockCallback {
     /// Factory / deployer => config.
     mapping(address => VenueConfig) internal _venues;
     bool public paused;
+    /// Gas wallet self-refill (field notes §7). When a trade's profit is in wrapped native and the
+    /// calling operator holds less than `topUpBelow` wei, up to `topUpTo - balance` of that profit
+    /// is unwrapped and sent to the operator; the rest goes to the owner. 0/0 = off.
+    uint128 public topUpBelow;
+    uint128 public topUpTo;
 
     // --------------------------------------------------------------------- transient (EIP-1153)
 
@@ -109,6 +114,8 @@ contract UnifiedExecutor is Ownable2Step, IUnlockCallback {
     event V4HookSet(address indexed hook, bool allowed);
     event VenueSet(address indexed key, uint8 kind, uint16 feeBps, bytes32 initCodeHash);
     event PausedSet(bool paused);
+    event TopUp(address indexed operator, uint256 amount);
+    event TopUpSet(uint256 below, uint256 to);
 
     error NotOperator();
     error IsPaused();
@@ -139,6 +146,7 @@ contract UnifiedExecutor is Ownable2Step, IUnlockCallback {
     /// The route lost money: the executor cannot repay the flash principal (+ fee).
     error RepaymentShortfall(address token, uint256 needed, uint256 available);
     error NativeSenderNotAllowed();
+    error BadTopUp();
 
     // --------------------------------------------------------------------- construction
 
@@ -217,10 +225,33 @@ contract UnifiedExecutor is Ownable2Step, IUnlockCallback {
             revert InsufficientProfit(balanceBefore, balanceAfter, plan.minProfit);
         }
         profit = balanceAfter - balanceBefore;
-        // Zero float: profit leaves the contract in the same transaction.
-        token.safeTransfer(owner(), profit);
+        // Zero float: profit leaves the contract in the same transaction, to the owner, less any
+        // gas-wallet refill (only ever paid out of this trade's own profit, capped by the owner).
+        uint256 refill = plan.flashToken == wrappedNative ? _topUpAmount(profit) : 0;
+        if (refill != 0) {
+            IWETH9(wrappedNative).withdraw(refill);
+            // Stipend only (gas: 0): a plain wallet needs none; code at the operator can't run on
+            // our gas. If the send fails, re-wrap and give it to the owner instead: a refill must
+            // never cost us the trade.
+            (bool ok,) = msg.sender.call{value: refill, gas: 0}("");
+            if (ok) {
+                emit TopUp(msg.sender, refill);
+            } else {
+                IWETH9(wrappedNative).deposit{value: refill}();
+                refill = 0;
+            }
+        }
+        token.safeTransfer(owner(), profit - refill);
         emit Executed(strategyId, src, plan.flashToken, profit);
         _status = 0;
+    }
+
+    function _topUpAmount(uint256 profit) internal view returns (uint256) {
+        uint256 to = topUpTo;
+        uint256 bal = msg.sender.balance;
+        if (to == 0 || bal >= topUpBelow) return 0;
+        uint256 want = to - bal;
+        return want < profit ? want : profit;
     }
 
     function _checkPrices(PriceCheck[] memory checks) internal view {
@@ -753,6 +784,14 @@ contract UnifiedExecutor is Ownable2Step, IUnlockCallback {
         if (msg.sender != owner() && !(paused_ && isOperator[msg.sender])) revert NotOperator();
         paused = paused_;
         emit PausedSet(paused_);
+    }
+
+    /// @param below refill when the operator holds less than this (wei); @param to refill up to this.
+    function setTopUp(uint128 below, uint128 to) external onlyOwner {
+        if (below > to) revert BadTopUp();
+        topUpBelow = below;
+        topUpTo = to;
+        emit TopUpSet(below, to);
     }
 
     function withdraw(address token, address to, uint256 amount) external onlyOwner {

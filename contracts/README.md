@@ -118,3 +118,7 @@ Ownership then passes through Ownable2Step: `OWNER_ADDRESS` must call `acceptOwn
   The signer only accepts checks on pools the route itself trades.
 - Lost race on Base (UniV3 → Slipstream, 20k USDC, gap closed by a rival): 478,234 gas without a check, 19,303 with one.
 - Profit is transferred to `owner()` at the end of `execute()`; the executor holds nothing between trades (+4.6k gas).
+- Gas-wallet refill (`setTopUp(below, to)`, default 0.002 / 0.004 ETH): when the profit is in wrapped native and the
+  calling operator holds less than `below`, up to `to - balance` of that profit is unwrapped and sent to it (stipend-only
+  call; if the send fails it is re-wrapped and goes to the owner, so a refill can never fail a trade). The rest goes to
+  the owner. Costs ~25k gas, only on trades that refill.

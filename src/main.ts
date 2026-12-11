@@ -37,6 +37,9 @@ import { LiquidationWorker } from './workers/liquidationWorker.js';
 import { ChainWatcher } from './watcher/chainWatcher.js';
 import { PollFeed, WsFeed, type Feed } from './watcher/feeds.js';
 import { buildUniverse, derivePoolPrices, refreshOraclePrices } from './watcher/universe.js';
+import { parseAbi, zeroAddress } from 'viem';
+
+const OWNERSHIP_ABI = parseAbi(['function owner() view returns (address)', 'function pendingOwner() view returns (address)', 'function isOperator(address) view returns (bool)']);
 
 /** Logs what it would have submitted; used when no executor/wallet is configured. */
 class WatchOnlySubmitter implements Submitter {
@@ -116,6 +119,19 @@ async function startChain(key: ChainKey, env: EngineEnv, log: Logger, alerter: A
       if (addr.toLowerCase() !== rt.executionWallet.toLowerCase()) {
         throw new Error(`signer address ${addr} != ${key.toUpperCase()}_EXECUTION_WALLET ${rt.executionWallet}`);
       }
+      // Profit is paid to owner(). Until the owner wallet accepts the hand-over from the deployer,
+      // owner() is still the deploy wallet: trading then would send profit to the wrong place.
+      const read = (functionName: 'owner' | 'pendingOwner') => client.readContract({ address: rt.executor!, abi: OWNERSHIP_ABI, functionName });
+      const [owner, pending, isOp] = await Promise.all([
+        read('owner'),
+        read('pendingOwner'),
+        client.readContract({ address: rt.executor, abi: OWNERSHIP_ABI, functionName: 'isOperator', args: [rt.executionWallet] }),
+      ]);
+      if (pending !== zeroAddress) {
+        throw new Error(`${key}: ownership hand-over not finished. The owner wallet ${pending} must accept it (acceptOwnership) before live trading; profit would go to ${owner} until then`);
+      }
+      if (!isOp) throw new Error(`${key}: execution wallet ${rt.executionWallet} is not an operator of the executor`);
+      clog.info({ owner }, 'executor owner (all profit goes here)');
     }
     breaker = new CircuitBreaker({
       revertRateThreshold: env.CB_REVERT_RATE_THRESHOLD,

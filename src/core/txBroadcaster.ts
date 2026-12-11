@@ -329,8 +329,20 @@ export class TxBroadcaster {
       return this.skip(req, `net $${netUsd.toFixed(4)} < MIN_PROFIT_USD $${cfg.minProfitUsd}`, { simProfit: sim.profit, gasUsed: sim.gasUsed });
     }
 
-    const worstCaseWei = bid.gasLimit * bid.maxFeePerGas + l1FeeWei;
-    if (balance < worstCaseWei) return this.skip(req, `execution wallet balance ${balance} < worst-case gas ${worstCaseWei}`);
+    // The node refuses a tx unless the wallet covers gasLimit x maxFee (+ L1 fee). If our full bid
+    // doesn't fit, bid what the wallet can afford instead of skipping: a smaller tip may still win,
+    // a skip never does. Keep 1/8 of the base fee as headroom for the next block's rise.
+    if (balance < bid.gasLimit * bid.maxFeePerGas + l1FeeWei) {
+      const affordable = balance > l1FeeWei ? (balance - l1FeeWei) / bid.gasLimit : 0n;
+      const tipRoom = affordable - baseFee - baseFee / 8n;
+      const minTip = cfg.minPriorityFeePerGas ?? 0n;
+      if (tipRoom <= 0n || tipRoom < minTip) {
+        return this.skip(req, `execution wallet balance ${balance} too low for gas (needs > ${(baseFee + baseFee / 8n + minTip) * bid.gasLimit + l1FeeWei})`);
+      }
+      bid.maxPriorityFeePerGas = bid.maxPriorityFeePerGas < tipRoom ? bid.maxPriorityFeePerGas : tipRoom;
+      bid.maxFeePerGas = affordable;
+      this.d.logger.debug({ id: req.id, balance, tip: bid.maxPriorityFeePerGas }, 'bid trimmed to what the gas wallet can afford');
+    }
 
     // On-chain floor: the tx reverts unless the realised profit at least pays for its own gas.
     // The off-chain gate above already demanded net >= MIN_PROFIT_USD at simulation time.

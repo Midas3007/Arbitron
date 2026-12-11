@@ -24,11 +24,14 @@ contract Deploy is Script, AllowlistSeeder {
         (, address broadcaster,) = vm.readCallers();
         executor = _deployAndSeed(json, broadcaster);
         executor.setOperator(operator, true);
+        // Gas-wallet refill: below 0.002 ETH, top up to 0.004 ETH from WETH profit (override in wei).
+        executor.setTopUp(uint128(vm.envOr("TOPUP_BELOW_WEI", uint256(0.002 ether))), uint128(vm.envOr("TOPUP_TO_WEI", uint256(0.004 ether))));
         if (owner != broadcaster) executor.transferOwnership(owner);
         vm.stopBroadcast();
 
         console2.log("UnifiedExecutor:", address(executor));
         console2.log("pending owner:  ", owner);
         console2.log("operator:       ", operator);
+        console2.log("top-up below/to (wei):", executor.topUpBelow(), executor.topUpTo());
     }
 }
