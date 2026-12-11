@@ -23,7 +23,7 @@ const TALL = Q.get('aspect') === 'tall';
 const W = TALL ? 1080 : 1920, H = TALL ? 1920 : 1080, A = W / H;
 const cv = document.getElementById('c');
 cv.width = W; cv.height = H;
-const ctx = cv.getContext('2d');
+let ctx = cv.getContext('2d');
 const DURATION = 50;
 
 // ---------- brand palette (assets/logo.svg) ----------
@@ -80,41 +80,84 @@ function pointAt(p, f) {
 }
 
 // ---------- the android head (head units, facing right, y down) ----------
+// A humanoid profile: skull, brow, nose, lips, chin, jaw. Gunmetal plates over it.
+// Every shape is kept twice: as a sampled polyline (so it can draw itself) and as a Path2D (for the metal).
+function shape(cmds, closed = true) {
+  const s = sample(cmds, 40);
+  const p = new Path2D();
+  s.pts.forEach(([x, y], i) => (i ? p.lineTo(x, y) : p.moveTo(x, y)));
+  if (closed) p.closePath();
+  s.path = p;
+  return s;
+}
+const SIL = shape([
+  ['M', -235, 250],
+  ['C', -290, 200, -320, 120, -318, 40],          // occiput
+  ['C', -322, -120, -260, -300, -140, -390],      // back of the skull to the crown
+  ['C', -40, -460, 130, -455, 210, -375],         // crown
+  ['C', 262, -322, 288, -240, 290, -160],         // forehead
+  ['C', 291, -125, 298, -102, 290, -82],          // brow ridge
+  ['C', 284, -66, 292, -50, 302, -28],            // bridge of the nose
+  ['C', 322, 10, 352, 40, 366, 60],               // nose
+  ['C', 374, 72, 366, 86, 348, 88],               // tip
+  ['C', 336, 89, 328, 92, 326, 100],              // philtrum
+  ['C', 324, 110, 336, 116, 338, 124],            // upper lip
+  ['C', 339, 132, 328, 136, 324, 138],
+  ['C', 330, 144, 334, 154, 328, 162],            // lower lip
+  ['C', 320, 172, 312, 176, 312, 186],
+  ['C', 314, 200, 326, 220, 322, 240],            // chin
+  ['C', 318, 268, 300, 282, 270, 288],
+  ['C', 210, 300, 120, 300, 60, 272],             // under the jaw
+  ['C', 10, 250, -20, 215, -40, 185],             // angle of the jaw
+  ['C', -100, 225, -170, 250, -235, 250],
+]);
+// panel seams: [polyline, start of its draw] (start times match the score's plucks)
+const SEAMS = [
+  [shape([['M', 150, -372], ['C', 110, -260, 105, -150, 118, -95], ['C', 130, -20, 120, 60, 150, 130], ['C', 165, 175, 178, 225, 232, 292]], false), 3.6],  // face plate
+  [shape([['M', 140, -108], ['C', 190, -126, 250, -120, 292, -96]], false), 4.1],                                                                    // brow plate
+  [shape([['M', 130, -236], ['C', 190, -250, 250, -240, 286, -222]], false), 4.5],                                                                   // forehead plate
+  [shape([['M', 118, -95], ['C', 60, -112, 0, -92, -40, -60]], false), 4.9],                                                                          // temple
+  [shape([['M', -8, 92], ['C', 50, 160, 110, 200, 178, 218]], false), 5.4],                                                                           // jaw plate
+  [shape([['M', -236, 248], ['C', -170, 225, -90, 175, -60, 92]], false), 5.8],                                                                       // skull base
+  [shape([['M', 302, -28], ['C', 306, 20, 318, 60, 332, 84]], false), 6.1],                                                                           // side of the nose
+  [shape([['M', 324, 138], ['C', 310, 140, 298, 141, 288, 146]], false), 6.3],                                                                        // mouth
+];
 const EYE = [205, -45], IRIS = 18;
 const PUPIL = 0.16 * IRIS, HOLE = 0.07 * IRIS;   // red apex square and its dark hole (logo ratio 32:14)
 const MU = HOLE / 2.2;                           // one market unit in head units
-
-const SIL = sample([
-  ['M', -170, 520], ['C', -175, 420, -230, 330, -265, 230], ['C', -320, 80, -310, -150, -230, -300],
-  ['C', -150, -440, 40, -480, 160, -400], ['C', 240, -345, 280, -250, 285, -150], ['C', 287, -110, 300, -85, 315, -60],
-  ['C', 330, -30, 345, 20, 360, 55], ['C', 365, 68, 355, 80, 335, 82], ['C', 325, 84, 320, 92, 322, 104],
-  ['C', 330, 115, 334, 125, 328, 135], ['C', 322, 142, 326, 150, 330, 160], ['C', 332, 175, 318, 188, 312, 205],
-  ['C', 318, 235, 312, 265, 285, 285], ['C', 250, 310, 170, 320, 110, 330], ['C', 80, 335, 70, 360, 72, 400], ['L', 75, 520],
-], 40);
-// seams and details: [path, weight 1 = main / 0 = fine, start time of its draw]
-const HEAD_PARTS = [
-  [sample([['M', 160, -45], ['C', 180, -72, 230, -74, 252, -48], ['C', 232, -26, 185, -24, 160, -45]]), 1, 2.9],          // eye almond
-  [sample([['M', 120, -112], ['C', 180, -127, 250, -117, 292, -96]]), 1, 3.6],                                              // brow plate
-  [sample([['M', 120, -112], ['C', 40, -106, -20, -80, -42, -38]]), 0, 4.1],                                                // temple seam
-  [sample([['M', 150, 6], ['C', 200, 0, 268, 30, 300, 72]]), 1, 4.5],                                                       // cheek plate
-  [sample([['M', -30, 122], ['C', 40, 202, 140, 250, 252, 262]]), 1, 4.9],                                                  // jaw plate
-  [sample([['M', 284, 132], ['C', 300, 137, 315, 138, 328, 135]]), 0, 5.2],                                                 // lips seam
-  [sample([['M', -240, -282], ['C', -100, -364, 60, -384, 182, -332]]), 0, 5.4],                                            // crown panel
-  [sample([['M', -150, -190], ['C', -60, -250, 60, -250, 160, -200]]), 0, 5.8],                                             // crown panel 2
-  [sample([['M', -10, 302], ['C', 0, 380, -20, 450, -30, 520]]), 0, 6.1],                                                   // neck cables
-  [sample([['M', -62, 288], ['C', -55, 370, -75, 450, -85, 520]]), 0, 6.25],
-  [sample([['M', -114, 262], ['C', -108, 360, -128, 450, -138, 520]]), 0, 6.4],
-  [sample([['M', 30, 318], ['C', 36, 390, 30, 450, 26, 520]]), 0, 6.55],
+const ALMOND = shape([['M', 156, -45], ['C', 180, -84, 234, -86, 258, -48], ['C', 236, -14, 182, -12, 156, -45]]);
+const LID_UP = shape([['M', 148, -46], ['C', 174, -100, 240, -102, 266, -50], ['C', 240, -88, 176, -86, 148, -46]]);
+const LID_LO = shape([['M', 154, -42], ['C', 182, -4, 238, -4, 264, -46], ['C', 236, -16, 182, -14, 154, -42]]);
+const WINDOW = shape([['M', -285, -100], ['C', -282, -230, -230, -330, -130, -382], ['C', -40, -425, 110, -425, 178, -360],
+  ['C', 120, -300, 20, -275, -60, -270], ['C', -160, -262, -230, -200, -255, -90]]);                // glass over the brain
+const CHEEK = shape([['M', 172, 32], ['L', 262, 30], ['C', 278, 30, 284, 40, 282, 52], ['L', 276, 110], ['C', 275, 122, 268, 128, 258, 128],
+  ['L', 182, 128], ['C', 168, 128, 162, 120, 163, 108], ['L', 162, 46], ['C', 162, 38, 166, 32, 172, 32]]);  // exposed circuit in the cheek
+const EAR = [-75, 20];
+const VENTS = [0, 1, 2, 3, 4, 5].map((i) => [-238 + i * 3, -48 + i * 22, 52]);
+const SCREWS = [[132, -300], [124, -72], [146, 118], [196, 236], [-36, -76], [0, 112], [-196, 222], [256, -282], [-262, 40], [300, 186]];
+const CABLES = [
+  shape([['M', -150, 175], ['C', -176, 280, -214, 380, -226, 560]], false),
+  shape([['M', -30, 205], ['C', -16, 320, -44, 420, -58, 560]], false),
+  shape([['M', 52, 258], ['C', 92, 330, 124, 420, 134, 560]], false),
 ];
-const VENTS = [0, 1, 2, 3, 4].map((i) => sample([['M', -262 + i * 4, -150 + i * 26], ['L', -222 + i * 4, -156 + i * 26]]));
-const RIVETS = [[110, -108], [-36, -44], [292, -96], [150, 6], [-30, 122], [252, 262], [-240, -282], [182, -332]];
-const EAR = [-98, 22];
-const CIRCUITS = [
-  [[-205, -300], [-150, -300], [-125, -325], [-40, -325], [-20, -340]],
-  [[-170, -268], [-95, -268], [-70, -292], [40, -292], [62, -310]],
-  [[-215, -150], [-130, -150], [-104, -124], [-10, -124]],
-  [[-240, -30], [-205, -30], [-185, -55], [-160, -55]],
-].map((pts) => sample(pts.map((p, i) => [i ? 'L' : 'M', p[0], p[1]])));
+// the circuit board under the glass (deterministic)
+const PCB = (() => {
+  const r = rng(42), traces = [], chips = [];
+  for (let i = 0; i < 30; i++) {
+    let x = -270 + r() * 450, y = -410 + r() * 160;
+    const cmds = [['M', x, y]], n = 2 + Math.floor(r() * 3);
+    for (let s = 0; s < n; s++) {
+      const L = 24 + r() * 70, k = Math.floor(r() * 3);
+      if (k === 0) x += L * (r() < 0.5 ? -1 : 1);
+      else if (k === 1) { x += L * 0.7 * (r() < 0.5 ? -1 : 1); y += L * 0.7 * (r() < 0.5 ? -1 : 1); }
+      else y += L * 0.6 * (r() < 0.5 ? -1 : 1);
+      cmds.push(['L', x, y]);
+    }
+    traces.push(shape(cmds, false));
+  }
+  for (let i = 0; i < 8; i++) chips.push([-240 + r() * 390, -395 + r() * 115, 24 + r() * 24, 16 + r() * 14, r()]);
+  return { traces, chips };
+})();
 const HEAD_CENTER = [20, -10];
 
 // ---------- the logo mark (assets/logo-mark.svg, 512 units) ----------
@@ -178,80 +221,256 @@ function glowStroke(px, color, w, a = 1, glow = 0.16) {
 }
 
 // ---------- head ----------
+// Lighting: key light from the upper right (in front of the face), a cool rim light from behind.
+const HL = document.createElement('canvas'); HL.width = W; HL.height = H;
+const hctx = HL.getContext('2d');
+function lg(x0, y0, x1, y1, stops) { const g = ctx.createLinearGradient(x0, y0, x1, y1); stops.forEach(([o, c]) => g.addColorStop(o, c)); return g; }
+function rg(x, y, r0, r1, stops, ox = 0, oy = 0) { const g = ctx.createRadialGradient(x + ox, y + oy, r0, x, y, r1); stops.forEach(([o, c]) => g.addColorStop(o, c)); return g; }
+function strokes(path, color, widths, a) { ctx.strokeStyle = typeof color === 'string' && color[0] === '#' ? rgba(color, a) : color; for (const w of widths) { ctx.lineWidth = w; ctx.stroke(path); } }
+// an engraved seam: soft occlusion, a dark cut, and the lit lower lip of the cut
+function groove(p, w = 2.4) {
+  ctx.lineCap = 'round'; ctx.lineJoin = 'round';
+  ctx.strokeStyle = 'rgba(0,0,0,0.22)'; ctx.lineWidth = w * 4; ctx.stroke(p);
+  ctx.strokeStyle = 'rgba(2,3,4,0.95)'; ctx.lineWidth = w; ctx.stroke(p);
+  ctx.save(); ctx.translate(0.6, w * 0.75); ctx.strokeStyle = 'rgba(214,220,230,0.22)'; ctx.lineWidth = w * 0.45; ctx.stroke(p); ctx.restore();
+}
+function screw(x, y, r, rot) {
+  ctx.beginPath(); ctx.arc(x - 0.8, y + 1.6, r * 1.35, 0, 7); ctx.fillStyle = 'rgba(0,0,0,0.5)'; ctx.fill();
+  ctx.beginPath(); ctx.arc(x, y, r, 0, 7);
+  ctx.fillStyle = rg(x, y, 0, r, [[0, '#9aa1ab'], [0.45, '#4b525c'], [1, '#121418']], r * 0.35, -r * 0.4); ctx.fill();
+  ctx.save(); ctx.translate(x, y); ctx.rotate(rot); ctx.fillStyle = '#07080a';
+  ctx.beginPath(); for (let i = 0; i < 6; i++) { const a = i * Math.PI / 3; ctx.lineTo(Math.cos(a) * r * 0.42, Math.sin(a) * r * 0.42); } ctx.fill();
+  ctx.restore();
+}
+function metalBand(x0, x1, y0, y1, bow) {
+  // one ring of the neck seen from the side: a short cylinder lit from the right
+  ctx.beginPath(); ctx.moveTo(x0, y0); ctx.quadraticCurveTo((x0 + x1) / 2, y0 + bow, x1, y0); ctx.lineTo(x1, y1);
+  ctx.quadraticCurveTo((x0 + x1) / 2, y1 + bow, x0, y1); ctx.closePath();
+  ctx.fillStyle = lg(x0, 0, x1, 0, [[0, '#08090b'], [0.3, '#191c22'], [0.64, '#454c57'], [0.72, '#59616c'], [0.86, '#22262c'], [1, '#0a0b0d']]); ctx.fill();
+  ctx.beginPath(); ctx.moveTo(x0 + 4, y0 + 1.5); ctx.quadraticCurveTo((x0 + x1) / 2, y0 + bow + 1.5, x1 - 4, y0 + 1.5);
+  ctx.strokeStyle = 'rgba(214,220,230,0.2)'; ctx.lineWidth = 1.4; ctx.stroke();
+  ctx.beginPath(); ctx.moveTo(x0 + 2, y1 - 1); ctx.quadraticCurveTo((x0 + x1) / 2, y1 + bow - 1, x1 - 2, y1 - 1);
+  ctx.strokeStyle = 'rgba(0,0,0,0.6)'; ctx.lineWidth = 2.4; ctx.stroke();
+}
+function cable(c, t, k) {
+  ctx.lineCap = 'round';
+  strokes(c.path, 'rgba(0,0,0,0.45)', [30], 1);
+  strokes(c.path, '#050608', [20], 1);
+  strokes(c.path, '#1c2027', [15], 1);
+  ctx.save(); ctx.translate(3.2, -1.2); strokes(c.path, '#3c434d', [6], 1); strokes(c.path, 'rgba(225,230,238,0.28)', [1.8], 1); ctx.restore();
+  // clamps
+  for (let i = 1; i < 6; i++) {
+    const f = i / 6.2 + k * 0.03, [x, y] = pointAt(c, f), [x2, y2] = pointAt(c, f + 0.01), a = Math.atan2(y2 - y, x2 - x);
+    ctx.save(); ctx.translate(x, y); ctx.rotate(a);
+    ctx.fillStyle = lg(0, -13, 0, 13, [[0, '#6d747f'], [0.5, '#2a2e35'], [1, '#0c0d10']]); ctx.fillRect(-4, -13, 8, 26);
+    ctx.restore();
+  }
+}
+
+function drawNeck(t) {
+  const segs = 11;
+  // the dark core behind the rings
+  ctx.beginPath(); ctx.moveTo(-170, 160); ctx.lineTo(60, 200); ctx.lineTo(95, 580); ctx.lineTo(-150, 580); ctx.closePath();
+  ctx.fillStyle = lg(-170, 0, 100, 0, [[0, '#030304'], [0.6, '#0e1013'], [1, '#040405']]); ctx.fill();
+  for (let i = 0; i < segs; i++) {
+    const y0 = 196 + i * 36, y1 = y0 + 27, f = (y0 - 196) / 390;
+    metalBand(lerp(-205, -180, f), lerp(88, 122, f), y0, y1, 7);
+  }
+  CABLES.forEach((c, i) => cable(c, t, i));
+  // the neck fades into the dark well above the captions
+  ctx.save(); ctx.globalCompositeOperation = 'destination-out';
+  ctx.fillStyle = lg(0, 330, 0, 470, [[0, 'rgba(0,0,0,0)'], [1, 'rgba(0,0,0,1)']]); ctx.fillRect(-420, 330, 760, 400);
+  ctx.restore();
+}
+
+function drawCranium(t) {
+  ctx.save(); ctx.clip(WINDOW.path);
+  // board
+  ctx.fillStyle = lg(0, -430, 0, -90, [[0, '#0a1420'], [1, '#03060a']]); ctx.fill(WINDOW.path);
+  ctx.strokeStyle = 'rgba(61,123,255,0.06)'; ctx.lineWidth = 1;
+  ctx.beginPath(); for (let x = -300; x < 200; x += 12) { ctx.moveTo(x, -440); ctx.lineTo(x, -80); } ctx.stroke();
+  PCB.traces.forEach((p, i) => {
+    const col = i % 3 === 0 ? ARB : i % 3 === 1 ? BASE_T : '#8a6d3b';
+    ctx.lineCap = 'round'; ctx.lineJoin = 'round';
+    strokes(p.path, col, [3.2], 0.35); strokes(p.path, col, [1.3], 0.8);
+    const [ex, ey] = p.pts[p.pts.length - 1];
+    ctx.beginPath(); ctx.arc(ex, ey, 3.4, 0, 7); ctx.fillStyle = '#b8a06a'; ctx.fill();
+    ctx.beginPath(); ctx.arc(ex, ey, 1.4, 0, 7); ctx.fillStyle = '#05070a'; ctx.fill();
+    if (i % 2 === 0) {   // signals travelling along the copper
+      const q = pointAt(p, ((t * 0.45 + i * 0.137) % 1));
+      ctx.fillStyle = rg(q[0], q[1], 0, 9, [[0, rgba(LIGHT, 0.95)], [0.3, rgba(col, 0.6)], [1, rgba(col, 0)]]);
+      ctx.fillRect(q[0] - 9, q[1] - 9, 18, 18);
+    }
+  });
+  PCB.chips.forEach(([x, y, w, h, s], i) => {
+    ctx.fillStyle = 'rgba(0,0,0,0.55)'; ctx.fillRect(x - w / 2 - 2, y - h / 2 + 3, w + 4, h + 2);
+    ctx.fillStyle = '#8c8f94';
+    for (let k = 0; k < Math.floor(w / 6); k++) { ctx.fillRect(x - w / 2 + 3 + k * 6, y - h / 2 - 4, 2.2, 4); ctx.fillRect(x - w / 2 + 3 + k * 6, y + h / 2, 2.2, 4); }
+    ctx.fillStyle = lg(x - w / 2, y - h / 2, x + w / 2, y + h / 2, [[0, '#2b2f36'], [0.5, '#15171b'], [1, '#0a0b0d']]); ctx.fillRect(x - w / 2, y - h / 2, w, h);
+    ctx.strokeStyle = 'rgba(214,220,230,0.18)'; ctx.lineWidth = 0.8; ctx.strokeRect(x - w / 2 + 0.5, y - h / 2 + 0.5, w - 1, h - 1);
+    const on = 0.5 + 0.5 * Math.sin(t * (2 + s * 3) + i);
+    ctx.fillStyle = rgba(i % 3 ? ARB : RED, 0.4 + 0.6 * on); ctx.fillRect(x + w / 2 - 6, y - h / 2 + 3, 3, 3);
+  });
+  // glass: depth tint, a reflection of the key light, and a curved highlight along the dome
+  ctx.fillStyle = lg(-200, -420, 60, -160, [[0, 'rgba(200,215,235,0.16)'], [0.45, 'rgba(200,215,235,0.03)'], [1, 'rgba(0,0,0,0.25)']]); ctx.fill(WINDOW.path);
+  const hl = new Path2D(); hl.moveTo(-250, -150); hl.bezierCurveTo(-240, -270, -170, -350, -60, -385);
+  ctx.lineCap = 'round';
+  strokes(hl, 'rgba(230,236,245,0.06)', [26], 1); strokes(hl, 'rgba(230,236,245,0.14)', [9], 1); strokes(hl, 'rgba(240,244,250,0.5)', [2.2], 1);
+  const hl2 = new Path2D(); hl2.moveTo(-10, -404); hl2.bezierCurveTo(50, -408, 110, -395, 150, -365);
+  strokes(hl2, 'rgba(230,236,245,0.1)', [10], 1); strokes(hl2, 'rgba(240,244,250,0.35)', [1.6], 1);
+  // inner shadow where the glass meets the shell
+  strokes(WINDOW.path, 'rgba(0,0,0,0.35)', [22, 10], 1);
+  ctx.restore();
+  // bezel
+  strokes(WINDOW.path, '#050607', [7], 1);
+  strokes(WINDOW.path, lg(200, -440, -280, -60, [[0, 'rgba(225,230,238,0.55)'], [0.5, 'rgba(120,128,140,0.25)'], [1, 'rgba(40,160,240,0.35)']]), [2.2], 1);
+}
+
+function drawCheek(t) {
+  ctx.save();
+  ctx.fillStyle = '#050608'; ctx.fill(CHEEK.path);
+  ctx.clip(CHEEK.path);
+  const r = rng(9);
+  for (let i = 0; i < 12; i++) {
+    let x = 168 + r() * 100, y = 40 + r() * 80;
+    const p = new Path2D(); p.moveTo(x, y);
+    x += (r() - 0.5) * 60; p.lineTo(x, y); y += (r() - 0.5) * 40; x += (r() < 0.5 ? -1 : 1) * Math.abs(y - 80) * 0.2; p.lineTo(x, y);
+    ctx.lineCap = 'round'; strokes(p, i % 2 ? ARB : BASE_T, [1.2], 0.7);
+  }
+  for (let i = 0; i < 7; i++) {
+    const x = 175 + r() * 85, y = 45 + r() * 70;
+    ctx.fillStyle = lg(x, y, x + 10, y + 6, [[0, '#5b616b'], [1, '#14161a']]); ctx.fillRect(x, y, 10 + r() * 8, 5 + r() * 4);
+  }
+  const blink = 0.5 + 0.5 * Math.sin(t * 3.1);
+  ctx.fillStyle = rg(254, 50, 0, 8, [[0, rgba(LIGHT, 0.9 * blink)], [0.4, rgba(ARB, 0.6 * blink)], [1, rgba(ARB, 0)]]); ctx.fillRect(246, 42, 16, 16);
+  strokes(CHEEK.path, 'rgba(0,0,0,0.75)', [16, 7], 1);   // inner shadow: the panel is recessed
+  ctx.restore();
+  ctx.save(); ctx.translate(0.6, 1.6); strokes(CHEEK.path, 'rgba(214,220,230,0.22)', [1.3], 1); ctx.restore();
+  strokes(CHEEK.path, '#040506', [2.4], 1);
+}
+
+function drawEar(t) {
+  const [x, y] = EAR;
+  ctx.beginPath(); ctx.arc(x - 4, y + 8, 98, 0, 7); ctx.fillStyle = rg(x - 4, y + 8, 60, 98, [[0, 'rgba(0,0,0,0.55)'], [1, 'rgba(0,0,0,0)']]); ctx.fill();
+  ctx.beginPath(); ctx.arc(x, y, 80, 0, 7); ctx.fillStyle = lg(x + 60, y - 70, x - 60, y + 70, [[0, '#6a717c'], [0.35, '#30353d'], [1, '#08090b']]); ctx.fill();
+  ctx.beginPath(); ctx.arc(x, y, 69, 0, 7); ctx.fillStyle = lg(x + 50, y - 50, x - 50, y + 50, [[0, '#07080a'], [1, '#2a2f37']]); ctx.fill();
+  ctx.beginPath(); ctx.arc(x, y, 65, 0, 7); ctx.fillStyle = '#060708'; ctx.fill();
+  // turbine fins, turning slowly
+  for (let i = 0; i < 22; i++) {
+    const a = (i / 22) * Math.PI * 2 + t * 0.25;
+    ctx.save(); ctx.translate(x, y); ctx.rotate(a);
+    ctx.beginPath(); ctx.moveTo(40, -3); ctx.lineTo(63, -7); ctx.lineTo(63, 3); ctx.lineTo(40, 4); ctx.closePath();
+    const lit = 0.5 + 0.5 * Math.cos(a + 0.8);
+    ctx.fillStyle = `rgb(${18 + 60 * lit},${20 + 64 * lit},${24 + 70 * lit})`; ctx.fill();
+    ctx.restore();
+  }
+  ctx.beginPath(); ctx.arc(x, y, 41, 0, 7); ctx.fillStyle = 'rgba(0,0,0,0.6)'; ctx.fill();
+  ctx.beginPath(); ctx.arc(x, y, 37, 0, 7); ctx.fillStyle = rg(x, y, 0, 37, [[0, '#8d949f'], [0.35, '#3a4048'], [1, '#0b0c0f']], 13, -14); ctx.fill();
+  ctx.beginPath(); ctx.arc(x, y, 37, 0, 7); ctx.strokeStyle = 'rgba(214,220,230,0.25)'; ctx.lineWidth = 1.2; ctx.stroke();
+  const glow = 0.75 + 0.25 * Math.sin(t * 1.7);
+  ctx.beginPath(); ctx.arc(x, y, 12, 0, 7); ctx.fillStyle = '#04070b'; ctx.fill();
+  ctx.fillStyle = rg(x, y, 0, 11, [[0, rgba('#dff3ff', glow)], [0.35, rgba(ARB, glow)], [1, rgba(ARB, 0.1)]]); ctx.beginPath(); ctx.arc(x, y, 10, 0, 7); ctx.fill();
+  ctx.save(); ctx.globalCompositeOperation = 'lighter';
+  ctx.fillStyle = rg(x, y, 0, 46, [[0, rgba(ARB, 0.28 * glow)], [1, rgba(ARB, 0)]]); ctx.fillRect(x - 46, y - 46, 92, 92); ctx.restore();
+  [0.8, 2.4, 3.9, 5.5].forEach((a) => screw(x + Math.cos(a) * 74.5, y + Math.sin(a) * 74.5, 3.6, a));
+}
+
+function drawEye(t) {
+  // the socket: deep, cool, lit from inside by the iris
+  strokes(ALMOND.path, 'rgba(0,0,0,0.3)', [30, 18, 9], 1);
+  ctx.fillStyle = rg(EYE[0], EYE[1], 0, 52, [[0, '#0c1c38'], [0.5, '#050a14'], [1, '#010204']]); ctx.fill(ALMOND.path);
+  ctx.save(); ctx.clip(ALMOND.path); ctx.globalCompositeOperation = 'lighter';
+  const on = seg(t, 0.3, 2.2) * (0.9 + 0.1 * Math.sin(t * 2.2));
+  ctx.fillStyle = rg(EYE[0], EYE[1], 0, 40, [[0, rgba(BASE_T, 0.55 * on)], [0.55, rgba(BASE_T, 0.18 * on)], [1, rgba(BASE_T, 0)]]); ctx.fill(ALMOND.path);
+  ctx.globalCompositeOperation = 'source-over';
+  ctx.fillStyle = lg(0, -70, 0, -40, [[0, 'rgba(0,0,0,0.7)'], [1, 'rgba(0,0,0,0)']]); ctx.fill(ALMOND.path);   // the lid's shadow
+  ctx.restore();
+  // lids: two curved plates
+  ctx.fillStyle = rg(214, -96, 0, 70, [[0, '#7a818c'], [0.5, '#353a42'], [1, '#121418']], 20, 0); ctx.fill(LID_UP.path);
+  ctx.fillStyle = lg(0, -40, 0, -6, [[0, '#0b0c0f'], [1, '#2e333b']]); ctx.fill(LID_LO.path);
+  const edge = new Path2D(); edge.moveTo(150, -47); edge.bezierCurveTo(176, -86, 240, -88, 264, -50);
+  strokes(edge, 'rgba(225,230,238,0.4)', [1.2], 1);
+  strokes(LID_UP.path, 'rgba(0,0,0,0.6)', [1.4], 1); strokes(LID_LO.path, 'rgba(0,0,0,0.6)', [1.2], 1);
+}
+
+function drawHeadMaterial(t) {
+  drawNeck(t);
+  // the shell
+  ctx.fillStyle = lg(300, -420, -260, 300, [[0, '#4a515b'], [0.28, '#2a2f36'], [0.62, '#15181d'], [1, '#08090b']]); ctx.fill(SIL.path);
+  ctx.save(); ctx.clip(SIL.path);
+  // volume: where the curved plates catch the key light, and where they turn away from it
+  const spots = [[150, -330, 230, 0.24], [262, -210, 120, 0.2], [255, 10, 95, 0.12], [338, 40, 46, 0.16], [318, 222, 44, 0.14], [120, -160, 140, 0.07]];
+  for (const [x, y, r, a] of spots) { ctx.fillStyle = rg(x, y, 0, r, [[0, `rgba(205,214,228,${a})`], [1, 'rgba(205,214,228,0)']]); ctx.fillRect(x - r, y - r, r * 2, r * 2); }
+  ctx.fillStyle = rg(-190, 120, 0, 320, [[0, 'rgba(0,0,0,0.55)'], [1, 'rgba(0,0,0,0)']]); ctx.fillRect(-520, -200, 660, 640);
+  ctx.fillStyle = lg(0, 190, 0, 300, [[0, 'rgba(0,0,0,0)'], [1, 'rgba(0,0,0,0.6)']]); ctx.fillRect(-300, 190, 640, 120);
+  strokes(SIL.path, 'rgba(0,0,0,0.11)', [96, 64, 40, 20], 1);       // the edges turn away from us
+  // rims: cool light from behind, warm-white key light on the face
+  strokes(SIL.path, lg(-330, 0, -140, 0, [[0, 'rgba(40,160,240,0.5)'], [1, 'rgba(40,160,240,0)']]), [16, 6], 1);
+  strokes(SIL.path, lg(-330, 0, -200, 0, [[0, 'rgba(170,215,255,0.8)'], [1, 'rgba(170,215,255,0)']]), [2], 1);
+  strokes(SIL.path, lg(380, 0, 240, 0, [[0, 'rgba(235,238,242,0.55)'], [1, 'rgba(235,238,242,0)']]), [12, 4], 1);
+  strokes(SIL.path, lg(380, 0, 260, 0, [[0, 'rgba(245,247,250,0.9)'], [1, 'rgba(245,247,250,0)']]), [1.6], 1);
+  // a slow specular sweep across the plates
+  const sw = lin(t, 7.6, 10.2);
+  if (sw > 0 && sw < 1) {
+    const x0 = lerp(-520, 560, sw);
+    ctx.fillStyle = lg(x0 - 140, -400, x0 + 140, 400, [[0, 'rgba(217,221,227,0)'], [0.5, 'rgba(217,221,227,0.09)'], [1, 'rgba(217,221,227,0)']]);
+    ctx.fillRect(-400, -500, 900, 1100);
+  }
+  for (const [p] of SEAMS) groove(p.path);
+  VENTS.forEach(([x, y, w]) => {
+    const p = new Path2D(); p.moveTo(x, y); p.lineTo(x + w, y - 4);
+    ctx.lineCap = 'round'; strokes(p, 'rgba(0,0,0,0.3)', [16], 1); strokes(p, '#030304', [8], 1);
+    ctx.save(); ctx.translate(0, 4.5); strokes(p, 'rgba(214,220,230,0.2)', [1.4], 1); ctx.restore();
+  });
+  // nostril and lips
+  ctx.save(); ctx.translate(334, 78); ctx.rotate(-0.35); ctx.beginPath(); ctx.ellipse(0, 0, 9, 3.6, 0, 0, 7); ctx.fillStyle = '#030304'; ctx.fill(); ctx.restore();
+  ctx.restore();
+  drawCranium(t);
+  drawCheek(t);
+  drawEar(t);
+  drawEye(t);
+  SCREWS.forEach(([x, y], i) => screw(x, y, 4.6, i * 0.7));
+}
+
 function drawHead(t, gather) {
   // gather: 0..1, the head folds into its own eye (it becomes the logo)
   if (gather >= 1) return;
-  const px0 = CAM.z;
-  if (px0 > 160) return;                        // far inside the eye: the head is off screen
+  if (CAM.z > 160) return;                      // far inside the eye: the head is off screen
   const k = lerp(1, (512 * MK) / 990, ss(gather));   // shrinks to the logo mark's size, around its eye
+  const fade = 1 - seg(gather, 0.55, 0.97);
+  const main = ctx; ctx = hctx;
+  ctx.setTransform(1, 0, 0, 1, 0, 0); ctx.clearRect(0, 0, W, H);
   const [ex, ey] = toScreen(EYE[0], EYE[1]);
   ctx.setTransform(CAM.z * k, 0, 0, CAM.z * k, ex, ey);
   ctx.translate(-EYE[0], -EYE[1]);
   const px = CAM.z * k;
-  const fade = 1 - seg(gather, 0.55, 0.97);
-
-  // metal body: fill after the outline has drawn itself
-  const fillA = seg(t, 6.6, 9.0) * fade;
-  if (fillA > 0) {
-    ctx.beginPath(); tracePartial(SIL, 1); ctx.lineTo(-170, 520); ctx.closePath();
-    const g = ctx.createLinearGradient(-300, -450, 300, 450);
-    g.addColorStop(0, '#15181e'); g.addColorStop(0.55, '#0c0e12'); g.addColorStop(1, '#07080b');
-    ctx.fillStyle = g; ctx.globalAlpha = fillA; ctx.fill();
-    // a slow specular sweep across the plates
-    const sw = lin(t, 7.6, 10.2);
-    if (sw > 0 && sw < 1) {
-      ctx.save(); ctx.clip();
-      const x0 = lerp(-520, 520, sw);
-      const sg = ctx.createLinearGradient(x0 - 120, -400, x0 + 120, 400);
-      sg.addColorStop(0, 'rgba(217,221,227,0)'); sg.addColorStop(0.5, 'rgba(217,221,227,0.07)'); sg.addColorStop(1, 'rgba(217,221,227,0)');
-      ctx.fillStyle = sg; ctx.fillRect(-400, -500, 800, 1100); ctx.restore();
-    }
-    // the neck fades into the dark
-    const ng = ctx.createLinearGradient(0, 380, 0, 520);
-    ng.addColorStop(0, 'rgba(7,8,11,0)'); ng.addColorStop(1, 'rgba(7,8,11,1)');
-    ctx.globalAlpha = 1;
-  }
-  ctx.globalAlpha = fade;
-  // silhouette
-  ctx.beginPath();
-  if (tracePartial(SIL, seg(t, 3.2, 7.4))) glowStroke(px, STEEL, 1.6);
-  for (const [p, main, start] of HEAD_PARTS) {
-    ctx.beginPath();
-    if (tracePartial(p, seg(t, start, start + 1.4))) glowStroke(px, main ? STEEL : GREY, main ? 1.3 : 1.0, main ? 0.95 : 0.9, main ? 0.14 : 0.08);
-  }
-  VENTS.forEach((p, i) => { ctx.beginPath(); if (tracePartial(p, seg(t, 6.0 + i * 0.12, 6.5 + i * 0.12))) glowStroke(px, GREY, 1.2); });
-  // ear: a mechanical disc
-  const ea = seg(t, 5.0, 6.4);
-  if (ea > 0) {
-    [70, 52, 34, 14].forEach((r, i) => {
-      ctx.beginPath(); ctx.arc(EAR[0], EAR[1], r, -Math.PI / 2, -Math.PI / 2 + Math.PI * 2 * seg(t, 5.0 + i * 0.15, 6.2 + i * 0.15));
-      glowStroke(px, i === 0 ? STEEL : GREY, i === 0 ? 1.3 : 1.0);
-    });
-    for (let i = 0; i < 24; i++) {
-      const a = (i / 24) * Math.PI * 2 + t * 0.15;
-      ctx.beginPath(); ctx.moveTo(EAR[0] + Math.cos(a) * 56, EAR[1] + Math.sin(a) * 56);
-      ctx.lineTo(EAR[0] + Math.cos(a) * (56 + 10 * ea), EAR[1] + Math.sin(a) * (56 + 10 * ea));
-      glowStroke(px, DARK, 1.2, ea, 0);
+  // 1. blueprint: the outline and the seams draw themselves
+  ctx.lineCap = 'round';
+  ctx.beginPath(); if (tracePartial(SIL, seg(t, 3.2, 7.0))) glowStroke(px, STEEL, 1.5, 0.9, 0.14);
+  ctx.beginPath(); if (tracePartial(ALMOND, seg(t, 2.9, 4.0))) glowStroke(px, STEEL, 1.3, 0.9, 0.14);
+  for (const [p, start] of SEAMS) { ctx.beginPath(); if (tracePartial(p, seg(t, start, start + 1.3))) glowStroke(px, GREY, 1.0, 0.85, 0.08); }
+  ctx.beginPath(); if (tracePartial(WINDOW, seg(t, 5.0, 6.6))) glowStroke(px, ARB, 1.1, 0.6, 0.2);
+  ctx.beginPath(); if (tracePartial(CHEEK, seg(t, 6.55, 7.3))) glowStroke(px, GREY, 1.0, 0.85, 0.08);
+  const ea = seg(t, 5.4, 6.6);
+  if (ea > 0) { ctx.beginPath(); ctx.arc(EAR[0], EAR[1], 80, -Math.PI / 2, -Math.PI / 2 + Math.PI * 2 * ea); glowStroke(px, STEEL, 1.2, 0.85, 0.1); }
+  // 2. the metal: it forms outward from the eye behind a wave of light
+  const rev = seg(t, 4.8, 9.0), R = 1050 * rev;
+  if (rev > 0) {
+    ctx.save(); ctx.beginPath(); ctx.arc(EYE[0], EYE[1], R, 0, 7); ctx.clip();
+    drawHeadMaterial(t);
+    ctx.restore();
+    if (rev < 1) {
+      ctx.save(); ctx.clip(SIL.path);
+      ctx.beginPath(); ctx.arc(EYE[0], EYE[1], R, 0, 7);
+      glowStroke(px, STEEL, 1.6, 0.7 * (1 - rev), 0.3);
+      ctx.fillStyle = rg(EYE[0], EYE[1], Math.max(0, R - 60), R, [[0, 'rgba(217,221,227,0)'], [1, `rgba(217,221,227,${0.1 * (1 - rev)})`]]);
+      ctx.beginPath(); ctx.arc(EYE[0], EYE[1], R, 0, 7); ctx.fill();
+      ctx.restore();
     }
   }
-  // circuit traces with travelling pulses
-  CIRCUITS.forEach((p, i) => {
-    const col = i % 2 ? ARB : BASE_T, f = seg(t, 6.3 + i * 0.25, 7.5 + i * 0.25);
-    ctx.beginPath(); if (tracePartial(p, f)) glowStroke(px, col, 1.2, 0.55, 0.25);
-    if (f >= 1) {
-      const end = p.pts[p.pts.length - 1];
-      ctx.beginPath(); ctx.arc(end[0], end[1], 4, 0, Math.PI * 2); ctx.fillStyle = rgba(col, 0.8); ctx.fill();
-      const q = pointAt(p, ((t - 7.5 + i * 0.37) * 0.6) % 1);
-      ctx.beginPath(); ctx.arc(q[0], q[1], 3.2, 0, Math.PI * 2); ctx.fillStyle = rgba(LIGHT, 0.85); ctx.fill();
-    }
-  });
-  // rivets
-  RIVETS.forEach(([x, y], i) => {
-    const a = back(lin(t, 6.8 + i * 0.08, 7.3 + i * 0.08));
-    if (a <= 0) return;
-    ctx.beginPath(); ctx.arc(x, y, 3.2 * a, 0, Math.PI * 2); ctx.fillStyle = rgba(GREY, 0.9); ctx.fill();
-  });
-  ctx.globalAlpha = 1;
+  ctx = main;
+  ctx.setTransform(1, 0, 0, 1, 0, 0);
+  ctx.globalAlpha = fade; ctx.drawImage(HL, 0, 0); ctx.globalAlpha = 1;
 }
 
 // orbit ring around the head (the watcher's scan)
@@ -260,7 +479,7 @@ function drawOrbit(t, gather) {
   if (a <= 0 || CAM.z > 40) return;
   const px = frame(HEAD_CENTER);
   ctx.globalAlpha = a;
-  const R = 610;
+  const R = 520;
   ctx.beginPath(); ctx.arc(0, 0, R, -Math.PI / 2, -Math.PI / 2 + Math.PI * 2 * seg(t, 5.6, 8.6)); glowStroke(px, DARK, 1.0, 1, 0);
   const rot = t * 0.05;
   for (let i = 0; i < 120; i++) {
@@ -288,22 +507,32 @@ function gearPath(r, teeth, depth) {
   ctx.closePath();
 }
 function drawGear(px, x, y, r, teeth, ang, alpha, grow) {
-  ctx.save(); ctx.translate(x, y); ctx.rotate(ang); ctx.scale(grow, grow);
-  gearPath(r, teeth, r * 0.12);
-  const g = ctx.createRadialGradient(-r * 0.3, -r * 0.3, r * 0.05, 0, 0, r);
-  g.addColorStop(0, '#1c2027'); g.addColorStop(1, '#0b0d11');
-  ctx.globalAlpha = alpha; ctx.fillStyle = g; ctx.fill();
-  glowStroke(px, STEEL, 1.1, 0.85, 0.1);
-  // spokes and rim
-  ctx.beginPath(); ctx.arc(0, 0, r * 0.72, 0, Math.PI * 2); glowStroke(px, GREY, 1.0, 0.9, 0);
-  for (let i = 0; i < 5; i++) {
-    const a = (i / 5) * Math.PI * 2;
-    ctx.beginPath(); ctx.moveTo(Math.cos(a) * r * 0.22, Math.sin(a) * r * 0.22); ctx.lineTo(Math.cos(a) * r * 0.72, Math.sin(a) * r * 0.72);
-    glowStroke(px, GREY, 1.6, 0.9, 0);
-  }
-  ctx.beginPath(); ctx.arc(0, 0, r * 0.22, 0, Math.PI * 2); glowStroke(px, STEEL, 1.1, 0.9, 0);
-  // engraved highlight
-  ctx.beginPath(); ctx.arc(0, 0, r * 0.86, -2.6 - ang, -1.6 - ang); glowStroke(px, LIGHT, 1.0, 0.35, 0);
+  // a machined steel wheel: brushed face (its reflections stay put while it turns), spoke windows, bevelled edge, ruby jewel
+  ctx.save(); ctx.translate(x, y); ctx.scale(grow, grow); ctx.globalAlpha = alpha;
+  const wheel = () => {
+    ctx.save(); ctx.rotate(ang); gearPath(r, teeth, r * 0.12);
+    for (let i = 0; i < 5; i++) {
+      const a0 = (i / 5) * Math.PI * 2 + 0.16, a1 = ((i + 1) / 5) * Math.PI * 2 - 0.16;
+      ctx.moveTo(Math.cos(a0) * r * 0.3, Math.sin(a0) * r * 0.3); ctx.arc(0, 0, r * 0.68, a0 + 0.06, a1 - 0.06);
+      ctx.arc(0, 0, r * 0.3, a1, a0, true); ctx.closePath();
+    }
+    ctx.restore();
+  };
+  ctx.save(); ctx.translate(-r * 0.04, r * 0.07); wheel(); ctx.fillStyle = 'rgba(0,0,0,0.6)'; ctx.fill('evenodd'); ctx.restore();   // its shadow on the plate
+  wheel();
+  const g = ctx.createConicGradient(-0.7, 0, 0);
+  [['#6e7580', 0], ['#2a2e35', 0.1], ['#a7aeb8', 0.18], ['#30343b', 0.3], ['#1a1d22', 0.45], ['#596069', 0.55], ['#24272d', 0.68], ['#8c939d', 0.8], ['#2c3037', 0.9], ['#6e7580', 1]]
+    .forEach(([c, o]) => g.addColorStop(o, c));
+  ctx.fillStyle = g; ctx.fill('evenodd');
+  ctx.fillStyle = ctx.createRadialGradient(0, 0, r * 0.2, 0, 0, r); ctx.fillStyle.addColorStop(0, 'rgba(0,0,0,0)'); ctx.fillStyle.addColorStop(1, 'rgba(0,0,0,0.35)'); ctx.fill('evenodd');
+  const bv = ctx.createLinearGradient(r, -r, -r, r); bv.addColorStop(0, 'rgba(235,239,245,0.75)'); bv.addColorStop(0.5, 'rgba(120,126,136,0.2)'); bv.addColorStop(1, 'rgba(0,0,0,0.7)');
+  ctx.strokeStyle = bv; ctx.lineWidth = 1.3 / (px * grow); ctx.lineJoin = 'round'; ctx.stroke();
+  // engraved ring and hub collar
+  ctx.beginPath(); ctx.arc(0, 0, r * 0.8, 0, 7); ctx.strokeStyle = 'rgba(0,0,0,0.5)'; ctx.lineWidth = 1.6 / (px * grow); ctx.stroke();
+  ctx.beginPath(); ctx.arc(0, 0, r * 0.2, 0, 7);
+  ctx.fillStyle = ctx.createRadialGradient(r * 0.06, -r * 0.07, 0, 0, 0, r * 0.2); ctx.fillStyle.addColorStop(0, '#c9ced6'); ctx.fillStyle.addColorStop(0.5, '#555b64'); ctx.fillStyle.addColorStop(1, '#14161a'); ctx.fill();
+  ctx.beginPath(); ctx.arc(0, 0, r * 0.1, 0, 7);
+  ctx.fillStyle = ctx.createRadialGradient(r * 0.03, -r * 0.035, 0, 0, 0, r * 0.1); ctx.fillStyle.addColorStop(0, '#ffc2c8'); ctx.fillStyle.addColorStop(0.35, '#ff2a3d'); ctx.fillStyle.addColorStop(1, '#4a0610'); ctx.fill();
   ctx.restore();
   ctx.globalAlpha = 1;
 }
@@ -313,11 +542,21 @@ function drawIris(t) {
   const R = px;                                        // iris radius on screen
   if (R > 9000) return;
   const appear = seg(t, 1.9, 3.2);
-  // dial
-  ctx.beginPath(); ctx.arc(0, 0, 1, -Math.PI / 2, -Math.PI / 2 + Math.PI * 2 * appear); glowStroke(px, STEEL, 1.4, 1, 0.2);
-  ctx.beginPath(); ctx.arc(0, 0, 0.92, Math.PI / 2, Math.PI / 2 + Math.PI * 2 * seg(t, 2.2, 3.4)); glowStroke(px, GREY, 1.0, 1, 0);
   // detail grows in as the iris gets big on screen
-  const d = ss((R - 60) / 260);
+  const d = ss((R - 60) / 260) * (1 - ss((R - 1600) / 1600));   // fades as we dive past it
+  if (d > 0) {   // the movement's base plate: dark, with fine circular graining
+    ctx.beginPath(); ctx.arc(0, 0, 0.93, 0, 7);
+    const pg = ctx.createRadialGradient(0.15, -0.2, 0.05, 0, 0, 0.93); pg.addColorStop(0, rgba('#1a2333', 0.9 * d)); pg.addColorStop(1, rgba('#05070b', 0.95 * d));
+    ctx.fillStyle = pg; ctx.fill();
+    ctx.strokeStyle = rgba(STEEL, 0.035 * d); ctx.lineWidth = 1 / px;
+    for (let rr = 0.1; rr < 0.92; rr += 0.018) { ctx.beginPath(); ctx.arc(0, 0, rr, 0, 7); ctx.stroke(); }
+  }
+  // dial: a metal bezel that draws itself round, and a cool ring of light inside it
+  ctx.beginPath(); ctx.arc(0, 0, 0.965, -Math.PI / 2, -Math.PI / 2 + Math.PI * 2 * appear);
+  const bz = ctx.createConicGradient(-0.9, 0, 0);
+  [['#e6e9ee', 0], ['#5a616b', 0.15], ['#1c1f24', 0.35], ['#7d848e', 0.55], ['#2a2e35', 0.75], ['#c4c9d1', 0.92], ['#e6e9ee', 1]].forEach(([c, o]) => bz.addColorStop(o, c));
+  ctx.strokeStyle = bz; ctx.lineWidth = Math.max(0.055, 2.2 / px); ctx.stroke();
+  ctx.beginPath(); ctx.arc(0, 0, 0.928, Math.PI / 2, Math.PI / 2 + Math.PI * 2 * seg(t, 2.2, 3.4)); glowStroke(px, BASE_T, 1.3, 0.9, 0.4);
   if (d > 0) {
     for (let i = 0; i < 120; i++) {
       const a = (i / 120) * Math.PI * 2 - t * 0.02, l = i % 10 === 0 ? 0.06 : 0.03;
@@ -366,6 +605,14 @@ function drawIris(t) {
       ctx.fillStyle = rgba(col, 0.15 * fadeIn * (1 - seg(t, 37.3, 37.6))); ctx.fill();
     }
   }
+  // the cornea: a soft reflection of the key light, kept clear of the pupil
+  const ca = appear * (1 - ss((R - 1400) / 1600));
+  if (ca > 0) {
+    ctx.lineCap = 'round';
+    ctx.beginPath(); ctx.arc(0, 0, 0.78, -1.25, -0.35); ctx.strokeStyle = rgba(LIGHT, 0.05 * ca); ctx.lineWidth = 0.16; ctx.stroke();
+    ctx.strokeStyle = rgba(LIGHT, 0.16 * ca); ctx.lineWidth = 0.035; ctx.stroke();
+    ctx.beginPath(); ctx.arc(0.36, -0.5, 0.045, 0, 7); ctx.fillStyle = rgba(LIGHT, 0.35 * ca); ctx.fill();
+  }
   // the pupil: the logo's red apex node, with its dark hole
   drawApex(px, 0, 0, PUPIL / IRIS, t);
 }
@@ -395,26 +642,55 @@ const LOOP = sample([
   ['L', LAY.tx - LAY.tw / 2, LAY.pipe], ['L', LAY.tx, LAY.pipe - 0.04], ['L', LAY.tx, LAY.top], ['L', LAY.apex[0], LAY.apex[1]],
 ]);
 function tank(px, cx, level, color, t, drawP, label) {
-  const { tw, top, bot } = LAY, x0 = cx - tw / 2, x1 = cx + tw / 2, r = tw * 0.12;
-  // water
-  const fill = seg(t, 21.6, 23.0);
-  if (fill > 0) {
-    const lv = lerp(bot, level, fill);
-    ctx.beginPath(); ctx.moveTo(x0, lv);
-    for (let i = 0; i <= 40; i++) { const x = lerp(x0, x1, i / 40); ctx.lineTo(x, lv + Math.sin(i * 0.5 + t * 2.1 + cx * 3) * 0.004); }
-    ctx.lineTo(x1, bot - r); ctx.quadraticCurveTo(x1, bot, x1 - r, bot); ctx.lineTo(x0 + r, bot); ctx.quadraticCurveTo(x0, bot, x0, bot - r); ctx.closePath();
-    const g = ctx.createLinearGradient(0, lv, 0, bot);
-    g.addColorStop(0, rgba(color, 0.42)); g.addColorStop(1, rgba(color, 0.12));
-    ctx.fillStyle = g; ctx.fill();
-    ctx.beginPath();
-    for (let i = 0; i <= 40; i++) { const x = lerp(x0, x1, i / 40), y = lv + Math.sin(i * 0.5 + t * 2.1 + cx * 3) * 0.004; i ? ctx.lineTo(x, y) : ctx.moveTo(x, y); }
-    glowStroke(px, color, 1.6, 0.95, 0.3);
+  // a glass cylinder with liquid in it, seen slightly from above; lit from the upper right
+  const { tw, top, bot } = LAY, x0 = cx - tw / 2, x1 = cx + tw / 2, ry = tw * 0.09;
+  const ell = (y, a0 = 0, a1 = Math.PI * 2) => { ctx.beginPath(); ctx.ellipse(cx, y, tw / 2, ry, 0, a0, a1); };
+  const fill = seg(t, 21.6, 23.0), body = seg(t, 22.0, 23.0);
+  // metal base and the glass's back wall
+  if (body > 0) {
+    ctx.globalAlpha = body;
+    ctx.beginPath(); ctx.moveTo(x0 - 0.015, bot); ctx.lineTo(x0 - 0.015, bot + 0.04); ctx.ellipse(cx, bot + 0.04, tw / 2 + 0.015, ry, 0, Math.PI, 0, true); ctx.lineTo(x1 + 0.015, bot);
+    ctx.ellipse(cx, bot, tw / 2 + 0.015, ry, 0, 0, Math.PI, false); ctx.closePath();
+    const mg = ctx.createLinearGradient(x0, 0, x1, 0); [['#0b0c0f', 0], ['#2a2f36', 0.35], ['#8a919b', 0.68], ['#3a4048', 0.82], ['#0c0d10', 1]].forEach(([c, o]) => mg.addColorStop(o, c));
+    ctx.fillStyle = mg; ctx.fill();
+    ctx.fillStyle = 'rgba(217,221,227,0.035)'; ctx.fillRect(x0, top, tw, bot - top);
+    ell(top, Math.PI, Math.PI * 2); ctx.strokeStyle = rgba(STEEL, 0.25); ctx.lineWidth = 1 / px; ctx.stroke();
+    ctx.globalAlpha = 1;
   }
-  // glass
-  const glass = sample([['M', x0, top], ['L', x0, bot - r], ['C', x0, bot, x0, bot, x0 + r, bot], ['L', x1 - r, bot], ['C', x1, bot, x1, bot, x1, bot - r], ['L', x1, top]]);
-  ctx.beginPath(); if (tracePartial(glass, drawP)) glowStroke(px, STEEL, 1.4, 1, 0.15);
-  ctx.beginPath(); ctx.moveTo(x0 + tw * 0.12, top + 0.05); ctx.lineTo(x0 + tw * 0.12, lerp(top + 0.05, bot - 0.06, drawP)); glowStroke(px, LIGHT, 1.0, 0.25, 0);
-  ctx.beginPath(); ctx.moveTo(x0 - 0.02, top); ctx.lineTo(x0 - 0.02 + (tw + 0.04) * drawP, top); glowStroke(px, GREY, 1.0, 1, 0);
+  // liquid
+  if (fill > 0) {
+    const lv = lerp(bot, level, fill), wob = Math.sin(t * 2.1 + cx * 3) * 0.003;
+    ctx.beginPath(); ctx.moveTo(x0, lv + wob); ctx.lineTo(x0, bot); ctx.ellipse(cx, bot, tw / 2, ry, 0, Math.PI, 0, true); ctx.lineTo(x1, lv - wob);
+    ctx.ellipse(cx, lv, tw / 2, ry, 0, 0, Math.PI, false); ctx.closePath();
+    const g = ctx.createLinearGradient(0, lv, 0, bot + ry); g.addColorStop(0, rgba(color, 0.62)); g.addColorStop(1, rgba(color, 0.22));
+    ctx.fillStyle = g; ctx.fill();
+    const sg = ctx.createLinearGradient(x0, 0, x1, 0); [['rgba(0,0,0,0.45)', 0], ['rgba(0,0,0,0)', 0.3], ['rgba(255,255,255,0.08)', 0.66], ['rgba(0,0,0,0.5)', 1]].forEach(([c, o]) => sg.addColorStop(o, c));
+    ctx.fillStyle = sg; ctx.fill();
+    // bubbles rising
+    const rb = rng(cx > 0 ? 5 : 6);
+    ctx.save(); ctx.clip();
+    for (let i = 0; i < 16; i++) {
+      const bx = x0 + tw * (0.15 + rb() * 0.7), sp = 0.05 + rb() * 0.07, ph = rb(), rad = 0.003 + rb() * 0.004;
+      const by = bot - ((t * sp + ph) % 1) * (bot - lv + 0.05);
+      ctx.beginPath(); ctx.arc(bx + Math.sin(t * 3 + i) * 0.004, by, rad, 0, 7); ctx.strokeStyle = rgba(LIGHT, 0.4); ctx.lineWidth = 1 / px; ctx.stroke();
+    }
+    ctx.restore();
+    // the surface: a lighter ellipse with a bright meniscus
+    ell(lv); ctx.fillStyle = rgba(color, 0.5); ctx.fill();
+    const hg = ctx.createLinearGradient(x0, 0, x1, 0); hg.addColorStop(0, rgba(LIGHT, 0)); hg.addColorStop(0.7, rgba(LIGHT, 0.35)); hg.addColorStop(1, rgba(LIGHT, 0.05));
+    ctx.fillStyle = hg; ctx.fill();
+    glowStroke(px, color, 1.4, 0.95, 0.3);
+  }
+  // glass: the outline draws itself, then reflections
+  const glass = sample([['M', x0, top], ['L', x0, bot], ['C', x0, bot + ry * 1.33, x1, bot + ry * 1.33, x1, bot], ['L', x1, top]]);
+  ctx.beginPath(); if (tracePartial(glass, drawP)) glowStroke(px, STEEL, 1.3, 0.9, 0.12);
+  const rim = seg(t, 21.8, 22.8);
+  if (rim > 0) { ell(top, 0, Math.PI * 2 * rim); glowStroke(px, STEEL, 1.3, 0.9, 0.12); }
+  if (body > 0) {
+    const rf = ctx.createLinearGradient(x0, 0, x0 + tw * 0.3, 0); rf.addColorStop(0, rgba(LIGHT, 0)); rf.addColorStop(0.45, rgba(LIGHT, 0.13 * body)); rf.addColorStop(1, rgba(LIGHT, 0));
+    ctx.fillStyle = rf; ctx.fillRect(x0 + tw * 0.06, top + 0.03, tw * 0.22, (bot - top) - 0.05);
+    ctx.fillStyle = rgba(LIGHT, 0.4 * body); ctx.fillRect(x1 - tw * 0.13, top + 0.04, 1.6 / px, (bot - top) * 0.75);
+  }
 }
 function marketText(x, y, text, align, color, alpha, size = LAY.fs, weight = 500) {
   if (alpha <= 0) return;
@@ -651,7 +927,7 @@ const CAPS = [
   [21.8, 25.5, 'THE GAP · ILLUSTRATION', 'Two pools. One token. Two prices.', 'The space between them is the opportunity.'],
   [25.9, 29.5, 'THE TRADE', 'Borrow, buy low, sell high, repay.', 'One transaction, on a flash loan. Nothing waits in the contract.'],
   [29.9, 32.9, 'THE RESULT · ILLUSTRATION', 'What is left goes straight to the owner.', 'Only if it wins the race. Faster bots take many gaps.'],
-  [33.7, 37.8, 'THE SENTRY · 11 DEC 2026', 'It also watches 32,020 Aave borrowers.', 'When a loan slips, it can liquidate it.'],
+  [34.4, 37.8, 'THE SENTRY · 11 DEC 2026', 'It also watches 32,020 Aave borrowers.', 'When a loan slips, it can liquidate it.'],
 ];
 function wrap(text, maxW) {
   const words = text.split(' '), lines = []; let cur = '';
