@@ -1,0 +1,767 @@
+<!DOCTYPE html>
+<html>
+<head>
+<meta charset="utf-8">
+<title>Arbitron launch film</title>
+<style>
+  @font-face { font-family: 'Inter Display'; src: local('Inter Display Medium'), local('InterDisplay-Medium'); font-weight: 500; }
+  @font-face { font-family: 'Inter Display'; src: local('Inter Display SemiBold'), local('InterDisplay-SemiBold'); font-weight: 600; }
+  html, body { margin: 0; background: #07080b; }
+  canvas { display: block; }
+</style>
+</head>
+<body>
+<canvas id="c"></canvas>
+<script>
+/*
+ * Arbitron launch film. Deterministic: draw(t) depends on t only (seconds), no wall clock,
+ * seeded randomness. ?aspect=wide (1920x1080) or ?aspect=tall (1080x1920).
+ * Numbers on screen come from the dry-run logs of 11 Dec 2026; prices and profit are illustrations.
+ */
+const Q = new URLSearchParams(location.search);
+const TALL = Q.get('aspect') === 'tall';
+const W = TALL ? 1080 : 1920, H = TALL ? 1920 : 1080, A = W / H;
+const cv = document.getElementById('c');
+cv.width = W; cv.height = H;
+const ctx = cv.getContext('2d');
+const DURATION = 50;
+
+// ---------- brand palette (assets/logo.svg) ----------
+const BG = '#07080b', STEEL = '#d9dde3', LIGHT = '#e6e9ee', GREY = '#6b717c', DARK = '#3a3f48';
+const RED = '#ff2a3d', BASEB = '#0052ff', BASE_T = '#3d7bff', ARB = '#28a0f0', GREEN = '#7ee0a1', CAP = '#8b919b';
+const MONO = "'JetBrains Mono', monospace", INTER = "'Inter', sans-serif", DISP = "'Inter Display', 'Inter', sans-serif";
+
+// ---------- maths ----------
+const clamp = (x, a = 0, b = 1) => Math.min(b, Math.max(a, x));
+const lerp = (a, b, s) => a + (b - a) * s;
+const ss = (x) => { x = clamp(x); return x * x * x * (x * (x * 6 - 15) + 10); };   // smootherstep
+const seg = (t, a, b) => ss((t - a) / (b - a));
+const lin = (t, a, b) => clamp((t - a) / (b - a));
+const back = (x) => { x = clamp(x); const s = 1.25; return 1 + (s + 1) * Math.pow(x - 1, 3) + s * Math.pow(x - 1, 2); };
+const pulse = (t, a, b) => Math.sin(Math.PI * clamp((t - a) / (b - a)));
+function rng(seed) { return () => { seed |= 0; seed = seed + 0x6D2B79F5 | 0; let t = Math.imul(seed ^ seed >>> 15, 1 | seed); t = t + Math.imul(t ^ t >>> 7, 61 | t) ^ t; return ((t ^ t >>> 14) >>> 0) / 4294967296; }; }
+function rgba(hex, a) { const n = parseInt(hex.slice(1), 16); return `rgba(${n >> 16},${(n >> 8) & 255},${n & 255},${a})`; }
+
+// ---------- polyline paths (so every line can draw itself) ----------
+function sample(cmds, per = 48) {
+  const pts = []; let x = 0, y = 0;
+  for (const c of cmds) {
+    if (c[0] === 'M') { x = c[1]; y = c[2]; pts.push([x, y]); }
+    else if (c[0] === 'L') { const [, x1, y1] = c; for (let i = 1; i <= 8; i++) pts.push([lerp(x, x1, i / 8), lerp(y, y1, i / 8)]); x = x1; y = y1; }
+    else if (c[0] === 'C') {
+      const [, a, b, c2, d, e, f] = c;
+      for (let i = 1; i <= per; i++) { const s = i / per, u = 1 - s;
+        pts.push([u*u*u*x + 3*u*u*s*a + 3*u*s*s*c2 + s*s*s*e, u*u*u*y + 3*u*u*s*b + 3*u*s*s*d + s*s*s*f]); }
+      x = e; y = f;
+    }
+  }
+  const len = [0];
+  for (let i = 1; i < pts.length; i++) len.push(len[i - 1] + Math.hypot(pts[i][0] - pts[i - 1][0], pts[i][1] - pts[i - 1][1]));
+  return { pts, len, total: len[len.length - 1] };
+}
+function tracePartial(p, f) {
+  if (f <= 0) return false;
+  const lim = p.total * clamp(f);
+  ctx.moveTo(p.pts[0][0], p.pts[0][1]);
+  for (let i = 1; i < p.pts.length; i++) {
+    if (p.len[i] <= lim) ctx.lineTo(p.pts[i][0], p.pts[i][1]);
+    else { const k = (lim - p.len[i - 1]) / (p.len[i] - p.len[i - 1]);
+      ctx.lineTo(lerp(p.pts[i - 1][0], p.pts[i][0], k), lerp(p.pts[i - 1][1], p.pts[i][1], k)); break; }
+  }
+  return true;
+}
+function pointAt(p, f) {
+  const lim = p.total * clamp(f);
+  for (let i = 1; i < p.pts.length; i++) if (p.len[i] >= lim) {
+    const k = (lim - p.len[i - 1]) / Math.max(1e-9, p.len[i] - p.len[i - 1]);
+    return [lerp(p.pts[i - 1][0], p.pts[i][0], k), lerp(p.pts[i - 1][1], p.pts[i][1], k)];
+  }
+  return p.pts[p.pts.length - 1];
+}
+
+// ---------- the android head (head units, facing right, y down) ----------
+const EYE = [205, -45], IRIS = 18;
+const PUPIL = 0.16 * IRIS, HOLE = 0.07 * IRIS;   // red apex square and its dark hole (logo ratio 32:14)
+const MU = HOLE / 2.2;                           // one market unit in head units
+
+const SIL = sample([
+  ['M', -170, 520], ['C', -175, 420, -230, 330, -265, 230], ['C', -320, 80, -310, -150, -230, -300],
+  ['C', -150, -440, 40, -480, 160, -400], ['C', 240, -345, 280, -250, 285, -150], ['C', 287, -110, 300, -85, 315, -60],
+  ['C', 330, -30, 345, 20, 360, 55], ['C', 365, 68, 355, 80, 335, 82], ['C', 325, 84, 320, 92, 322, 104],
+  ['C', 330, 115, 334, 125, 328, 135], ['C', 322, 142, 326, 150, 330, 160], ['C', 332, 175, 318, 188, 312, 205],
+  ['C', 318, 235, 312, 265, 285, 285], ['C', 250, 310, 170, 320, 110, 330], ['C', 80, 335, 70, 360, 72, 400], ['L', 75, 520],
+], 40);
+// seams and details: [path, weight 1 = main / 0 = fine, start time of its draw]
+const HEAD_PARTS = [
+  [sample([['M', 160, -45], ['C', 180, -72, 230, -74, 252, -48], ['C', 232, -26, 185, -24, 160, -45]]), 1, 2.9],          // eye almond
+  [sample([['M', 120, -112], ['C', 180, -127, 250, -117, 292, -96]]), 1, 3.6],                                              // brow plate
+  [sample([['M', 120, -112], ['C', 40, -106, -20, -80, -42, -38]]), 0, 4.1],                                                // temple seam
+  [sample([['M', 150, 6], ['C', 200, 0, 268, 30, 300, 72]]), 1, 4.5],                                                       // cheek plate
+  [sample([['M', -30, 122], ['C', 40, 202, 140, 250, 252, 262]]), 1, 4.9],                                                  // jaw plate
+  [sample([['M', 284, 132], ['C', 300, 137, 315, 138, 328, 135]]), 0, 5.2],                                                 // lips seam
+  [sample([['M', -240, -282], ['C', -100, -364, 60, -384, 182, -332]]), 0, 5.4],                                            // crown panel
+  [sample([['M', -150, -190], ['C', -60, -250, 60, -250, 160, -200]]), 0, 5.8],                                             // crown panel 2
+  [sample([['M', -10, 302], ['C', 0, 380, -20, 450, -30, 520]]), 0, 6.1],                                                   // neck cables
+  [sample([['M', -62, 288], ['C', -55, 370, -75, 450, -85, 520]]), 0, 6.25],
+  [sample([['M', -114, 262], ['C', -108, 360, -128, 450, -138, 520]]), 0, 6.4],
+  [sample([['M', 30, 318], ['C', 36, 390, 30, 450, 26, 520]]), 0, 6.55],
+];
+const VENTS = [0, 1, 2, 3, 4].map((i) => sample([['M', -262 + i * 4, -150 + i * 26], ['L', -222 + i * 4, -156 + i * 26]]));
+const RIVETS = [[110, -108], [-36, -44], [292, -96], [150, 6], [-30, 122], [252, 262], [-240, -282], [182, -332]];
+const EAR = [-98, 22];
+const CIRCUITS = [
+  [[-205, -300], [-150, -300], [-125, -325], [-40, -325], [-20, -340]],
+  [[-170, -268], [-95, -268], [-70, -292], [40, -292], [62, -310]],
+  [[-215, -150], [-130, -150], [-104, -124], [-10, -124]],
+  [[-240, -30], [-205, -30], [-185, -55], [-160, -55]],
+].map((pts) => sample(pts.map((p, i) => [i ? 'L' : 'M', p[0], p[1]])));
+const HEAD_CENTER = [20, -10];
+
+// ---------- the logo mark (assets/logo-mark.svg, 512 units) ----------
+// World placement: the mark's red apex node sits exactly on the android's pupil.
+const MK = (2 * PUPIL) / 32;                     // head units per mark unit
+const mk = (x, y) => [EYE[0] + (x - 256) * MK, EYE[1] + (y - 112) * MK];
+const MARK_CENTER = mk(256, 256);
+
+// ---------- camera ----------
+// A shot: world point P, zoom z (px per head unit), screen anchor S.
+function shot(P, z, S) { return { P, z, S }; }
+const headZ = TALL ? 0.5 * H / 920 : 0.62 * H / 920;
+const headS = [0.5 * W, (TALL ? 0.37 : 0.38) * H];
+const SH = {
+  open: shot(EYE, headZ * 2.1, [0.5 * W, 0.42 * H]),
+  head: shot(HEAD_CENTER, headZ, headS),
+  headFar: shot(HEAD_CENTER, headZ * 0.9, headS),
+  iris: shot(EYE, (TALL ? 0.4 * W : 0.27 * H) / IRIS, [0.5 * W, (TALL ? 0.37 : 0.37) * H]),
+  market: shot(EYE, 0.5 * H / MU, [0.5 * W, 0.5 * H]),
+  logo: shot(MARK_CENTER, (TALL ? 0.46 * W : 0.34 * H) / (512 * MK), [TALL ? 0.5 * W : 0.5 * W - 0.509 * H, (TALL ? 0.34 : 0.43) * H]),
+};
+SH.iris2 = shot(EYE, SH.iris.z * 1.13, SH.iris.S);
+SH.market2 = shot(EYE, SH.market.z * 1.05, SH.market.S);
+// [start, end, from, to]; held between moves
+const MOVES = [
+  [0.0, 2.4, SH.open, SH.open],
+  [2.4, 9.6, SH.open, SH.head],
+  [10.4, 13.0, SH.head, SH.iris],
+  [13.0, 19.0, SH.iris, SH.iris2],
+  [19.0, 21.4, SH.iris2, SH.market],
+  [21.4, 33.0, SH.market, SH.market2],
+  [33.0, 34.9, SH.market2, SH.iris],
+  [37.4, 38.8, SH.iris, SH.headFar],
+  [38.8, 41.4, SH.headFar, SH.logo],
+];
+function camera(t) {
+  let m = MOVES[0];
+  for (const mv of MOVES) if (t >= mv[0]) m = mv;
+  const [a, b, c0, c1] = m;
+  const s = seg(t, a, b);
+  const z = Math.exp(lerp(Math.log(c0.z), Math.log(c1.z), s));
+  // keep the point we're diving into (or pulling out from) on a straight screen path
+  if (c1.z >= c0.z) {
+    const from = [(c1.P[0] - c0.P[0]) * c0.z + c0.S[0], (c1.P[1] - c0.P[1]) * c0.z + c0.S[1]];
+    return { z, P: c1.P, S: [lerp(from[0], c1.S[0], s), lerp(from[1], c1.S[1], s)] };
+  }
+  const to = [(c0.P[0] - c1.P[0]) * c1.z + c1.S[0], (c0.P[1] - c1.P[1]) * c1.z + c1.S[1]];
+  return { z, P: c0.P, S: [lerp(c0.S[0], to[0], s), lerp(c0.S[1], to[1], s)] };
+}
+let CAM;
+const toScreen = (x, y) => [(x - CAM.P[0]) * CAM.z + CAM.S[0], (y - CAM.P[1]) * CAM.z + CAM.S[1]];
+// set a transform where 1 unit = k head units, origin at world point O
+function frame(O, k = 1) {
+  const [sx, sy] = toScreen(O[0], O[1]);
+  ctx.setTransform(CAM.z * k, 0, 0, CAM.z * k, sx, sy);
+  return CAM.z * k;  // px per local unit
+}
+function glowStroke(px, color, w, a = 1, glow = 0.16) {
+  ctx.strokeStyle = rgba(color, a * glow); ctx.lineWidth = (w * 4) / px; ctx.stroke();
+  ctx.strokeStyle = rgba(color, a); ctx.lineWidth = w / px; ctx.stroke();
+}
+
+// ---------- head ----------
+function drawHead(t, gather) {
+  // gather: 0..1, the head folds into its own eye (it becomes the logo)
+  if (gather >= 1) return;
+  const px0 = CAM.z;
+  if (px0 > 160) return;                        // far inside the eye: the head is off screen
+  const k = lerp(1, (512 * MK) / 990, ss(gather));   // shrinks to the logo mark's size, around its eye
+  const [ex, ey] = toScreen(EYE[0], EYE[1]);
+  ctx.setTransform(CAM.z * k, 0, 0, CAM.z * k, ex, ey);
+  ctx.translate(-EYE[0], -EYE[1]);
+  const px = CAM.z * k;
+  const fade = 1 - seg(gather, 0.55, 0.97);
+
+  // metal body: fill after the outline has drawn itself
+  const fillA = seg(t, 6.6, 9.0) * fade;
+  if (fillA > 0) {
+    ctx.beginPath(); tracePartial(SIL, 1); ctx.lineTo(-170, 520); ctx.closePath();
+    const g = ctx.createLinearGradient(-300, -450, 300, 450);
+    g.addColorStop(0, '#15181e'); g.addColorStop(0.55, '#0c0e12'); g.addColorStop(1, '#07080b');
+    ctx.fillStyle = g; ctx.globalAlpha = fillA; ctx.fill();
+    // a slow specular sweep across the plates
+    const sw = lin(t, 7.6, 10.2);
+    if (sw > 0 && sw < 1) {
+      ctx.save(); ctx.clip();
+      const x0 = lerp(-520, 520, sw);
+      const sg = ctx.createLinearGradient(x0 - 120, -400, x0 + 120, 400);
+      sg.addColorStop(0, 'rgba(217,221,227,0)'); sg.addColorStop(0.5, 'rgba(217,221,227,0.07)'); sg.addColorStop(1, 'rgba(217,221,227,0)');
+      ctx.fillStyle = sg; ctx.fillRect(-400, -500, 800, 1100); ctx.restore();
+    }
+    // the neck fades into the dark
+    const ng = ctx.createLinearGradient(0, 380, 0, 520);
+    ng.addColorStop(0, 'rgba(7,8,11,0)'); ng.addColorStop(1, 'rgba(7,8,11,1)');
+    ctx.globalAlpha = 1;
+  }
+  ctx.globalAlpha = fade;
+  // silhouette
+  ctx.beginPath();
+  if (tracePartial(SIL, seg(t, 3.2, 7.4))) glowStroke(px, STEEL, 1.6);
+  for (const [p, main, start] of HEAD_PARTS) {
+    ctx.beginPath();
+    if (tracePartial(p, seg(t, start, start + 1.4))) glowStroke(px, main ? STEEL : GREY, main ? 1.3 : 1.0, main ? 0.95 : 0.9, main ? 0.14 : 0.08);
+  }
+  VENTS.forEach((p, i) => { ctx.beginPath(); if (tracePartial(p, seg(t, 6.0 + i * 0.12, 6.5 + i * 0.12))) glowStroke(px, GREY, 1.2); });
+  // ear: a mechanical disc
+  const ea = seg(t, 5.0, 6.4);
+  if (ea > 0) {
+    [70, 52, 34, 14].forEach((r, i) => {
+      ctx.beginPath(); ctx.arc(EAR[0], EAR[1], r, -Math.PI / 2, -Math.PI / 2 + Math.PI * 2 * seg(t, 5.0 + i * 0.15, 6.2 + i * 0.15));
+      glowStroke(px, i === 0 ? STEEL : GREY, i === 0 ? 1.3 : 1.0);
+    });
+    for (let i = 0; i < 24; i++) {
+      const a = (i / 24) * Math.PI * 2 + t * 0.15;
+      ctx.beginPath(); ctx.moveTo(EAR[0] + Math.cos(a) * 56, EAR[1] + Math.sin(a) * 56);
+      ctx.lineTo(EAR[0] + Math.cos(a) * (56 + 10 * ea), EAR[1] + Math.sin(a) * (56 + 10 * ea));
+      glowStroke(px, DARK, 1.2, ea, 0);
+    }
+  }
+  // circuit traces with travelling pulses
+  CIRCUITS.forEach((p, i) => {
+    const col = i % 2 ? ARB : BASE_T, f = seg(t, 6.3 + i * 0.25, 7.5 + i * 0.25);
+    ctx.beginPath(); if (tracePartial(p, f)) glowStroke(px, col, 1.2, 0.55, 0.25);
+    if (f >= 1) {
+      const end = p.pts[p.pts.length - 1];
+      ctx.beginPath(); ctx.arc(end[0], end[1], 4, 0, Math.PI * 2); ctx.fillStyle = rgba(col, 0.8); ctx.fill();
+      const q = pointAt(p, ((t - 7.5 + i * 0.37) * 0.6) % 1);
+      ctx.beginPath(); ctx.arc(q[0], q[1], 3.2, 0, Math.PI * 2); ctx.fillStyle = rgba(LIGHT, 0.85); ctx.fill();
+    }
+  });
+  // rivets
+  RIVETS.forEach(([x, y], i) => {
+    const a = back(lin(t, 6.8 + i * 0.08, 7.3 + i * 0.08));
+    if (a <= 0) return;
+    ctx.beginPath(); ctx.arc(x, y, 3.2 * a, 0, Math.PI * 2); ctx.fillStyle = rgba(GREY, 0.9); ctx.fill();
+  });
+  ctx.globalAlpha = 1;
+}
+
+// orbit ring around the head (the watcher's scan)
+function drawOrbit(t, gather) {
+  const a = seg(t, 5.6, 8.0) * (1 - seg(gather, 0, 0.6));
+  if (a <= 0 || CAM.z > 40) return;
+  const px = frame(HEAD_CENTER);
+  ctx.globalAlpha = a;
+  const R = 610;
+  ctx.beginPath(); ctx.arc(0, 0, R, -Math.PI / 2, -Math.PI / 2 + Math.PI * 2 * seg(t, 5.6, 8.6)); glowStroke(px, DARK, 1.0, 1, 0);
+  const rot = t * 0.05;
+  for (let i = 0; i < 120; i++) {
+    const ang = rot + (i / 120) * Math.PI * 2, l = i % 10 === 0 ? 18 : 8;
+    ctx.beginPath(); ctx.moveTo(Math.cos(ang) * R, Math.sin(ang) * R); ctx.lineTo(Math.cos(ang) * (R - l), Math.sin(ang) * (R - l));
+    glowStroke(px, i % 10 === 0 ? GREY : DARK, 1.0, 1, 0);
+  }
+  // scanning arc
+  const sa = -Math.PI / 2 + t * 0.9;
+  ctx.beginPath(); ctx.arc(0, 0, R + 14, sa, sa + 0.5); glowStroke(px, STEEL, 1.3, 0.8, 0.25);
+  ctx.globalAlpha = 1;
+}
+
+// ---------- iris: a watch movement inside the eye (1 unit = iris radius) ----------
+function gearPath(r, teeth, depth) {
+  ctx.beginPath();
+  const n = teeth * 4;
+  for (let i = 0; i <= n; i++) {
+    const a = (i / n) * Math.PI * 2, ph = i % 4;
+    const rr = ph === 1 || ph === 2 ? r : r - depth;
+    const off = ph === 1 ? -0.12 : ph === 2 ? 0.12 : 0;
+    const aa = a + off * (Math.PI * 2 / teeth) * 0.25;
+    if (i === 0) ctx.moveTo(Math.cos(aa) * rr, Math.sin(aa) * rr); else ctx.lineTo(Math.cos(aa) * rr, Math.sin(aa) * rr);
+  }
+  ctx.closePath();
+}
+function drawGear(px, x, y, r, teeth, ang, alpha, grow) {
+  ctx.save(); ctx.translate(x, y); ctx.rotate(ang); ctx.scale(grow, grow);
+  gearPath(r, teeth, r * 0.12);
+  const g = ctx.createRadialGradient(-r * 0.3, -r * 0.3, r * 0.05, 0, 0, r);
+  g.addColorStop(0, '#1c2027'); g.addColorStop(1, '#0b0d11');
+  ctx.globalAlpha = alpha; ctx.fillStyle = g; ctx.fill();
+  glowStroke(px, STEEL, 1.1, 0.85, 0.1);
+  // spokes and rim
+  ctx.beginPath(); ctx.arc(0, 0, r * 0.72, 0, Math.PI * 2); glowStroke(px, GREY, 1.0, 0.9, 0);
+  for (let i = 0; i < 5; i++) {
+    const a = (i / 5) * Math.PI * 2;
+    ctx.beginPath(); ctx.moveTo(Math.cos(a) * r * 0.22, Math.sin(a) * r * 0.22); ctx.lineTo(Math.cos(a) * r * 0.72, Math.sin(a) * r * 0.72);
+    glowStroke(px, GREY, 1.6, 0.9, 0);
+  }
+  ctx.beginPath(); ctx.arc(0, 0, r * 0.22, 0, Math.PI * 2); glowStroke(px, STEEL, 1.1, 0.9, 0);
+  // engraved highlight
+  ctx.beginPath(); ctx.arc(0, 0, r * 0.86, -2.6 - ang, -1.6 - ang); glowStroke(px, LIGHT, 1.0, 0.35, 0);
+  ctx.restore();
+  ctx.globalAlpha = 1;
+}
+const BORROWERS = 240, LIQ_I = 205;
+function drawIris(t) {
+  const px = frame(EYE, IRIS);
+  const R = px;                                        // iris radius on screen
+  if (R > 9000) return;
+  const appear = seg(t, 1.9, 3.2);
+  // dial
+  ctx.beginPath(); ctx.arc(0, 0, 1, -Math.PI / 2, -Math.PI / 2 + Math.PI * 2 * appear); glowStroke(px, STEEL, 1.4, 1, 0.2);
+  ctx.beginPath(); ctx.arc(0, 0, 0.92, Math.PI / 2, Math.PI / 2 + Math.PI * 2 * seg(t, 2.2, 3.4)); glowStroke(px, GREY, 1.0, 1, 0);
+  // detail grows in as the iris gets big on screen
+  const d = ss((R - 60) / 260);
+  if (d > 0) {
+    for (let i = 0; i < 120; i++) {
+      const a = (i / 120) * Math.PI * 2 - t * 0.02, l = i % 10 === 0 ? 0.06 : 0.03;
+      ctx.beginPath(); ctx.moveTo(Math.cos(a) * 0.92, Math.sin(a) * 0.92); ctx.lineTo(Math.cos(a) * (0.92 + l * d), Math.sin(a) * (0.92 + l * d));
+      glowStroke(px, i % 10 === 0 ? GREY : DARK, 1.0, d, 0);
+    }
+    // gear train: a central wheel and three planets (teeth ratio keeps them meshed)
+    const w = 0.55;
+    drawGear(px, 0, 0, 0.34, 24, t * w * 0.5, d, lerp(0.7, 1, d));
+    [0, 1, 2].forEach((i) => {
+      const a = -Math.PI / 2 + i * (Math.PI * 2 / 3);
+      drawGear(px, Math.cos(a) * 0.58, Math.sin(a) * 0.58, 0.215, 14, -t * w * 0.5 * (24 / 14) + i, d, lerp(0.5, 1, d));
+    });
+    // route checks racing round the movement, in the two chains' colours
+    const rr = rng(7);
+    for (let i = 0; i < 14; i++) {
+      const rad = 0.42 + rr() * 0.07 + (i % 2) * 0.33, sp = 0.6 + rr() * 0.9, ph = rr() * 6.3;
+      const a = ph + (t - 12) * sp * (i % 3 === 0 ? -1 : 1);
+      ctx.beginPath(); ctx.arc(0, 0, rad, a, a + 0.35);
+      glowStroke(px, i % 2 ? ARB : BASE_T, 1.6, d * 0.85 * seg(t, 12.6, 13.6), 0.3);
+    }
+    // borrowers: a ring of dots; one slips (red), is caught, and comes home (green)
+    const br = seg(t, 33.2, 34.6) * 0.75 + 0.25;
+    for (let i = 0; i < BORROWERS; i++) {
+      if (i === LIQ_I && t > 35.0) continue;
+      const a = (i / BORROWERS) * Math.PI * 2 + t * 0.03;
+      ctx.beginPath(); ctx.arc(Math.cos(a) * 0.84, Math.sin(a) * 0.84, 0.0065, 0, Math.PI * 2);
+      ctx.fillStyle = rgba(GREY, d * br); ctx.fill();
+    }
+    if (t > 35.0) {
+      const a = (LIQ_I / BORROWERS) * Math.PI * 2 + t * 0.03;
+      const caught = seg(t, 36.3, 36.6), home = seg(t, 36.6, 37.5);
+      const beam = seg(t, 35.7, 36.3);
+      const bx = Math.cos(a) * 0.84, by = Math.sin(a) * 0.84;
+      if (beam > 0 && home < 1) {
+        ctx.beginPath(); ctx.moveTo(Math.cos(a) * 0.36, Math.sin(a) * 0.36); ctx.lineTo(Math.cos(a) * lerp(0.36, 0.84, beam), Math.sin(a) * lerp(0.36, 0.84, beam));
+        glowStroke(px, STEEL, 1.2, (1 - home) * 0.9, 0.25);
+      }
+      const r = lerp(0.84, 0.16, home);
+      const pr = 0.0065 + 0.006 * (1 + Math.sin((t - 35) * 9)) * (1 - caught) + 0.004 * caught;
+      const col = caught > 0.5 ? GREEN : RED;
+      const fadeIn = seg(t, 35.0, 35.4);
+      ctx.beginPath(); ctx.arc(Math.cos(a) * r, Math.sin(a) * r, pr, 0, Math.PI * 2);
+      ctx.fillStyle = rgba(col, fadeIn * (1 - seg(t, 37.3, 37.6))); ctx.fill();
+      ctx.beginPath(); ctx.arc(Math.cos(a) * r, Math.sin(a) * r, pr * 3.5, 0, Math.PI * 2);
+      ctx.fillStyle = rgba(col, 0.15 * fadeIn * (1 - seg(t, 37.3, 37.6))); ctx.fill();
+    }
+  }
+  // the pupil: the logo's red apex node, with its dark hole
+  drawApex(px, 0, 0, PUPIL / IRIS, t);
+}
+function drawApex(px, x, y, half, t) {
+  const on = seg(t, 0.3, 2.2);
+  const breathe = 0.85 + 0.15 * Math.sin(t * 2.2);
+  // as it grows past a small size it opens into a thin red frame (a doorway, not a red wall)
+  const rim = ss((half * px - 0.05 * H) / (0.14 * H));
+  const gr = ctx.createRadialGradient(x, y, 0, x, y, half * 4.5);
+  gr.addColorStop(0, rgba(RED, 0.26 * on * breathe * (1 - rim))); gr.addColorStop(1, rgba(RED, 0));
+  ctx.fillStyle = gr; ctx.fillRect(x - half * 4.5, y - half * 4.5, half * 9, half * 9);
+  ctx.fillStyle = rgba(RED, on * (1 - rim)); ctx.fillRect(x - half, y - half, half * 2, half * 2);
+  const h = half * (14 / 32);
+  if (rim > 0) {
+    ctx.beginPath(); ctx.rect(x - half, y - half, half * 2, half * 2); glowStroke(px, RED, 2.2, on * rim, 0.25);
+    ctx.beginPath(); ctx.rect(x - h, y - h, h * 2, h * 2); glowStroke(px, RED, 1.4, on * rim * 0.8, 0.2);
+  }
+  ctx.fillStyle = BG; ctx.fillRect(x - h, y - h, h * 2, h * 2);
+}
+
+// ---------- the market, inside the pupil (1 unit = half the screen height at full zoom) ----------
+const LAY = TALL
+  ? { apex: [0, -0.74], tx: 0.3, tw: 0.25, top: -0.12, bot: 0.3, pipe: 0.25, fs: 24, labL: [-0.52, -0.21, 'left'], labR: [0.52, -0.21, 'right'], gapY: 0.36, prof: [0, -0.9, 'center'] }
+  : { apex: [0, -0.74], tx: 0.8, tw: 0.44, top: -0.16, bot: 0.3, pipe: 0.255, fs: 26, labL: [-1.1, 0.0, 'right'], labR: [1.1, 0.0, 'left'], gapY: 0.0, prof: [0.16, -0.86, 'left'] };
+const LOOP = sample([
+  ['M', LAY.apex[0], LAY.apex[1]], ['L', -LAY.tx, LAY.top], ['L', -LAY.tx, LAY.pipe - 0.04], ['L', -LAY.tx + LAY.tw / 2, LAY.pipe],
+  ['L', LAY.tx - LAY.tw / 2, LAY.pipe], ['L', LAY.tx, LAY.pipe - 0.04], ['L', LAY.tx, LAY.top], ['L', LAY.apex[0], LAY.apex[1]],
+]);
+function tank(px, cx, level, color, t, drawP, label) {
+  const { tw, top, bot } = LAY, x0 = cx - tw / 2, x1 = cx + tw / 2, r = tw * 0.12;
+  // water
+  const fill = seg(t, 21.6, 23.0);
+  if (fill > 0) {
+    const lv = lerp(bot, level, fill);
+    ctx.beginPath(); ctx.moveTo(x0, lv);
+    for (let i = 0; i <= 40; i++) { const x = lerp(x0, x1, i / 40); ctx.lineTo(x, lv + Math.sin(i * 0.5 + t * 2.1 + cx * 3) * 0.004); }
+    ctx.lineTo(x1, bot - r); ctx.quadraticCurveTo(x1, bot, x1 - r, bot); ctx.lineTo(x0 + r, bot); ctx.quadraticCurveTo(x0, bot, x0, bot - r); ctx.closePath();
+    const g = ctx.createLinearGradient(0, lv, 0, bot);
+    g.addColorStop(0, rgba(color, 0.42)); g.addColorStop(1, rgba(color, 0.12));
+    ctx.fillStyle = g; ctx.fill();
+    ctx.beginPath();
+    for (let i = 0; i <= 40; i++) { const x = lerp(x0, x1, i / 40), y = lv + Math.sin(i * 0.5 + t * 2.1 + cx * 3) * 0.004; i ? ctx.lineTo(x, y) : ctx.moveTo(x, y); }
+    glowStroke(px, color, 1.6, 0.95, 0.3);
+  }
+  // glass
+  const glass = sample([['M', x0, top], ['L', x0, bot - r], ['C', x0, bot, x0, bot, x0 + r, bot], ['L', x1 - r, bot], ['C', x1, bot, x1, bot, x1, bot - r], ['L', x1, top]]);
+  ctx.beginPath(); if (tracePartial(glass, drawP)) glowStroke(px, STEEL, 1.4, 1, 0.15);
+  ctx.beginPath(); ctx.moveTo(x0 + tw * 0.12, top + 0.05); ctx.lineTo(x0 + tw * 0.12, lerp(top + 0.05, bot - 0.06, drawP)); glowStroke(px, LIGHT, 1.0, 0.25, 0);
+  ctx.beginPath(); ctx.moveTo(x0 - 0.02, top); ctx.lineTo(x0 - 0.02 + (tw + 0.04) * drawP, top); glowStroke(px, GREY, 1.0, 1, 0);
+}
+function marketText(x, y, text, align, color, alpha, size = LAY.fs, weight = 500) {
+  if (alpha <= 0) return;
+  const [sx, sy] = toScreen(EYE[0] + x * MU, EYE[1] + y * MU);
+  ctx.setTransform(1, 0, 0, 1, 0, 0);
+  ctx.font = `${weight} ${size}px ${MONO}`; ctx.textAlign = align; ctx.textBaseline = 'middle';
+  ctx.letterSpacing = '2px'; ctx.fillStyle = rgba(color, alpha); ctx.fillText(text, sx, sy);
+  ctx.letterSpacing = '0px';
+}
+function drawMarket(t) {
+  const holePx = HOLE * CAM.z;
+  const vis = ss((holePx - 0.25 * H) / (0.45 * H));
+  if (vis <= 0) return;
+  // clip to the hole in the pupil
+  frame(EYE, 1);
+  ctx.save(); ctx.beginPath(); ctx.rect(-HOLE, -HOLE, HOLE * 2, HOLE * 2); ctx.clip();
+  const px = frame(EYE, MU);
+  ctx.globalAlpha = vis;
+  const trade = seg(t, 26.2, 29.6);
+  const lvL = lerp(0.1, 0.045, trade), lvR = lerp(-0.01, 0.045, trade);   // cheap pool rises, dear pool falls
+  const drawP = seg(t, 20.8, 22.4);
+  tank(px, -LAY.tx, lvL, BASEB, t, drawP);
+  tank(px, LAY.tx, lvR, ARB, t, seg(t, 21.0, 22.6));
+  // gap guides and bracket
+  const gapA = seg(t, 22.6, 23.4) * (1 - seg(t, 29.2, 29.8));
+  if (gapA > 0) {
+    ctx.setLineDash([0.012, 0.012]);
+    ctx.beginPath(); ctx.moveTo(-LAY.tx + LAY.tw / 2, lvL); ctx.lineTo(0.04, lvL); ctx.moveTo(LAY.tx - LAY.tw / 2, lvR); ctx.lineTo(-0.04, lvR);
+    glowStroke(px, GREY, 1.0, gapA, 0);
+    ctx.setLineDash([]);
+    ctx.beginPath(); ctx.moveTo(0, lvR); ctx.lineTo(0, lvL); ctx.moveTo(-0.015, lvR); ctx.lineTo(0.015, lvR); ctx.moveTo(-0.015, lvL); ctx.lineTo(0.015, lvL);
+    glowStroke(px, STEEL, 1.2, gapA, 0.2);
+  }
+  // the loop, drawn like the logo: two solid legs, a dashed base, the red apex node
+  const legs = seg(t, 25.4, 26.4);
+  const [ax, ay] = LAY.apex;
+  if (legs > 0) {
+    for (const s of [-1, 1]) {
+      ctx.beginPath(); ctx.moveTo(ax, ay); ctx.lineTo(lerp(ax, s * LAY.tx, legs), lerp(ay, LAY.top, legs)); glowStroke(px, STEEL, 1.6, 1, 0.18);
+      // direction tick at the middle of each leg
+      const m = [lerp(ax, s * LAY.tx, 0.5), lerp(ay, LAY.top, 0.5)], dir = Math.atan2(LAY.top - ay, s * LAY.tx - ax) + (s > 0 ? Math.PI : 0);
+      const tk = back(lin(t, 26.0, 26.5)) * 0.02;
+      if (tk > 0) {
+        ctx.beginPath(); ctx.moveTo(m[0] + Math.cos(dir) * tk * 1.3, m[1] + Math.sin(dir) * tk * 1.3);
+        ctx.lineTo(m[0] + Math.cos(dir + 2.4) * tk, m[1] + Math.sin(dir + 2.4) * tk); ctx.lineTo(m[0] + Math.cos(dir - 2.4) * tk, m[1] + Math.sin(dir - 2.4) * tk);
+        ctx.closePath(); ctx.fillStyle = rgba(STEEL, 0.95); ctx.fill();
+      }
+    }
+    const x0 = -LAY.tx + LAY.tw / 2, x1 = LAY.tx - LAY.tw / 2;
+    ctx.setLineDash([0.024, 0.02]);
+    ctx.beginPath(); ctx.moveTo(x0, LAY.pipe); ctx.lineTo(lerp(x0, x1, legs), LAY.pipe); glowStroke(px, GREY, 2.0, 1, 0);
+    ctx.setLineDash([]);
+  }
+  const ap = back(lin(t, 24.9, 25.5));
+  if (ap > 0) { ctx.save(); ctx.translate(ax, ay); ctx.scale(ap, ap); drawApex(px, 0, 0, 0.035, 99); ctx.restore(); }
+  // the trade: a packet of value runs the loop, levels meet
+  const run = lin(t, 26.2, 29.6);
+  if (run > 0 && run < 1) {
+    for (let i = 0; i < 18; i++) {
+      const f = clamp(run * 1.25 - i * 0.012);
+      if (f <= 0 || f >= 1) continue;
+      const [x, y] = pointAt(LOOP, f);
+      ctx.beginPath(); ctx.arc(x, y, 0.009 * (1 - i / 22), 0, Math.PI * 2); ctx.fillStyle = rgba(LIGHT, 0.95 - i * 0.045); ctx.fill();
+    }
+  }
+  // what's left: green dust lifts off the apex and gathers
+  const dust = lin(t, 29.6, 31.4);
+  if (dust > 0) {
+    const r = rng(11);
+    const tgt = [LAY.prof[0] + (LAY.prof[2] === 'left' ? -0.05 : 0), LAY.prof[1] + (TALL ? 0.06 : 0.0)];
+    for (let i = 0; i < 40; i++) {
+      const d0 = clamp(dust * 1.4 - r() * 0.4), ang = r() * 6.28, sp = 0.05 + r() * 0.08;
+      const x = lerp(ax + Math.cos(ang) * sp * Math.sin(d0 * Math.PI), tgt[0], ss(d0)), y = lerp(ay + Math.sin(ang) * sp * Math.sin(d0 * Math.PI), tgt[1], ss(d0));
+      ctx.beginPath(); ctx.arc(x, y, 0.0045, 0, Math.PI * 2); ctx.fillStyle = rgba(GREEN, 0.9 * (1 - seg(t, 31.0, 31.6))); ctx.fill();
+    }
+  }
+  ctx.restore();
+  ctx.globalAlpha = 1;
+  // labels beside the shapes (never over them)
+  const la = vis * seg(t, 22.4, 23.2);
+  const [lx, ly, lal] = LAY.labL, [rx, ry, ral] = LAY.labR;
+  marketText(lx, ly - 0.045, 'POOL A', lal, GREY, la, LAY.fs * 0.8);
+  marketText(lx, ly + 0.02, 'ETH ' + lerp(1452.1, 1455.15, trade).toFixed(2), lal, BASE_T, la);
+  marketText(rx, ry - 0.045, 'POOL B', ral, GREY, la, LAY.fs * 0.8);
+  marketText(rx, ry + 0.02, 'ETH ' + lerp(1458.2, 1455.15, trade).toFixed(2), ral, ARB, la);
+  const gy = TALL ? LAY.gapY : Math.max(lvL, lvR) + 0.07;
+  const gap = lerp(0.42, 0, trade);
+  marketText(0, gy, `GAP ${gap.toFixed(2)}%`, 'center', trade > 0.98 ? GREY : STEEL, vis * seg(t, 22.8, 23.6) * (1 - seg(t, 30.0, 30.6)), LAY.fs * 0.85);
+  marketText(LAY.prof[0], LAY.prof[1], '+ $4.12 → OWNER', LAY.prof[2], GREEN, vis * seg(t, 30.6, 31.3), LAY.fs);
+}
+
+// ---------- the logo mark, part by part ----------
+function drawMark(t) {
+  const st = 39.3;                       // logo build starts as the head folds in
+  const P = (i, d = 0.55) => seg(t, st + i * 0.24, st + i * 0.24 + d);
+  if (t < st) return;
+  const px = frame(mk(0, 0), MK);
+  // plate, grid
+  const plate = P(3.0, 1.2);
+  ctx.globalAlpha = plate;
+  ctx.beginPath(); ctx.moveTo(40, 0); ctx.lineTo(512, 0); ctx.lineTo(512, 472); ctx.lineTo(472, 512); ctx.lineTo(0, 512); ctx.lineTo(0, 40); ctx.closePath();
+  ctx.fillStyle = '#07080b'; ctx.fill();
+  ctx.save(); ctx.clip();
+  ctx.strokeStyle = 'rgba(255,255,255,0.045)'; ctx.lineWidth = 1;
+  ctx.beginPath(); for (let i = 0; i <= 16; i++) { ctx.moveTo(i * 32, 0); ctx.lineTo(i * 32, 512); ctx.moveTo(0, i * 32); ctx.lineTo(512, i * 32); } ctx.stroke();
+  ctx.restore();
+  ctx.globalAlpha = 1;
+  // brackets (four)
+  ctx.strokeStyle = '#3a3f48'; ctx.lineWidth = 4; ctx.lineCap = 'butt';
+  const br = [[[64, 104], [64, 64], [104, 64]], [[408, 64], [448, 64], [448, 104]], [[448, 408], [448, 448], [408, 448]], [[104, 448], [64, 448], [64, 408]]];
+  br.forEach((b, i) => {
+    const p = P(4.6 + i * 0.4, 0.5); if (p <= 0) return;
+    ctx.beginPath(); ctx.moveTo(b[1][0] + (b[0][0] - b[1][0]) * p, b[1][1] + (b[0][1] - b[1][1]) * p); ctx.lineTo(b[1][0], b[1][1]);
+    ctx.lineTo(b[1][0] + (b[2][0] - b[1][0]) * p, b[1][1] + (b[2][1] - b[1][1]) * p); ctx.stroke();
+  });
+  // legs from the apex
+  ctx.lineCap = 'square'; ctx.lineWidth = 6; ctx.strokeStyle = '#d9dde3';
+  [[124, 388], [388, 388]].forEach(([x, y], i) => {
+    const p = P(0.1 + i * 0.35, 0.8); if (p <= 0) return;
+    ctx.beginPath(); ctx.moveTo(256, 112); ctx.lineTo(lerp(256, x, p), lerp(112, y, p)); ctx.stroke();
+  });
+  // dashed base
+  const bp = P(1.3, 0.7);
+  if (bp > 0) { ctx.save(); ctx.strokeStyle = '#6b717c'; ctx.setLineDash([14, 12]); ctx.beginPath(); ctx.moveTo(124, 388); ctx.lineTo(lerp(124, 388, bp), 388); ctx.stroke(); ctx.restore(); }
+  // direction ticks
+  const ticks = [[[203.2, 222.4], [202.8, 248.7], [183, 239.3], '#d9dde3'], [[320.8, 247.6], [320.4, 221.3], [300.6, 230.7], '#d9dde3'], [[268, 388], [286, 377], [286, 399], '#6b717c']];
+  ticks.forEach(([a, b, c, col], i) => {
+    const p = back(lin(t, st + (2.1 + i * 0.35) * 0.24, st + (2.1 + i * 0.35) * 0.24 + 0.35)); if (p <= 0) return;
+    const cx = (a[0] + b[0] + c[0]) / 3, cy = (a[1] + b[1] + c[1]) / 3;
+    ctx.save(); ctx.translate(cx, cy); ctx.scale(p, p); ctx.translate(-cx, -cy);
+    ctx.beginPath(); ctx.moveTo(...a); ctx.lineTo(...b); ctx.lineTo(...c); ctx.closePath(); ctx.fillStyle = col; ctx.fill(); ctx.restore();
+  });
+  // crossbar: the two chains, growing out from the centre
+  const cb1 = P(3.2, 0.6), cb2 = P(3.6, 0.6);
+  if (cb1 > 0) { ctx.fillStyle = '#0052ff'; ctx.fillRect(254 - 82 * cb1, 272, 82 * cb1, 16); }
+  if (cb2 > 0) { ctx.fillStyle = '#28a0f0'; ctx.fillRect(258, 272, 82 * cb2, 16); }
+  // nodes
+  [[110, 374], [374, 374]].forEach(([x, y], i) => {
+    const p = back(lin(t, st + (4.0 + i * 0.4) * 0.24, st + (4.0 + i * 0.4) * 0.24 + 0.4)); if (p <= 0) return;
+    ctx.save(); ctx.translate(x + 14, y + 14); ctx.scale(p, p);
+    ctx.fillStyle = '#07080b'; ctx.fillRect(-14, -14, 28, 28); ctx.strokeStyle = '#d9dde3'; ctx.lineWidth = 5; ctx.strokeRect(-14, -14, 28, 28); ctx.restore();
+  });
+  // apex node (already on screen: it was the pupil)
+  ctx.fillStyle = '#ff2a3d'; ctx.fillRect(240, 96, 32, 32); ctx.fillStyle = '#07080b'; ctx.fillRect(249, 105, 14, 14);
+  // scanlines over the plate
+  ctx.globalAlpha = plate;
+  ctx.save(); ctx.beginPath(); ctx.moveTo(40, 0); ctx.lineTo(512, 0); ctx.lineTo(512, 472); ctx.lineTo(472, 512); ctx.lineTo(0, 512); ctx.lineTo(0, 40); ctx.closePath(); ctx.clip();
+  ctx.fillStyle = 'rgba(0,0,0,0.22)'; for (let y = 0; y < 512; y += 4) ctx.fillRect(0, y, 512, 1);
+  ctx.restore(); ctx.globalAlpha = 1;
+}
+// wordmark and subline, laid out against the mark's screen size (assets/logo.svg proportions on wide)
+function drawWordmark(t) {
+  const st = 42.5;
+  if (t < st) return;
+  const [mx0, my0] = toScreen(...mk(0, 0)), [mx1, my1] = toScreen(...mk(512, 512));
+  const m = (mx1 - mx0) / 304;                 // px per logo.svg unit (the mark is 304 there)
+  ctx.setTransform(1, 0, 0, 1, 0, 0);
+  const letters = 'ARBITRON';
+  const reveal = lin(t, st, st + 1.3) * 8;
+  let x0, y0, size, spacing, align;
+  if (!TALL) { x0 = mx0 + (406 - 48) * m; y0 = my0 + (236 - 48) * m; size = 118 * m; spacing = 30 * m; }
+  else { size = 0.098 * W; spacing = size * 30 / 118; const wdt = letters.length * (size * 0.6 + spacing) - spacing; x0 = W / 2 - wdt / 2; y0 = my1 + size * 1.35; }
+  ctx.font = `800 ${size}px ${MONO}`; ctx.textAlign = 'left'; ctx.textBaseline = 'alphabetic';
+  ctx.letterSpacing = `${spacing}px`;
+  const shown = letters.slice(0, Math.floor(reveal));
+  const part = reveal - Math.floor(reveal);
+  const drawSet = (txt, a) => {
+    ctx.fillStyle = rgba('#ff2a3d', 0.7 * a); ctx.fillText(txt, x0 - 2.5 * (size / 118), y0);
+    ctx.fillStyle = rgba('#28a0f0', 0.7 * a); ctx.fillText(txt, x0 + 2.5 * (size / 118), y0);
+    ctx.fillStyle = rgba('#e6e9ee', a); ctx.fillText(txt, x0, y0);
+  };
+  drawSet(shown, 1);
+  if (shown.length < 8) {
+    // the next letter fades in at its own position
+    const adv = ctx.measureText(shown).width;
+    const nx = x0 + adv + (shown.length ? 0 : 0);
+    ctx.save(); ctx.translate(nx - x0, 0); drawSet(letters[shown.length], part); ctx.restore();
+  }
+  ctx.letterSpacing = '0px';
+  // subline
+  const sa = seg(t, st + 1.2, st + 1.9);
+  if (sa > 0) {
+    const s2 = TALL ? 0.026 * W : 22 * m;
+    ctx.font = `500 ${s2}px ${MONO}`; ctx.letterSpacing = `${TALL ? 2 : 2 * m}px`;
+    const parts = [['// ATOMIC_ARB · LIQUIDATE :: ', '#6b717c'], ['BASE.8453', '#3d7bff'], [' · ', '#6b717c'], ['ARB.42161', '#28a0f0']];
+    if (!TALL) {
+      let x = mx0 + (410 - 48) * m; const y = my0 + (292 - 48) * m;
+      for (const [s, c] of parts) { ctx.fillStyle = rgba(c, sa); ctx.fillText(s, x, y); x += ctx.measureText(s).width; }
+      // small details from the lockup
+      ctx.fillStyle = rgba('#ff2a3d', sa); ctx.fillRect(mx0 + (410 - 48) * m, my0 + (120 - 48) * m, 14 * m, 4 * m);
+      ctx.font = `500 ${14 * m}px ${MONO}`; ctx.letterSpacing = `${3 * m}px`; ctx.fillStyle = rgba('#3a3f48', sa);
+      ctx.fillText('SYS.ONLINE  0x00 FLOAT  MINPROFIT>0', mx0 + (434 - 48) * m, my0 + (126 - 48) * m);
+      const blink = Math.floor((t - st) * 1.6) % 2 === 0 ? 1 : 0.15;
+      ctx.fillStyle = rgba('#ff2a3d', sa * blink); ctx.fillRect(mx0 + (1250 - 48) * m, my0 + (274 - 48) * m, 12 * m, 22 * m);
+    } else {
+      ctx.textAlign = 'center';
+      const y = y0 + s2 * 2.4;
+      ctx.fillStyle = rgba('#6b717c', sa); ctx.fillText('// ATOMIC_ARB · LIQUIDATE', W / 2, y);
+      const l2 = [['BASE.8453', '#3d7bff'], [' · ', '#6b717c'], ['ARB.42161', '#28a0f0']];
+      ctx.textAlign = 'left';
+      const tw2 = l2.reduce((s, [p]) => s + ctx.measureText(p).width, 0);
+      let x = W / 2 - tw2 / 2;
+      for (const [s, c] of l2) { ctx.fillStyle = rgba(c, sa); ctx.fillText(s, x, y + s2 * 1.6); x += ctx.measureText(s).width; }
+    }
+    ctx.letterSpacing = '0px'; ctx.textAlign = 'left';
+  }
+}
+
+// ---------- HUD readouts beside the head (real numbers, dry run 11 Dec 2026) ----------
+function drawHud(t) {
+  const a = seg(t, 7.0, 8.0) * (1 - seg(t, 10.4, 11.0));
+  if (a <= 0) return;
+  ctx.setTransform(1, 0, 0, 1, 0, 0);
+  const rows = [['BLOCK', '69,016,760'], ['HEAD AGE', '0.14 S'], ['POOLS', '112'], ['ROUTES', '6,210'], ['CHAINS', 'BASE · ARB'], ['MODE', 'WATCHING']];
+  const fs = TALL ? 22 : 20;
+  ctx.font = `500 ${fs}px ${MONO}`; ctx.letterSpacing = '3px'; ctx.textBaseline = 'middle';
+  rows.forEach(([k, v], i) => {
+    const ra = a * seg(t, 7.0 + i * 0.12, 7.5 + i * 0.12);
+    let x, y, al;
+    if (TALL) { const col = i % 2, row = Math.floor(i / 2); x = col ? 0.88 * W : 0.12 * W; y = 0.07 * H + row * fs * 2.9; al = col ? 'right' : 'left'; }
+    else { const col = i < 3 ? 0 : 1; x = col ? 0.9 * W : 0.1 * W; y = 0.2 * H + (i % 3) * fs * 3.2; al = col ? 'right' : 'left'; }
+    ctx.textAlign = al;
+    ctx.fillStyle = rgba(GREY, ra); ctx.fillText(k, x, y);
+    ctx.fillStyle = rgba(STEEL, ra); ctx.fillText(v, x, y + fs * 1.25);
+  });
+  ctx.letterSpacing = '0px';
+}
+
+// ---------- captions: one sentence at a time, low and centred ----------
+const CAPS = [
+  [1.8, 5.8, 'BASE · ARBITRUM', 'Every block, prices drift apart.', 'For a moment, one token has two prices.'],
+  [6.2, 10.2, 'MEET ARBITRON', 'An android that never blinks.', '112 pools on two chains, read on every block.'],
+  [13.3, 18.6, 'THE ENGINE · 11 DEC 2026', '6,210 trade routes, re-checked every block.', 'It runs 0.14 seconds behind the newest block.'],
+  [21.8, 25.5, 'THE GAP · ILLUSTRATION', 'Two pools. One token. Two prices.', 'The space between them is the opportunity.'],
+  [25.9, 29.5, 'THE TRADE', 'Borrow, buy low, sell high, repay.', 'One transaction, on a flash loan. Nothing waits in the contract.'],
+  [29.9, 32.9, 'THE RESULT · ILLUSTRATION', 'What is left goes straight to the owner.', 'Only if it wins the race. Faster bots take many gaps.'],
+  [33.7, 37.8, 'THE SENTRY · 11 DEC 2026', 'It also watches 32,020 Aave borrowers.', 'When a loan slips, it can liquidate it.'],
+];
+function wrap(text, maxW) {
+  const words = text.split(' '), lines = []; let cur = '';
+  for (const w of words) { const n = cur ? cur + ' ' + w : w; if (ctx.measureText(n).width > maxW && cur) { lines.push(cur); cur = w; } else cur = n; }
+  if (cur) lines.push(cur);
+  return lines;
+}
+function caption(t, a, b, label, line, sub, opts = {}) {
+  const al = seg(t, a, a + 0.5) * (1 - seg(t, b - 0.5, b));
+  if (al <= 0) return;
+  ctx.setTransform(1, 0, 0, 1, 0, 0);
+  ctx.textAlign = 'center'; ctx.textBaseline = 'alphabetic';
+  const maxW = TALL ? 0.8 * W : 0.72 * W;
+  const big = opts.big ? 1.35 : 1;
+  const ls = (TALL ? 46 : 50) * big, ss2 = TALL ? 30 : 27, lb = TALL ? 24 : 20;
+  ctx.font = `500 ${ls}px ${DISP}`; ctx.letterSpacing = '-0.5px';
+  const lines = line.split('\n').flatMap((l) => wrap(l, maxW));
+  ctx.font = `400 ${ss2}px ${INTER}`; ctx.letterSpacing = '0px';
+  const subs = sub ? wrap(sub, maxW) : [];
+  let y = TALL ? 0.735 * H : (opts.big ? 0.76 : 0.765) * H;
+  const rise = (1 - seg(t, a, a + 0.6)) * 8;
+  if (label) {
+    ctx.font = `500 ${lb}px ${MONO}`; ctx.letterSpacing = `${lb * 0.32}px`;
+    ctx.fillStyle = rgba(CAP, al); ctx.fillText(label, W / 2 + lb * 0.16, y + rise);
+    y += lb * 2.4;
+  } else y += lb * 1.2;
+  ctx.font = `500 ${ls}px ${DISP}`; ctx.letterSpacing = '-0.5px';
+  for (const l of lines) { ctx.fillStyle = rgba('#F4F4F0', al); ctx.fillText(l, W / 2, y + rise); y += ls * 1.18; }
+  y += ss2 * 0.25;
+  ctx.font = `400 ${ss2}px ${INTER}`; ctx.letterSpacing = '0px';
+  for (const l of subs) { ctx.fillStyle = rgba(CAP, al); ctx.fillText(l, W / 2, y + rise); y += ss2 * 1.35; }
+}
+function endCard(t) {
+  caption(t, 41.4, 44.6, '', TALL ? 'It doesn’t predict.\nIt waits for the gap.' : 'It doesn’t predict. It waits for the gap.', '', { big: true });
+  const a = seg(t, 44.8, 45.6);
+  if (a <= 0) return;
+  ctx.setTransform(1, 0, 0, 1, 0, 0); ctx.textAlign = 'center';
+  ctx.font = `400 ${TALL ? 34 : 30}px ${INTER}`; ctx.fillStyle = rgba('#F4F4F0', a);
+  const tag = 'Arbitrage and liquidations on Base and Arbitrum.';
+  const tl = wrap(tag, TALL ? 0.8 * W : 0.8 * W);
+  let y = TALL ? 0.74 * H : 0.8 * H;
+  for (const l of tl) { ctx.fillText(l, W / 2, y); y += (TALL ? 34 : 30) * 1.3; }
+  const fa = seg(t, 45.4, 46.2);
+  ctx.font = `400 ${TALL ? 21 : 17}px ${MONO}`; ctx.letterSpacing = '1px'; ctx.fillStyle = rgba(CAP, fa);
+  const fine = ['Figures: dry run, 11 December 2026. Prices and profit shown are illustrations.', 'Profit is not guaranteed: faster bots win many gaps. Not financial advice.'];
+  let fy = TALL ? 0.85 * H : 0.905 * H;
+  for (const f of fine) for (const l of wrap(f, TALL ? 0.8 * W : 0.9 * W)) { ctx.fillText(l, W / 2, fy); fy += (TALL ? 21 : 17) * 1.55; }
+  ctx.letterSpacing = '0px';
+}
+
+// ---------- finish: grain + vignette ----------
+const GRAIN = [];
+for (let k = 0; k < 6; k++) {
+  const c = document.createElement('canvas'); c.width = c.height = 256;
+  const g = c.getContext('2d'), im = g.createImageData(256, 256), r = rng(100 + k);
+  for (let i = 0; i < im.data.length; i += 4) { const v = r() * 255; im.data[i] = im.data[i + 1] = im.data[i + 2] = v; im.data[i + 3] = 255; }
+  g.putImageData(im, 0, 0); GRAIN.push(ctx.createPattern(c, 'repeat'));
+}
+function finish(t) {
+  ctx.setTransform(1, 0, 0, 1, 0, 0);
+  const v = ctx.createRadialGradient(W / 2, H / 2, Math.min(W, H) * 0.35, W / 2, H / 2, Math.hypot(W, H) * 0.6);
+  v.addColorStop(0, 'rgba(0,0,0,0)'); v.addColorStop(1, 'rgba(0,0,0,0.55)');
+  ctx.fillStyle = v; ctx.fillRect(0, 0, W, H);
+  const f = Math.floor(t * 30);
+  ctx.globalAlpha = 0.045; ctx.globalCompositeOperation = 'overlay';
+  ctx.fillStyle = GRAIN[f % 6]; ctx.save(); ctx.translate((f * 37) % 256, (f * 91) % 256); ctx.fillRect(-256, -256, W + 512, H + 512); ctx.restore();
+  ctx.globalAlpha = 1; ctx.globalCompositeOperation = 'source-over';
+  const black = seg(t, 48.6, 50.0);
+  if (black > 0) { ctx.fillStyle = `rgba(0,0,0,${black})`; ctx.fillRect(0, 0, W, H); }
+}
+
+// ---------- the frame ----------
+window.draw = function (t) {
+  CAM = camera(t);
+  ctx.setTransform(1, 0, 0, 1, 0, 0);
+  ctx.fillStyle = BG; ctx.fillRect(0, 0, W, H);
+  const gather = seg(t, 38.7, 40.1);
+  drawOrbit(t, gather);
+  drawHead(t, gather);
+  if (gather < 1) {
+    // iris and pupil fold with the head
+    if (gather > 0) {
+      const k = lerp(1, (512 * MK) / 990, ss(gather));
+      const saved = CAM; CAM = { ...CAM }; // iris shrinks into the pupil
+      const fade = 1 - seg(gather, 0.3, 0.8);
+      ctx.globalAlpha = fade; drawIrisScaled(t, k, saved); ctx.globalAlpha = 1; CAM = saved;
+    } else drawIris(t);
+  }
+  drawMarket(t);
+  drawMark(t);
+  drawWordmark(t);
+  drawHud(t);
+  for (const c of CAPS) caption(t, ...c);
+  endCard(t);
+  finish(t);
+};
+function drawIrisScaled(t, k, cam) {
+  // iris drawn about the eye at scale k, apex stays full size so it can become the logo's node
+  const px = cam.z * IRIS * k;
+  const [ex, ey] = toScreen(EYE[0], EYE[1]);
+  ctx.setTransform(px, 0, 0, px, ex, ey);
+  ctx.beginPath(); ctx.arc(0, 0, 1, 0, Math.PI * 2); glowStroke(px, STEEL, 1.4, 1, 0.2);
+  ctx.beginPath(); ctx.arc(0, 0, 0.92, 0, Math.PI * 2); glowStroke(px, GREY, 1.0, 1, 0);
+  ctx.globalAlpha = 1;
+  ctx.setTransform(cam.z * IRIS, 0, 0, cam.z * IRIS, ex, ey);
+  if (t < 39.3) drawApex(cam.z * IRIS, 0, 0, PUPIL / IRIS, t);
+}
+window.READY = document.fonts.load(`800 40px 'JetBrains Mono'`).then(() => Promise.all([
+  document.fonts.load(`500 40px 'Inter Display'`), document.fonts.load(`400 40px Inter`), document.fonts.load(`500 40px 'JetBrains Mono'`)]));
+window.DURATION = DURATION;
+</script>
+</body>
+</html>
