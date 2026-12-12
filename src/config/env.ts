@@ -144,6 +144,11 @@ const engineSchema = z.object({
   /** Race meter (rival fills, missed gaps). Reads receipts of multi-pool txs on our pools. */
   RACE_METER: bool.default(true),
   /**
+   * Morpho Blue liquidations (TODO 15 Dec §2). Off by default: needs the 12 Dec executor (with
+   * morpho()), and the TODO asks for 2-3 days of dry run before going live with it.
+   */
+  STRATEGY_MORPHO_LIQUIDATION: bool.default(false),
+  /**
    * Arbitrum sequencer feed, measured only (TODO 15 Dec §6): how much earlier our pools' swaps
    * appear there than in blocks. Read-only; unset = off. Suggested: wss://arb1-feed.arbitrum.io/feed
    */

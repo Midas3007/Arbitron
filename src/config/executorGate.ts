@@ -14,6 +14,7 @@ import type { ChainProtocols, TokenInfo } from './types.js';
 const GATE_ABI = parseAbi([
   'function tokenAllowed(address) view returns (bool)',
   'function venues(address key) view returns ((uint8 kind, uint16 feeBps, bytes32 initCodeHash))',
+  'function morpho() view returns (address)',
 ]);
 
 /** Optional venues the gate may drop (the original venues are deployed with the executor). */
@@ -24,10 +25,12 @@ export interface GateResult {
   protocols: ChainProtocols;
   droppedTokens: string[];
   droppedVenues: string[];
+  /** The executor has Morpho Blue support (flash source 5, MORPHO_LIQUIDATION) wired to the registry's Morpho. */
+  morpho: boolean;
 }
 
 export async function applyExecutorGate(client: PublicClient, executor: Address | undefined, tokens: readonly TokenInfo[], protocols: ChainProtocols): Promise<GateResult> {
-  const none: GateResult = { tokens, protocols, droppedTokens: [], droppedVenues: [] };
+  const none: GateResult = { tokens, protocols, droppedTokens: [], droppedVenues: [], morpho: false };
   if (!executor) return none;
   const venueKeys = GATED_VENUES.flatMap((v) => {
     const d = protocols[v];
@@ -40,6 +43,7 @@ export async function applyExecutorGate(client: PublicClient, executor: Address 
       contracts: [
         ...tokens.map((t) => ({ address: executor, abi: GATE_ABI, functionName: 'tokenAllowed', args: [t.address] })),
         ...venueKeys.map((v) => ({ address: executor, abi: GATE_ABI, functionName: 'venues', args: [v.key] })),
+        { address: executor, abi: GATE_ABI, functionName: 'morpho', args: [] },
       ],
       allowFailure: true,
     } as never)) as { status: string; result?: unknown }[];
@@ -57,5 +61,8 @@ export async function applyExecutorGate(client: PublicClient, executor: Address 
       droppedVenues.push(v.name);
     }
   });
-  return { tokens: keptTokens, protocols: p, droppedTokens, droppedVenues };
+  // Older executors have no morpho(): the call fails and Morpho stays off.
+  const m = res[tokens.length + venueKeys.length];
+  const morpho = m?.status === 'success' && !!protocols.morphoBlue && String(m.result).toLowerCase() === protocols.morphoBlue.address.toLowerCase();
+  return { tokens: keptTokens, protocols: p, droppedTokens, droppedVenues, morpho };
 }

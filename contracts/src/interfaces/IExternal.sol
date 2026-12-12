@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: UNLICENSED
 pragma solidity ^0.8.28;
 
-import {PoolKey} from "../libraries/ExecutorTypes.sol";
+import {PoolKey, MarketParams} from "../libraries/ExecutorTypes.sol";
 
 // Minimal interfaces for the external protocols UnifiedExecutor talks to. Only the
 // functions actually used are declared.
@@ -73,6 +73,19 @@ interface IAavePool {
         external;
     function liquidationCall(address collateral, address debt, address user, uint256 debtToCover, bool receiveAToken)
         external;
+}
+
+/// @dev Morpho Blue (morpho-org/morpho-blue src/interfaces/IMorpho.sol). Callbacks:
+///      onMorphoFlashLoan(uint256 assets, bytes data), onMorphoLiquidate(uint256 repaidAssets, bytes data).
+interface IMorpho {
+    function flashLoan(address token, uint256 assets, bytes calldata data) external;
+    function liquidate(
+        MarketParams memory marketParams,
+        address borrower,
+        uint256 seizedAssets,
+        uint256 repaidShares,
+        bytes memory data
+    ) external returns (uint256, uint256);
 }
 
 // ------------------------------- AMMs -------------------------------

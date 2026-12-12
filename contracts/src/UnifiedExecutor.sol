@@ -12,6 +12,7 @@ import {
     IBalancerV2Vault,
     IBalancerV3Vault,
     IAavePool,
+    IMorpho,
     IUniswapV2Pair,
     IAerodromePool,
     IAerodromeFactory,
@@ -28,6 +29,7 @@ import {
     Hop,
     Plan,
     LiquidationParams,
+    MorphoLiquidationParams,
     PriceCheck,
     VenueConfig,
     PoolKey
@@ -35,8 +37,8 @@ import {
 
 /// @title UnifiedExecutor
 /// @notice Single-entry atomic executor for cross-DEX, triangular, ERC-4626 and Aave V3 liquidation
-///         strategies, funded by a zero-fee-first flash-loan waterfall
-///         (Uniswap v4 -> Balancer V2 -> Balancer V3 -> Aave V3).
+///         strategies, Aave V3 and Morpho Blue liquidations, funded by a zero-fee-first flash-loan
+///         waterfall (Uniswap v4 -> Balancer V2 -> Balancer V3 -> Morpho -> Aave V3).
 ///
 /// Security model
 ///  - Only operators (the execution wallet) can call `execute`; only the owner (cold wallet) can
@@ -70,6 +72,8 @@ contract UnifiedExecutor is Ownable2Step, IUnlockCallback {
     address public immutable balancerV2Vault;
     address public immutable balancerV3Vault;
     address public immutable aavePool;
+    /// Morpho Blue singleton (flash loans at 0% fee, and liquidations). address(0) = not used.
+    address public immutable morpho;
 
     // --------------------------------------------------------------------- storage
 
@@ -96,6 +100,7 @@ contract UnifiedExecutor is Ownable2Step, IUnlockCallback {
     address private transient _swapPool; // V3-style pool whose swap callback we expect
     address private transient _swapToken;
     uint256 private transient _swapMaxIn;
+    uint256 private transient _morphoCollBefore; // collateral held before a Morpho liquidate()
 
     /// @dev Where the current input amount lives: in the executor (ERC-20 `asset`) or as a positive
     ///      delta inside the v4 PoolManager (`asset` is the PM currency, address(0) = native).
@@ -156,13 +161,15 @@ contract UnifiedExecutor is Ownable2Step, IUnlockCallback {
         address poolManager_,
         address balancerV2Vault_,
         address balancerV3Vault_,
-        address aavePool_
+        address aavePool_,
+        address morpho_
     ) Ownable(owner_) {
         wrappedNative = wrappedNative_;
         poolManager = poolManager_;
         balancerV2Vault = balancerV2Vault_;
         balancerV3Vault = balancerV3Vault_;
         aavePool = aavePool_;
+        morpho = morpho_;
     }
 
     modifier onlyOperator() {
@@ -177,7 +184,7 @@ contract UnifiedExecutor is Ownable2Step, IUnlockCallback {
 
     // ===================================================================== entry point
 
-    /// @param strategyId Strategy.CROSS_DEX | TRIANGULAR | LIQUIDATION | ERC4626
+    /// @param strategyId Strategy.CROSS_DEX | TRIANGULAR | LIQUIDATION | ERC4626 | MORPHO_LIQUIDATION
     /// @param payload    abi.encode(Plan)
     /// @return profit    Net gain in plan.flashToken (>= plan.minProfit, else the call reverts).
     function execute(uint8 strategyId, bytes calldata payload) external onlyOperator returns (uint256 profit) {
@@ -197,8 +204,20 @@ contract UnifiedExecutor is Ownable2Step, IUnlockCallback {
         bytes memory data = abi.encodePacked(strategyId, payload);
         uint8 src = plan.flashSource;
 
-        if (src == FlashSource.NONE) {
+        if (strategyId == Strategy.MORPHO_LIQUIDATION) {
+            // No capital needed: Morpho hands over the collateral first, we sell it inside its
+            // callback, and it then pulls the repayment. flashSource is NONE (checked in _validate).
+            MorphoLiquidationParams memory mlp = abi.decode(plan.extra, (MorphoLiquidationParams));
+            _morphoCollBefore = IERC20(mlp.market.collateralToken).balanceOf(address(this));
+            _arm(morpho, data);
+            IMorpho(morpho).liquidate(mlp.market, mlp.borrower, mlp.seizedAssets, mlp.repaidShares, data);
+            _clearApproval(plan.flashToken, morpho);
+        } else if (src == FlashSource.NONE) {
             _runWithFunds(strategyId, plan, usesV4, data);
+        } else if (src == FlashSource.MORPHO) {
+            _arm(morpho, data);
+            IMorpho(morpho).flashLoan(plan.flashToken, plan.flashAmount, data);
+            _clearApproval(plan.flashToken, morpho); // Morpho pulled the principal back
         } else if (src == FlashSource.UNIV4) {
             bytes memory unlockData = abi.encodePacked(MODE_V4_FLASH, data);
             _arm(poolManager, unlockData);
@@ -333,6 +352,29 @@ contract UnifiedExecutor is Ownable2Step, IUnlockCallback {
         return true;
     }
 
+    /// @notice Morpho Blue flash loan callback (0 fee). Morpho pulls `assets` back afterwards.
+    function onMorphoFlashLoan(uint256 assets, bytes calldata data) external {
+        _consumeArm(data);
+        (uint8 strategyId, Plan memory plan) = _decodeFlashData(data);
+        if (assets != plan.flashAmount) revert UnauthorizedCallback();
+        _runWithFunds(strategyId, plan, _hasV4Hop(plan), data);
+        _ensureBalance(plan.flashToken, assets);
+        _approveExact(plan.flashToken, morpho, assets);
+    }
+
+    /// @notice Morpho Blue liquidate callback: the seized collateral is already here; sell it along
+    ///         the plan's hops into the loan token and approve exactly what Morpho will pull.
+    function onMorphoLiquidate(uint256 repaidAssets, bytes calldata data) external {
+        _consumeArm(data);
+        (, Plan memory plan) = _decodeFlashData(data);
+        address collateral = plan.hops[0].tokenIn; // == market.collateralToken (checked in _validate)
+        uint256 received = IERC20(collateral).balanceOf(address(this)) - _morphoCollBefore;
+        if (received == 0) revert InsufficientOutput(0, 1);
+        _runHops(plan, Holding(false, collateral, received));
+        _ensureBalance(plan.flashToken, repaidAssets);
+        _approveExact(plan.flashToken, morpho, repaidAssets);
+    }
+
     // ===================================================================== swap callbacks
 
     function uniswapV3SwapCallback(int256 amount0Delta, int256 amount1Delta, bytes calldata) external {
@@ -367,6 +409,10 @@ contract UnifiedExecutor is Ownable2Step, IUnlockCallback {
 
     function _runStrategy(uint8 strategyId, Plan memory plan, Holding memory h) internal returns (Holding memory) {
         if (strategyId == Strategy.LIQUIDATION) h = _liquidate(plan, h);
+        return _runHops(plan, h);
+    }
+
+    function _runHops(Plan memory plan, Holding memory h) internal returns (Holding memory) {
         uint256 n = plan.hops.length;
         for (uint256 i; i < n; ++i) {
             h = _hop(plan.hops[i], h);
@@ -665,11 +711,20 @@ contract UnifiedExecutor is Ownable2Step, IUnlockCallback {
             if (lp.debtAsset != plan.flashToken || lp.collateralAsset == lp.debtAsset) revert BadStrategy();
             if (!tokenAllowed[lp.collateralAsset]) revert TokenNotAllowed(lp.collateralAsset);
             if (hops[0].tokenIn != lp.collateralAsset || lp.debtToCover == 0) revert BadStrategy();
+        } else if (strategyId == Strategy.MORPHO_LIQUIDATION) {
+            if (morpho == address(0)) revert NotConfigured();
+            // Collateral is sold inside Morpho's callback, outside any PoolManager unlock.
+            if (src != FlashSource.NONE || usesV4) revert BadStrategy();
+            MorphoLiquidationParams memory mlp = abi.decode(plan.extra, (MorphoLiquidationParams));
+            address coll = mlp.market.collateralToken;
+            if (mlp.market.loanToken != plan.flashToken || coll == plan.flashToken) revert BadStrategy();
+            if (!tokenAllowed[coll]) revert TokenNotAllowed(coll);
+            if (hops[0].tokenIn != coll) revert BadStrategy();
         } else {
             revert BadStrategy();
         }
 
-        if (src > FlashSource.AAVE_V3) revert BadFlashSource();
+        if (src > FlashSource.MORPHO) revert BadFlashSource();
         if (src != FlashSource.NONE && _flashProvider(src) == address(0)) revert NotConfigured();
         if (plan.flashNative && (src != FlashSource.UNIV4 || plan.flashToken != wrappedNative)) {
             revert BadFlashSource();
@@ -683,6 +738,7 @@ contract UnifiedExecutor is Ownable2Step, IUnlockCallback {
         if (src == FlashSource.UNIV4) return poolManager;
         if (src == FlashSource.BALANCER_V2) return balancerV2Vault;
         if (src == FlashSource.BALANCER_V3) return balancerV3Vault;
+        if (src == FlashSource.MORPHO) return morpho;
         return aavePool;
     }
 

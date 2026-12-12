@@ -7,6 +7,7 @@ library Strategy {
     uint8 internal constant TRIANGULAR = 1; // 3-hop loop A -> B -> C -> A across up to three venues
     uint8 internal constant LIQUIDATION = 2; // Aave V3 liquidationCall + collateral -> debt swap
     uint8 internal constant ERC4626 = 3; // loop containing at least one ERC-4626 deposit/redeem leg
+    uint8 internal constant MORPHO_LIQUIDATION = 4; // Morpho Blue liquidate(); collateral sold inside its callback
 }
 
 /// @notice Where the trade capital comes from. Ordered by the off-chain waterfall preference.
@@ -16,6 +17,7 @@ library FlashSource {
     uint8 internal constant BALANCER_V2 = 2; // Vault.flashLoan (0 fee)
     uint8 internal constant BALANCER_V3 = 3; // Vault.unlock + sendTo/settle (0 fee)
     uint8 internal constant AAVE_V3 = 4; // Pool.flashLoanSimple (premium)
+    uint8 internal constant MORPHO = 5; // Morpho Blue flashLoan (0 fee)
 }
 
 /// @notice Hop venue types. Values 1-5 double as the `kind` of an allowlisted factory/deployer.
@@ -67,7 +69,8 @@ struct Plan {
     /// Unix timestamp. (block.number is not portable: on Arbitrum it returns the L1 block.)
     uint64 deadline;
     Hop[] hops;
-    /// LIQUIDATION: abi.encode(LiquidationParams). Empty otherwise.
+    /// LIQUIDATION: abi.encode(LiquidationParams). MORPHO_LIQUIDATION: abi.encode(MorphoLiquidationParams).
+    /// Empty otherwise.
     bytes extra;
     /// Pre-swap price checks, run before the flash loan. If any pool has moved outside the
     /// band the bot simulated against, the call reverts with GapGone for a fraction of the gas
@@ -88,6 +91,23 @@ struct LiquidationParams {
     address debtAsset;
     address user;
     uint256 debtToCover;
+}
+
+/// @notice Morpho Blue market identity (Morpho's own MarketParams layout).
+struct MarketParams {
+    address loanToken;
+    address collateralToken;
+    address oracle;
+    address irm;
+    uint256 lltv;
+}
+
+/// @notice MORPHO_LIQUIDATION plan.extra. Exactly one of seizedAssets / repaidShares is non-zero.
+struct MorphoLiquidationParams {
+    MarketParams market;
+    address borrower;
+    uint256 seizedAssets;
+    uint256 repaidShares;
 }
 
 /// @notice Factory / deployer entry in the on-chain venue allowlist.

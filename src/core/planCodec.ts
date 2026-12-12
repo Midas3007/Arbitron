@@ -10,6 +10,7 @@ import {
   encodeAbiParameters,
   encodeFunctionData,
   getAddress,
+  keccak256,
   type Address,
   type Hex,
 } from 'viem';
@@ -17,8 +18,8 @@ import { UNIFIED_EXECUTOR_ABI } from './executorAbi.js';
 
 export const MAX_PRICE_CHECKS = 4;
 
-export const STRATEGY = { CROSS_DEX: 0, TRIANGULAR: 1, LIQUIDATION: 2, ERC4626: 3 } as const;
-export const FLASH_SOURCE = { NONE: 0, UNIV4: 1, BALANCER_V2: 2, BALANCER_V3: 3, AAVE_V3: 4 } as const;
+export const STRATEGY = { CROSS_DEX: 0, TRIANGULAR: 1, LIQUIDATION: 2, ERC4626: 3, MORPHO_LIQUIDATION: 4 } as const;
+export const FLASH_SOURCE = { NONE: 0, UNIV4: 1, BALANCER_V2: 2, BALANCER_V3: 3, AAVE_V3: 4, MORPHO: 5 } as const;
 export const VENUE = {
   UNIV2: 1,
   AERODROME_V2: 2,
@@ -70,6 +71,23 @@ export interface LiquidationParams {
   debtAsset: Address;
   user: Address;
   debtToCover: bigint;
+}
+
+/** Morpho Blue market identity (same layout as Morpho's MarketParams). */
+export interface MorphoMarketParams {
+  loanToken: Address;
+  collateralToken: Address;
+  oracle: Address;
+  irm: Address;
+  lltv: bigint;
+}
+
+/** MORPHO_LIQUIDATION plan.extra. Exactly one of seizedAssets / repaidShares is non-zero. */
+export interface MorphoLiquidationParams {
+  market: MorphoMarketParams;
+  borrower: Address;
+  seizedAssets: bigint;
+  repaidShares: bigint;
 }
 
 export interface V4PoolKey {
@@ -128,6 +146,26 @@ const LIQUIDATION_ABI = [
   },
 ] as const;
 
+export const MORPHO_MARKET_COMPONENTS = [
+  { name: 'loanToken', type: 'address' },
+  { name: 'collateralToken', type: 'address' },
+  { name: 'oracle', type: 'address' },
+  { name: 'irm', type: 'address' },
+  { name: 'lltv', type: 'uint256' },
+] as const;
+
+const MORPHO_LIQUIDATION_ABI = [
+  {
+    type: 'tuple',
+    components: [
+      { name: 'market', type: 'tuple', components: MORPHO_MARKET_COMPONENTS },
+      { name: 'borrower', type: 'address' },
+      { name: 'seizedAssets', type: 'uint256' },
+      { name: 'repaidShares', type: 'uint256' },
+    ],
+  },
+] as const;
+
 const POOL_KEY_COMPONENTS = [
   { name: 'currency0', type: 'address' },
   { name: 'currency1', type: 'address' },
@@ -162,6 +200,25 @@ export function encodeLiquidation(p: LiquidationParams): Hex {
 export function decodeLiquidation(extra: Hex): LiquidationParams {
   const [p] = decodeAbiParameters(LIQUIDATION_ABI, extra);
   return { ...p, collateralAsset: getAddress(p.collateralAsset), debtAsset: getAddress(p.debtAsset), user: getAddress(p.user) };
+}
+
+export function encodeMorphoLiquidation(p: MorphoLiquidationParams): Hex {
+  return encodeAbiParameters(MORPHO_LIQUIDATION_ABI, [p]);
+}
+
+export function decodeMorphoLiquidation(extra: Hex): MorphoLiquidationParams {
+  const [p] = decodeAbiParameters(MORPHO_LIQUIDATION_ABI, extra);
+  const m = p.market;
+  return {
+    ...p,
+    borrower: getAddress(p.borrower),
+    market: { ...m, loanToken: getAddress(m.loanToken), collateralToken: getAddress(m.collateralToken), oracle: getAddress(m.oracle), irm: getAddress(m.irm) },
+  };
+}
+
+/** Morpho market id = keccak256(abi.encode(MarketParams)). */
+export function morphoMarketId(m: MorphoMarketParams): Hex {
+  return keccak256(encodeAbiParameters([{ type: 'tuple', components: MORPHO_MARKET_COMPONENTS }], [m]));
 }
 
 // ------------------------------------------------------------------ calldata

@@ -64,6 +64,7 @@ export function buildAllowlist(chain: ChainKey) {
     balancerV2Vault: p.balancerV2?.vault ?? ZERO_ADDRESS,
     balancerV3Vault: p.balancerV3?.vault ?? ZERO_ADDRESS,
     aavePool: p.aaveV3?.pool ?? ZERO_ADDRESS,
+    morpho: p.morphoBlue?.address ?? ZERO_ADDRESS,
     // ERC-4626 share tokens are allowlisted too: the executor holds them between legs.
     tokens: [...tokens.map((t) => t.address), ...vaults.map((v) => v.address)],
     directPools: [...(p.curve?.pools ?? []).map((c) => c.address), ...vaults.map((v) => v.address)],

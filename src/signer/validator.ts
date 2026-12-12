@@ -23,6 +23,7 @@ import {
   VENUE,
   decodeExecute,
   decodeLiquidation,
+  decodeMorphoLiquidation,
   decodeV4HopData,
   type Plan,
 } from '../core/planCodec.js';
@@ -62,6 +63,7 @@ export interface ChainPolicy {
   balancerV2Vault: Address;
   balancerV3Vault: Address;
   aavePool: Address;
+  morpho: Address;
   wrappedNative: Address;
 }
 
@@ -99,6 +101,7 @@ export function buildChainPolicy(chain: ChainKey, executor: Address): ChainPolic
     balancerV2Vault: a.balancerV2Vault,
     balancerV3Vault: a.balancerV3Vault,
     aavePool: a.aavePool,
+    morpho: a.morpho,
     wrappedNative: CHAINS[chain].wrappedNative,
   };
 }
@@ -123,6 +126,8 @@ function flashProvider(p: ChainPolicy, src: number): Address {
       return p.balancerV3Vault;
     case FLASH_SOURCE.AAVE_V3:
       return p.aavePool;
+    case FLASH_SOURCE.MORPHO:
+      return p.morpho;
     default:
       return ZERO_ADDRESS;
   }
@@ -188,7 +193,7 @@ export function validateTx(
     reject('expectedProfit < minProfit');
   }
 
-  if (plan.flashSource > FLASH_SOURCE.AAVE_V3) reject(`unknown flashSource ${plan.flashSource}`);
+  if (plan.flashSource > FLASH_SOURCE.MORPHO) reject(`unknown flashSource ${plan.flashSource}`);
   if (plan.flashSource !== FLASH_SOURCE.NONE && flashProvider(policy, plan.flashSource) === ZERO_ADDRESS) {
     reject(`flash source ${plan.flashSource} not configured on ${policy.chain}`);
   }
@@ -289,6 +294,24 @@ export function validateTx(
       if (!isAddressEqual(hops[0]!.tokenIn, lp.collateralAsset)) reject('liquidation route must start with collateral');
       if (lp.debtToCover <= 0n) reject('debtToCover must be > 0');
       if (lp.debtToCover > plan.flashAmount) reject('debtToCover exceeds flashAmount');
+      break;
+    }
+    case STRATEGY.MORPHO_LIQUIDATION: {
+      if (policy.morpho === ZERO_ADDRESS) reject('morpho not configured');
+      if (plan.flashSource !== FLASH_SOURCE.NONE) reject('morpho liquidation takes no flash loan');
+      if (hops.some((h) => h.venue === VENUE.UNIV4)) reject('morpho liquidation cannot use v4 hops');
+      let mp;
+      try {
+        mp = decodeMorphoLiquidation(plan.extra);
+      } catch {
+        reject('undecodable morpho liquidation params');
+      }
+      const m = mp.market;
+      if (!isAddressEqual(m.loanToken, plan.flashToken)) reject('morpho loanToken != flashToken');
+      if (isAddressEqual(m.collateralToken, m.loanToken)) reject('morpho collateral == loan');
+      if (!knownToken(m.collateralToken)) reject('morpho collateral not allowlisted');
+      if (!isAddressEqual(hops[0]!.tokenIn, m.collateralToken)) reject('morpho liquidation route must start with collateral');
+      if ((mp.seizedAssets === 0n) === (mp.repaidShares === 0n)) reject('morpho: exactly one of seizedAssets / repaidShares');
       break;
     }
     default:

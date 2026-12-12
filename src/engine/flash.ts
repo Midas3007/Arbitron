@@ -1,7 +1,8 @@
 /**
  * Which zero-fee flash source can lend how much of each start token, refreshed in the background.
  *
- * Order (registry waterfall): Uniswap v4 PoolManager, Balancer V2, Balancer V3. Aave V3 is the paid
+ * Order (registry waterfall): Uniswap v4 PoolManager, Balancer V2, Balancer V3, Morpho Blue (0%, only
+ * once the executor supports it: main.ts drops it otherwise). Aave V3 is the paid
  * fallback (fee read on chain, 5 bps when checked) for routes that need more than the free sources
  * hold; the engine sizes those with the fee included and keeps whichever nets more. When a route trades through a v4 pool the
  * loan comes from the PoolManager too: one unlock covers both, the leanest path.
@@ -21,6 +22,7 @@ const ID: Partial<Record<FlashLoanSource['kind'], number>> = {
   uniswapV4: FLASH_SOURCE.UNIV4,
   balancerV2: FLASH_SOURCE.BALANCER_V2,
   balancerV3: FLASH_SOURCE.BALANCER_V3,
+  morphoBlue: FLASH_SOURCE.MORPHO,
 };
 
 export interface FlashChoice {

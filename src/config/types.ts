@@ -154,7 +154,7 @@ export type VenueKind =
   | 'balancerV3'
   | 'erc4626';
 
-export type FlashLoanProviderKind = 'uniswapV4' | 'balancerV2' | 'balancerV3' | 'aaveV3';
+export type FlashLoanProviderKind = 'uniswapV4' | 'balancerV2' | 'balancerV3' | 'aaveV3' | 'morphoBlue';
 
 export interface UniswapV2Like {
   factory: Address;
@@ -215,6 +215,15 @@ export interface AaveV3Deployment {
   dataProvider: Address;
 }
 
+export interface MorphoBlueDeployment {
+  /** Morpho Blue singleton: 0%-fee flash loans and per-market liquidations. */
+  address: Address;
+  /** AdaptiveCurveIrm (used by the fork test to open a test market). */
+  adaptiveCurveIrm: Address;
+  /** Block Morpho was deployed at: where market indexing starts. */
+  deployBlock: number;
+}
+
 export interface Erc4626Vault {
   address: Address;
   symbol: string;
@@ -245,6 +254,7 @@ export interface ChainProtocols {
   balancerV3?: { vault: Address };
   curve?: { pools: readonly CurvePool[] };
   aaveV3?: AaveV3Deployment;
+  morphoBlue?: MorphoBlueDeployment;
   erc4626?: readonly Erc4626Vault[];
 }
 

@@ -624,41 +624,7 @@ export class LiquidationWorker {
 
   /** Best collateral -> debt route through tracked, fresh pools: direct, or one hop via any token. */
   bestRoute(from: Address, to: Address, amountIn: bigint): { legs: Leg[]; out: bigint } | null {
-    const f = from.toLowerCase();
-    const t = to.toLowerCase();
-    const byToken = new Map<string, Pool[]>();
-    for (const p of this.o.pools()) {
-      if (!p.state || !this.o.isFresh(p)) continue;
-      for (const x of [p.meta.token0, p.meta.token1]) {
-        const k = x.toLowerCase();
-        const arr = byToken.get(k) ?? [];
-        arr.push(p);
-        byToken.set(k, arr);
-      }
-    }
-    const leg = (p: Pool, tin: string): Leg => {
-      const zeroForOne = p.meta.token0.toLowerCase() === tin;
-      return { pool: p, zeroForOne, tokenIn: zeroForOne ? p.meta.token0 : p.meta.token1, tokenOut: zeroForOne ? p.meta.token1 : p.meta.token0 };
-    };
-    const other = (p: Pool, x: string) => (p.meta.token0.toLowerCase() === x ? p.meta.token1 : p.meta.token0).toLowerCase();
-    let best: { legs: Leg[]; out: bigint } | null = null;
-    for (const p of byToken.get(f) ?? []) {
-      const mid = other(p, f);
-      const l1 = leg(p, f);
-      const o1 = amountOut(p, l1.zeroForOne, amountIn);
-      if (o1 === null || o1 <= 0n) continue;
-      if (mid === t) {
-        if (!best || o1 > best.out) best = { legs: [l1], out: o1 };
-        continue;
-      }
-      for (const q of byToken.get(mid) ?? []) {
-        if (q === p || other(q, mid) !== t) continue;
-        const l2 = leg(q, mid);
-        const o2 = amountOut(q, l2.zeroForOne, o1);
-        if (o2 !== null && o2 > 0n && (!best || o2 > best.out)) best = { legs: [l1, l2], out: o2 };
-      }
-    }
-    return best;
+    return bestRoute(this.o.pools(), this.o.isFresh, from, to, amountIn);
   }
 
   private sym(a: Address): string {
@@ -707,4 +673,43 @@ export class LiquidationWorker {
       },
     };
   }
+}
+
+/** Best `from` -> `to` route through tracked, fresh pools: direct, or one hop via any token. */
+export function bestRoute(pools: Iterable<Pool>, isFresh: (p: Pool) => boolean, from: Address, to: Address, amountIn: bigint): { legs: Leg[]; out: bigint } | null {
+  const f = from.toLowerCase();
+  const t = to.toLowerCase();
+  const byToken = new Map<string, Pool[]>();
+  for (const p of pools) {
+    if (!p.state || !isFresh(p)) continue;
+    for (const x of [p.meta.token0, p.meta.token1]) {
+      const k = x.toLowerCase();
+      const arr = byToken.get(k) ?? [];
+      arr.push(p);
+      byToken.set(k, arr);
+    }
+  }
+  const leg = (p: Pool, tin: string): Leg => {
+    const zeroForOne = p.meta.token0.toLowerCase() === tin;
+    return { pool: p, zeroForOne, tokenIn: zeroForOne ? p.meta.token0 : p.meta.token1, tokenOut: zeroForOne ? p.meta.token1 : p.meta.token0 };
+  };
+  const other = (p: Pool, x: string) => (p.meta.token0.toLowerCase() === x ? p.meta.token1 : p.meta.token0).toLowerCase();
+  let best: { legs: Leg[]; out: bigint } | null = null;
+  for (const p of byToken.get(f) ?? []) {
+    const mid = other(p, f);
+    const l1 = leg(p, f);
+    const o1 = amountOut(p, l1.zeroForOne, amountIn);
+    if (o1 === null || o1 <= 0n) continue;
+    if (mid === t) {
+      if (!best || o1 > best.out) best = { legs: [l1], out: o1 };
+      continue;
+    }
+    for (const q of byToken.get(mid) ?? []) {
+      if (q === p || other(q, mid) !== t) continue;
+      const l2 = leg(q, mid);
+      const o2 = amountOut(q, l2.zeroForOne, o1);
+      if (o2 !== null && o2 > 0n && (!best || o2 > best.out)) best = { legs: [l1, l2], out: o2 };
+    }
+  }
+  return best;
 }

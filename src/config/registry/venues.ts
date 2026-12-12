@@ -48,6 +48,15 @@ const SUSHI_V3_FEE_TIERS = { 100: 1, 500: 10, 3000: 60, 10000: 200 } as const;
 /** Not used by the engine (it swaps against pools directly); kept zero rather than guessed. */
 const NO_ROUTER = addr('0x0000000000000000000000000000000000000000');
 
+/**
+ * Morpho Blue (TODO 15 Dec §2). Source: npm `@morpho-org/morpho-ts` 4.7.0, lib/cjs/addresses.js
+ * (blue, adaptiveCurveIrm, deployment blocks). Base uses the canonical address; Arbitrum doesn't.
+ */
+const MORPHO = {
+  base: { address: addr('0xBBBBBbbBBb9cC5e90e3b3Af64bdAF62C37EEFFCb'), adaptiveCurveIrm: addr('0x46415998764C29aB2a25CbeA6254146D50D22687'), deployBlock: 13_977_148 },
+  arbitrum: { address: addr('0x6c247b1F6182318877311737BaC0844bAa518F5e'), adaptiveCurveIrm: addr('0x66F30587FB8D4206918deb78ecA7d5eBbafD06DA'), deployBlock: 296_446_593 },
+} as const;
+
 const AAVE_V3_LEGACY = {
   // Arbitrum / OP / Polygon / Avalanche share these addresses.
   pool: addr('0x794a61358D6845594F94dc1DB02A252b5b4814aD'),
@@ -134,6 +143,7 @@ export const PROTOCOLS = {
       oracle: addr('0x2Cc0Fc26eD4563A5ce5e8bdcfe1A2878676Ae156'),
       dataProvider: addr('0x0F43731EB8d45A581f4a36DD74F5f358bc90C73A'),
     },
+    morphoBlue: MORPHO.base,
     erc4626: [
       { address: addr('0xc1256Ae5FF1cf2719D4937adb3bbCCab2E00A2Ca'), symbol: 'mwUSDC', asset: addr('0x833589fCD6eDb6E08f4c7C32D4f71b54bdA02913'), decimals: 18, protocol: 'metamorpho' },
       { address: addr('0x7BfA7C4f149E7415b73bdeDfe609237e29CBF34A'), symbol: 'sparkUSDC', asset: addr('0x833589fCD6eDb6E08f4c7C32D4f71b54bdA02913'), decimals: 18, protocol: 'metamorpho' },
@@ -201,6 +211,7 @@ export const PROTOCOLS = {
       oracle: addr('0xb56c2F0B653B2e0b10C9b928C8580Ac5Df02C7C7'),
       dataProvider: addr('0x243Aa95cAC2a25651eda86e80bEe66114413c43b'),
     },
+    morphoBlue: MORPHO.arbitrum,
     erc4626: [
       { address: addr('0x1A996cb54bb95462040408C06122D45D6Cdb6096'), symbol: 'fUSDC', asset: addr('0xaf88d065e77c8cC2239327C5EDb3A432268e5831'), decimals: 6, protocol: 'fluid' },
       { address: addr('0x4A03F37e7d3fC243e3f99341d36f4b829BEe5E03'), symbol: 'fUSDT', asset: addr('0xFd086bC7CD5C481DCC9C85ebE478A1C0b69FCbb9'), decimals: 6, protocol: 'fluid' },
@@ -288,12 +299,15 @@ export const FLASH_LOAN_WATERFALL: Record<ChainKey, readonly FlashLoanSource[]> 
     { kind: 'uniswapV4', address: PROTOCOLS.base.uniswapV4.poolManager, expectedFeeBps: 0 },
     { kind: 'balancerV2', address: CANONICAL.balancerV2Vault, expectedFeeBps: 0 },
     { kind: 'balancerV3', address: CANONICAL.balancerV3Vault, expectedFeeBps: 0 },
+    // Only used once the executor has Morpho support (engine checks morpho() at start).
+    { kind: 'morphoBlue', address: MORPHO.base.address, expectedFeeBps: 0 },
     { kind: 'aaveV3', address: PROTOCOLS.base.aaveV3.pool, expectedFeeBps: 5 },
   ],
   arbitrum: [
     { kind: 'uniswapV4', address: PROTOCOLS.arbitrum.uniswapV4.poolManager, expectedFeeBps: 0 },
     { kind: 'balancerV2', address: CANONICAL.balancerV2Vault, expectedFeeBps: 0 },
     { kind: 'balancerV3', address: CANONICAL.balancerV3Vault, expectedFeeBps: 0 },
+    { kind: 'morphoBlue', address: MORPHO.arbitrum.address, expectedFeeBps: 0 },
     { kind: 'aaveV3', address: PROTOCOLS.arbitrum.aaveV3.pool, expectedFeeBps: 5 },
   ],
   polygon: [
@@ -332,6 +346,7 @@ export function venueAllowlist(chain: ChainKey): Address[] {
   const add = (a?: Address) => a && a !== '0x0000000000000000000000000000000000000000' && out.add(a);
   add(p.uniswapV2?.factory);
   add(p.uniswapV3?.factory);
+  add(p.morphoBlue?.address);
   add(p.uniswapV3?.poolDeployer);
   add(p.pancakeV3?.factory);
   add(p.pancakeV3?.poolDeployer);

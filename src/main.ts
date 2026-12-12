@@ -20,6 +20,7 @@ import { broadcasterConfigFromEnv } from './core/broadcasterConfig.js';
 import { CircuitBreaker } from './core/circuitBreaker.js';
 import { applyExecutorGate } from './config/executorGate.js';
 import { SequencerFeedMeter } from './watcher/sequencerFeed.js';
+import { MorphoWorker } from './workers/morphoWorker.js';
 import { makeKillSwitch } from './core/killSwitch.js';
 import { NonceManager } from './core/nonceManager.js';
 import { makePublicClient } from './core/rpc.js';
@@ -76,6 +77,8 @@ async function startChain(key: ChainKey, env: EngineEnv, log: Logger, alerter: A
     clog.warn({ tokens: gate.droppedTokens, venues: gate.droppedVenues }, 'not allowed on the executor yet (owner setTokens / setVenue); left out until then');
   }
   const protocols = gate.protocols;
+  // Morpho flash loans need an executor built with Morpho support (12 Dec contract change).
+  const waterfall = FLASH_LOAN_WATERFALL[key].filter((s) => s.kind !== 'morphoBlue' || gate.morpho);
   const tokens: readonly TokenInfo[] = gate.tokens;
 
   const universe = await buildUniverse({
@@ -111,7 +114,7 @@ async function startChain(key: ChainKey, env: EngineEnv, log: Logger, alerter: A
   });
 
   const hubs = tokens.filter((t) => t.hub).map((t) => t.address);
-  const flash = new FlashBook(client, FLASH_LOAN_WATERFALL[key], hubs, cfg.wrappedNative, clog, env.AAVE_FLASH_FALLBACK);
+  const flash = new FlashBook(client, waterfall, hubs, cfg.wrappedNative, clog, env.AAVE_FLASH_FALLBACK);
   await flash.refresh();
 
   let submitter: Submitter;
@@ -282,7 +285,7 @@ async function startChain(key: ChainKey, env: EngineEnv, log: Logger, alerter: A
   // from Aave to liquidate on Aave is avoided on purpose.
   let liq: LiquidationWorker | undefined;
   if (env.STRATEGY_LIQUIDATION && protocols.aaveV3) {
-    const liqFlash = new FlashBook(client, FLASH_LOAN_WATERFALL[key], tokens.map((t) => t.address), cfg.wrappedNative, clog, false);
+    const liqFlash = new FlashBook(client, waterfall, tokens.map((t) => t.address), cfg.wrappedNative, clog, false);
     await liqFlash.refresh();
     const t = setInterval(() => void liqFlash.refresh(), env.FLASH_REFRESH_MS);
     t.unref?.();
@@ -314,6 +317,38 @@ async function startChain(key: ChainKey, env: EngineEnv, log: Logger, alerter: A
     const w = liq;
     stopExtra.push(() => w.stop());
   }
+  // Morpho Blue liquidations: only with an executor that has Morpho support, and only when switched on.
+  let morphoW: MorphoWorker | undefined;
+  if (env.STRATEGY_MORPHO_LIQUIDATION && protocols.morphoBlue) {
+    if (!gate.morpho && rt.executor) clog.warn('STRATEGY_MORPHO_LIQUIDATION is on but this executor has no Morpho support (redeploy needed); Morpho stays off');
+    else {
+      const w = new MorphoWorker({
+        chain: key,
+        client,
+        logsClient: env.LIQ_LOGS_RPC_URL ? makePublicClient(key, [env.LIQ_LOGS_RPC_URL], 30_000) : undefined,
+        morpho: protocols.morphoBlue,
+        tokens,
+        prices,
+        pools: () => watcher.pools.values(),
+        isFresh: (p) => watcher.isFresh(p),
+        submitter: monitor,
+        logger: clog.child({ worker: 'morpho' }),
+        head: () => watcher.head?.number,
+        stateFile: env.CB_STATE_DIR ? `${env.CB_STATE_DIR}/morpho-borrowers-${key}.json` : undefined,
+        cfg: {
+          minProfitUsd: env.MIN_PROFIT_USD,
+          maxTradeUsd: env.MAX_TRADE_USD,
+          sweepMs: env.LIQ_SWEEP_MS,
+          hotSweepMs: env.LIQ_HOT_SWEEP_MS,
+          lookbackBlocks: BigInt(env.LIQ_LOOKBACK_BLOCKS),
+          logSpan: BigInt(env.LIQ_LOG_SPAN),
+          deadlineSec: env.TX_DEADLINE_SEC,
+        },
+      });
+      morphoW = w;
+      stopExtra.push(() => w.stop());
+    }
+  }
   engine.start();
   watcher.start();
   // A liquidation start failure (e.g. an Aave read) must not take arbitrage down with it.
@@ -328,13 +363,15 @@ async function startChain(key: ChainKey, env: EngineEnv, log: Logger, alerter: A
         label: 'oracle-updates',
         logger: clog,
         staleMs: 60_000,
-        handlers: { onHead: () => undefined, onLog: () => w.onPriceUpdate(), onConnected: () => undefined, onDisconnected: () => undefined },
+        handlers: { onHead: () => undefined, onLog: () => (w.onPriceUpdate(), morphoW?.onPriceUpdate()), onConnected: () => undefined, onDisconnected: () => undefined },
       });
       prices.setFilters([LiquidationWorker.priceUpdateFilter()]);
       prices.start();
       stopExtra.push(() => prices.stop());
     }
   }
+
+  if (morphoW) await morphoW.start().catch((e) => clog.warn({ err: (e as Error).message.split('\n')[0] }, 'morpho worker failed to start; arbitrage continues'));
 
   const timers: NodeJS.Timeout[] = [];
   const every = (ms: number, fn: () => unknown) => {
@@ -393,6 +430,7 @@ async function startChain(key: ChainKey, env: EngineEnv, log: Logger, alerter: A
         ...(race?.statusFields() ?? {}),
         ...(liq?.statusFields() ?? {}),
         ...(seqFeed?.statusFields() ?? {}),
+        ...(morphoW?.statusFields() ?? {}),
         watcher: watcher.stats,
         engine: engine.stats,
       },

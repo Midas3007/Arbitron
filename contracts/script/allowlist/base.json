@@ -5,6 +5,7 @@
   "balancerV2Vault": "0xBA12222222228d8Ba445958a75a0704d566BF2C8",
   "balancerV3Vault": "0xbA1333333333a1BA1108E8412f11850A5C319bA9",
   "aavePool": "0xA238Dd80C259a72e81d7e4664a9801593F98d1c5",
+  "morpho": "0xBBBBBbbBBb9cC5e90e3b3Af64bdAF62C37EEFFCb",
   "tokens": [
     "0x4200000000000000000000000000000000000006",
     "0x833589fCD6eDb6E08f4c7C32D4f71b54bdA02913",
@@ -204,6 +205,11 @@
       "addressesProvider": "0xe20fCBdBfFC4Dd138cE8b2E6FBb6CB49777ad64D",
       "oracle": "0x2Cc0Fc26eD4563A5ce5e8bdcfe1A2878676Ae156",
       "dataProvider": "0x0F43731EB8d45A581f4a36DD74F5f358bc90C73A"
+    },
+    "morphoBlue": {
+      "address": "0xBBBBBbbBBb9cC5e90e3b3Af64bdAF62C37EEFFCb",
+      "adaptiveCurveIrm": "0x46415998764C29aB2a25CbeA6254146D50D22687",
+      "deployBlock": 13977148
     },
     "erc4626": [
       {
