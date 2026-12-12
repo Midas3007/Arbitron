@@ -1,0 +1,70 @@
+import { describe, expect, it } from 'vitest';
+import { encodeAbiParameters, type Hex } from 'viem';
+import { TOPIC, type PendingTx } from '../../src/watcher/chainWatcher.js';
+import { FeedSpeculator } from '../../src/watcher/feedSpeculator.js';
+import { nullLogger } from '../../src/utils/logger.js';
+import { head, makeWatcher, tok, v2Pool } from '../engine/helpers.js';
+
+const words = (...xs: bigint[]): Hex => encodeAbiParameters(xs.map(() => ({ type: 'uint256' })), xs);
+const ptx = (n: number): PendingTx => ({ hash: `0x${String(n).repeat(64).slice(0, 64)}` as Hex, from: `0x${'aa'.repeat(20)}`, to: `0x${'bb'.repeat(20)}`, data: '0x', value: 0n, gas: 100_000n, seenAt: 0 });
+
+describe('feed trading: speculative pool state', () => {
+  it('applies a feed tx ahead of its block; the real log replaces it', async () => {
+    const p = v2Pool(tok('WETH'), tok('USDC'), 3000, 10);
+    const w = makeWatcher([p]);
+    const seen: string[][] = [];
+    w.onUpdate((c) => seen.push([...c]));
+    w.onHead(head(10n));
+    const blockBefore = p.block;
+    const sync = { address: p.meta.address, topics: [TOPIC.UNIV2_SYNC as Hex], data: words(7n, 8n) };
+    expect(w.applySpeculative([sync], ptx(1))).toEqual([p.meta.id]);
+    expect(p.state).toMatchObject({ reserve0: 7n, reserve1: 8n });
+    expect(p.block).toBe(blockBefore); // unchanged: the real block's logs still apply
+    const pend = w.pendingFor([p.meta.address.toUpperCase()]);
+    expect(pend !== 'conflict' && pend?.tx.hash).toBe(ptx(1).hash);
+    await new Promise((r) => setImmediate(r));
+    expect(seen.flat()).toContain(p.meta.id);
+
+    w.onLog({ ...sync, data: words(9n, 10n), blockNumber: 11n, blockHash: `0x${'b'.repeat(64)}`, logIndex: 0, transactionHash: ptx(1).hash, removed: false, feed: 't' });
+    expect(p.state).toMatchObject({ reserve0: 9n, reserve1: 10n });
+    expect(w.pendingFor([p.meta.address])).toBeUndefined();
+    expect(w.stats.speculative).toBe(1);
+    w.stop();
+  });
+
+  it('a second pending tx on the same pool, or a liquidity change, stops trading the pool until re-read', () => {
+    const p = v2Pool(tok('WETH'), tok('USDC'), 3000, 10);
+    const q = v2Pool(tok('WETH'), tok('DAI'), 3000, 10);
+    const w = makeWatcher([p, q]);
+    w.onHead(head(10n));
+    const sync = (pool: typeof p) => ({ address: pool.meta.address, topics: [TOPIC.UNIV2_SYNC as Hex], data: words(7n, 8n) });
+    w.applySpeculative([sync(p)], ptx(1));
+    expect(w.applySpeculative([sync(p)], ptx(2))).toEqual([]);
+    expect(p.dirty).toBe(true);
+    expect(w.stats.speculativeConflicts).toBe(1);
+    // Two pools carrying different pending txs: a route through both can't be priced.
+    w.applySpeculative([sync(q)], ptx(3));
+    expect(w.pendingFor([p.meta.address, q.meta.address])).toBe('conflict');
+    w.stop();
+  });
+
+  it('the speculator simulates a flagged tx and hands its logs to the watcher', async () => {
+    const applied: { n: number; hash: Hex }[] = [];
+    const s = new FeedSpeculator({
+      client: {} as never,
+      logger: nullLogger,
+      watcher: { applySpeculative: (logs, tx) => (applied.push({ n: logs.length, hash: tx.hash }), logs.length ? ['x'] : []) },
+      simulate: async () => ({ ok: true, logs: [{ address: `0x${'cc'.repeat(20)}`, topics: [TOPIC.UNIV2_SYNC as Hex], data: '0x' }] }),
+    });
+    // A real signed tx (EIP-1559, chain 42161) so sender recovery runs.
+    const { privateKeyToAccount } = await import('viem/accounts');
+    const acct = privateKeyToAccount(`0x${'11'.repeat(32)}`);
+    const raw = await acct.signTransaction({ chainId: 42161, type: 'eip1559', to: `0x${'cc'.repeat(20)}`, data: '0x1234', nonce: 0, gas: 200_000n, maxFeePerGas: 1n, maxPriorityFeePerGas: 0n });
+    await s.onFlagged({ seq: 1, hash: `0x${'dd'.repeat(32)}`, raw: Buffer.from(raw.slice(2), 'hex') });
+    expect(applied).toEqual([{ n: 1, hash: `0x${'dd'.repeat(32)}` }]);
+    expect(s.stats).toMatchObject({ flagged: 1, simulated: 1, applied: 1 });
+    // Garbage bytes are counted, not thrown.
+    await s.onFlagged({ seq: 2, hash: `0x${'ee'.repeat(32)}`, raw: new Uint8Array([1, 2, 3]) });
+    expect(s.stats.undecodable).toBe(1);
+  });
+});

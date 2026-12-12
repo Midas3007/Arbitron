@@ -275,6 +275,40 @@ describe('TxBroadcaster', () => {
     expect(Number(((c!.maxSqrtPriceX96 - q) * 1_000_000n) / q)).toBeCloseTo(500, -1);
   });
 
+  it('feed trading: simulates after the pending feed tx and checks prices after it', async () => {
+    const seen: unknown[] = [];
+    const q = 79_228_162_514_264_337_593_543_950_336n;
+    const tx = { hash: `0x${'ab'.repeat(32)}` as Hex, from: ANVIL_ADDR, to: POOL, data: '0x' as Hex, value: 0n, gas: 100_000n };
+    const { b, stop } = harness({}, { dryRun: true, priceCheckToleranceBps: 10 }, undefined, {
+      simulator: { simulate: async (r) => (seen.push(r.preceding), { ok: true, profit: 10_000_000n, gasUsed: 450_000n }) },
+      pendingFor: () => ({ tx, sqrtByPool: new Map([[POOL.toLowerCase(), q * 2n]]) }),
+    });
+    const out = await b.submit(req);
+    if (out.status !== 'dry-run') throw new Error(out.status);
+    expect(seen[0]).toBe(tx);
+    const c = out.assessment.plan.checks.find((x) => x.pool === POOL)!;
+    expect(c.minSqrtPriceX96 < q * 2n && c.maxSqrtPriceX96 > q * 2n).toBe(true);
+    const { b: b2 } = harness({}, { dryRun: true }, undefined, { pendingFor: () => 'conflict' });
+    const out2 = await b2.submit(req);
+    stop();
+    expect(out2.status).toBe('skipped');
+  });
+
+  it('bid policy: skips where rivals pay too much; contested share sets the tip', async () => {
+    const policy = { contestedWindowMs: 3_600_000, rivalSkipCostPct: 60, contestedShareBps: 2_000 };
+    const { b, stop } = harness({}, { dryRun: true, bidPolicy: policy }, undefined, { bidContext: () => ({ contested: true, rivalCostPct: 80 }) });
+    const out = await b.submit(req);
+    expect(out.status).toBe('skipped');
+    const low = harness({}, { dryRun: true, bidPolicy: policy }, undefined, { bidContext: () => ({ contested: true, rivalCostPct: 10 }) });
+    const def = harness({}, { dryRun: true }, undefined, { bidContext: () => ({ contested: true, rivalCostPct: 10 }) });
+    const [o1, o2] = [await low.b.submit(req), await def.b.submit(req)];
+    stop();
+    low.stop();
+    def.stop();
+    if (o1.status !== 'dry-run' || o2.status !== 'dry-run') throw new Error('expected dry runs');
+    expect(o1.assessment.bid.maxPriorityFeePerGas).toBeLessThan(o2.assessment.bid.maxPriorityFeePerGas);
+  });
+
   it('caps the tip on unchecked trades', async () => {
     const { b, stop } = harness({}, { dryRun: true, uncheckedMaxPriorityFeePerGas: 1_000n });
     const out = await b.submit(req);

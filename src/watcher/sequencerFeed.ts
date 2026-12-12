@@ -111,6 +111,8 @@ export interface FeedMeterOptions {
   /** How long a feed tx is remembered while waiting for its block (ms). */
   keepMs?: number;
   connect?: (url: string) => WebSocket;
+  /** Called for each flagged transaction (feed trading, TODO §6 step 2). */
+  onFlagged?: (t: FeedTx) => void;
 }
 
 const pct = (xs: number[], q: number) => {
@@ -152,7 +154,7 @@ export class SequencerFeedMeter {
     this.ws = ws;
     ws.on('open', () => {
       this.backoffMs = 1_000;
-      this.o.logger.info('sequencer feed connected (measuring only)');
+      this.o.logger.info('sequencer feed connected');
     });
     ws.on('message', (d: WebSocket.RawData) => this.onFrame(d.toString()));
     const down = () => {
@@ -178,7 +180,10 @@ export class SequencerFeedMeter {
       this.stats.txs++;
       this.stats.lastSeq = Math.max(this.stats.lastSeq, t.seq);
       const flagged = flagTx(t.raw, pools, this.o.tokens);
-      if (flagged) this.stats.flagged++;
+      if (flagged) {
+        this.stats.flagged++;
+        this.o.onFlagged?.(t);
+      }
       this.seen.set(t.hash.toLowerCase(), { at: now, flagged });
     }
     if (this.seen.size > 50_000 || this.stats.frames % 200 === 0) this.trim(now);

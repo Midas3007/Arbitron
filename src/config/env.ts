@@ -174,6 +174,12 @@ const engineSchema = z.object({
    * appear there than in blocks. Read-only; unset = off. Suggested: wss://arb1-feed.arbitrum.io/feed
    */
   ARBITRUM_SEQUENCER_FEED_URL: z.string().url().optional(),
+  /**
+   * TODO §6 steps 2-3: apply flagged feed transactions to our pool copies ahead of their block and
+   * trade behind them (simulated after them). Needs ARBITRUM_SEQUENCER_FEED_URL and an RPC with
+   * eth_simulateV1. Off by default: the feed is then only measured.
+   */
+  ARBITRUM_FEED_TRADING: bool.default(false),
   /** Receipt reads per minute for the race meter (it never competes with trading beyond this). */
   RACE_MAX_RECEIPTS_PER_MIN: z.coerce.number().int().min(1).max(3_000).default(120),
   /** Rival fills at or above this gross USD get a missed-gap record. */

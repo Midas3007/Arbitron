@@ -16,6 +16,7 @@ import {
   type Hex,
   type PublicClient,
 } from 'viem';
+import { simulateBlocks } from 'viem/actions';
 import { UNIFIED_EXECUTOR_ABI } from '../core/executorAbi.js';
 
 export interface SimRequest {
@@ -23,6 +24,11 @@ export interface SimRequest {
   to: Address;
   data: Hex;
   blockTag?: 'latest' | 'pending';
+  /**
+   * A transaction that will land just before ours (a sequencer-feed tx not yet in a block, TODO §6).
+   * When set, both run in one eth_simulateV1 block: first it, then ours.
+   */
+  preceding?: { from: Address; to: Address | null; data: Hex; value: bigint; gas: bigint };
 }
 
 export type SimResult =
@@ -48,6 +54,7 @@ export class EthCallSimulator implements Simulator {
   constructor(private readonly client: PublicClient) {}
 
   async simulate(req: SimRequest): Promise<SimResult> {
+    if (req.preceding) return this.simulateAfter(req, req.preceding);
     const blockTag = req.blockTag ?? 'latest';
     try {
       const [call, gas] = await Promise.all([
@@ -60,6 +67,34 @@ export class EthCallSimulator implements Simulator {
     } catch (e) {
       // Re-run as a contract simulation to get a decoded custom error.
       return { ok: false, ...(await this.decodeError(req, e)) };
+    }
+  }
+
+  /** Ours after `pre` in one simulated block. The node must support eth_simulateV1. */
+  private async simulateAfter(req: SimRequest, pre: NonNullable<SimRequest['preceding']>): Promise<SimResult> {
+    try {
+      const [blk] = await simulateBlocks(this.client, {
+        blockTag: req.blockTag ?? 'latest',
+        blocks: [
+          {
+            calls: [
+              { account: pre.from, to: pre.to, data: pre.data, value: pre.value, gas: pre.gas },
+              { account: req.from, to: req.to, data: req.data },
+            ],
+          },
+        ],
+      });
+      const [first, ours] = blk?.calls ?? [];
+      if (!first || first.status !== 'success') return { ok: false, error: 'the feed transaction itself fails in simulation' };
+      if (!ours) return { ok: false, error: 'no result for our call' };
+      if (ours.status !== 'success') {
+        const err = (ours as { error?: unknown }).error;
+        return { ok: false, ...describeRevert(err ?? new Error('reverted after the feed transaction')) };
+      }
+      const profit = decodeFunctionResult({ abi: UNIFIED_EXECUTOR_ABI, functionName: 'execute', data: ours.data }) as bigint;
+      return { ok: true, profit, gasUsed: ours.gasUsed };
+    } catch (e) {
+      return { ok: false, error: `simulate after feed tx: ${describeRevert(e).error}` };
     }
   }
 

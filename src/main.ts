@@ -19,6 +19,7 @@ import type { ChainKey, TokenInfo } from './config/types.js';
 import { broadcasterConfigFromEnv } from './core/broadcasterConfig.js';
 import { CircuitBreaker } from './core/circuitBreaker.js';
 import { applyExecutorGate } from './config/executorGate.js';
+import { FeedSpeculator } from './watcher/feedSpeculator.js';
 import { SequencerFeedMeter } from './watcher/sequencerFeed.js';
 import { MorphoWorker } from './workers/morphoWorker.js';
 import { makeKillSwitch } from './core/killSwitch.js';
@@ -170,6 +171,8 @@ async function startChain(key: ChainKey, env: EngineEnv, log: Logger, alerter: A
     broadcaster = new TxBroadcaster({
       // Bid policy (TODO §4): the race meter tells whether a route's pools are contested.
       bidContext: (pools, grossUsd) => race?.bidContext(pools, grossUsd, env.TIP_CONTESTED_WINDOW_MIN * 60_000) ?? {},
+      // Feed trading (TODO §6): routes priced after a pending feed tx are simulated after it.
+      pendingFor: key === 'arbitrum' && env.ARBITRUM_FEED_TRADING ? (pools) => watcher.pendingFor(pools) : undefined,
       chain: cfg,
       client,
       simulator,
@@ -274,11 +277,16 @@ async function startChain(key: ChainKey, env: EngineEnv, log: Logger, alerter: A
       stopExtra.push(() => swaps.stop());
     }
   }
-  // Sequencer feed, measured only (TODO 15 Dec §6): no effect on trading.
+  // Sequencer feed (TODO 15 Dec §6): measured always; traded on only with ARBITRUM_FEED_TRADING=true.
+  if (key === 'arbitrum' && env.ARBITRUM_FEED_TRADING && !env.ARBITRUM_SEQUENCER_FEED_URL) clog.warn('ARBITRUM_FEED_TRADING is on but ARBITRUM_SEQUENCER_FEED_URL is empty; feed trading stays off');
   let seqFeed: SequencerFeedMeter | undefined;
+  let feedSpec: FeedSpeculator | undefined;
   if (key === 'arbitrum' && env.ARBITRUM_SEQUENCER_FEED_URL) {
     const strip = (a: string) => a.toLowerCase().slice(2);
+    if (env.ARBITRUM_FEED_TRADING) feedSpec = new FeedSpeculator({ client, watcher, logger: clog.child({ part: 'feed-trading' }) });
+    const spec = feedSpec;
     const m = new SequencerFeedMeter({
+      onFlagged: spec ? (t) => void spec.onFlagged(t) : undefined,
       url: env.ARBITRUM_SEQUENCER_FEED_URL,
       logger: clog.child({ part: 'seq-feed' }),
       pools: () => new Set([...watcher.pools.values()].filter((p) => p.meta.kind !== 'uniV4').map((p) => strip(p.meta.address))),
@@ -438,6 +446,7 @@ async function startChain(key: ChainKey, env: EngineEnv, log: Logger, alerter: A
         ...(race?.statusFields() ?? {}),
         ...(liq?.statusFields() ?? {}),
         ...(seqFeed?.statusFields() ?? {}),
+        ...(feedSpec?.statusFields() ?? {}),
         ...(morphoW?.statusFields() ?? {}),
         watcher: watcher.stats,
         engine: engine.stats,

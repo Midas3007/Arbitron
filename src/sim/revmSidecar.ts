@@ -65,6 +65,7 @@ export class RevmSidecarSimulator implements Simulator {
   }
 
   async simulate(req: SimRequest): Promise<SimResult> {
+    if (req.preceding) return this.o.fallback.simulate(req); // the sidecar can't run a tx before ours
     const r = await this.ask(req);
     if (r) {
       const head = this.o.head?.();

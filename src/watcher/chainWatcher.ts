@@ -23,6 +23,22 @@ import { getLogsChunked, parseLog, type Feed, type FeedHandlers, type Head, type
 import { fetchStates } from './stateReader.js';
 
 const sig = (s: string): Hex => keccak256(toHex(s));
+
+/**
+ * A transaction seen on the sequencer feed but not yet in a block (TODO §6 step 2). Its effect is
+ * applied to our pool copies ahead of time; the trade we send must be simulated after it.
+ */
+export interface PendingTx {
+  hash: Hex;
+  from: Address;
+  to: Address | null;
+  data: Hex;
+  value: bigint;
+  gas: bigint;
+  seenAt: number;
+}
+
+type SpecPool = Pool & { lastLogIndex: number; pendingTx?: PendingTx };
 export const TOPIC = {
   UNIV2_SYNC: sig('Sync(uint112,uint112)'),
   AERO_SYNC: sig('Sync(uint256,uint256)'),
@@ -49,6 +65,10 @@ export interface WatcherStats {
   reconciles: number;
   reconcileMismatches: number;
   feedsUp: number;
+  /** Pools updated from a sequencer-feed tx ahead of its block (TODO §6). */
+  speculative: number;
+  /** Feed updates refused (second pending tx on a pool, or a log we can't apply exactly). */
+  speculativeConflicts: number;
 }
 
 export interface ChainWatcherOptions {
@@ -73,7 +93,7 @@ type UpdateListener = (changed: ReadonlySet<string>, head: Head | undefined) => 
 export class ChainWatcher {
   readonly pools = new Map<string, Pool>();
   head?: Head;
-  readonly stats: WatcherStats = { heads: 0, logs: 0, dupLogs: 0, applied: 0, refetches: 0, reorgs: 0, backfills: 0, reconciles: 0, reconcileMismatches: 0, feedsUp: 0 };
+  readonly stats: WatcherStats = { heads: 0, logs: 0, dupLogs: 0, applied: 0, refetches: 0, reorgs: 0, backfills: 0, reconciles: 0, reconcileMismatches: 0, feedsUp: 0, speculative: 0, speculativeConflicts: 0 };
 
   private readonly byAddr = new Map<string, Pool>();
   private readonly byV4 = new Map<string, Pool>();
@@ -249,62 +269,133 @@ export class ChainWatcher {
   }
 
   private apply(pool: Pool, l: RawLog): void {
-    const p = pool as Pool & { lastLogIndex: number };
+    const p = pool as SpecPool;
     if (l.blockNumber < p.block || (l.blockNumber === p.block && l.logIndex <= p.lastLogIndex)) return; // already reflected
+    const r = this.nextState(p, l);
+    if (r.next) {
+      p.state = r.next;
+      p.block = l.blockNumber;
+      p.lastLogIndex = l.logIndex;
+      p.updatedAtMs = this.now();
+      p.pendingTx = undefined; // a real log replaces any state applied from the feed
+      this.stats.applied++;
+      this.changed.add(p.meta.id);
+      this.scheduleFlush();
+    }
+    if (r.refetch) this.refetch([p.meta.id]);
+  }
+
+  /** The state a log leads to (null: nothing to apply), and whether the pool must be re-read. */
+  private nextState(p: Pick<Pool, 'meta' | 'state'>, l: Pick<RawLog, 'topics' | 'data'>): { next: PoolState | null; refetch: boolean } {
     const t0 = l.topics[0]?.toLowerCase();
     const s = p.state;
-    let next: PoolState | null = null;
-    let needsRefetch = false;
     switch (p.meta.kind) {
       case 'uniV2':
       case 'camelotV2':
       case 'aeroV2': {
         const want = p.meta.kind === 'aeroV2' ? TOPIC.AERO_SYNC : TOPIC.UNIV2_SYNC;
-        if (p.meta.kind === 'camelotV2' && t0 !== want.toLowerCase()) return this.refetch([p.meta.id]); // fee change etc.
-        if (t0 !== want.toLowerCase()) return; // Swap/Mint/Burn are followed by Sync in the same tx
-        if (s?.type !== 'v2') return this.refetch([p.meta.id]);
-        next = { ...s, reserve0: word(l.data, 0), reserve1: word(l.data, 1) };
-        break;
+        if (p.meta.kind === 'camelotV2' && t0 !== want.toLowerCase()) return { next: null, refetch: true }; // fee change etc.
+        if (t0 !== want.toLowerCase()) return { next: null, refetch: false }; // Swap/Mint/Burn are followed by Sync in the same tx
+        if (s?.type !== 'v2') return { next: null, refetch: true };
+        return { next: { ...s, reserve0: word(l.data, 0), reserve1: word(l.data, 1) }, refetch: false };
       }
       case 'uniV3':
       case 'slipstream':
       case 'pancakeV3': {
         const swapTopic = p.meta.kind === 'pancakeV3' ? TOPIC.PCS_SWAP : TOPIC.V3_SWAP;
         if (t0 === swapTopic.toLowerCase() && s?.type === 'cl') {
-          next = this.withSwap(s, word(l.data, 2), word(l.data, 3), word(l.data, 4));
-          needsRefetch = this.nearWindowEdge(next as ClState);
-        } else needsRefetch = true; // Mint / Burn / anything else: re-read ticks
-        break;
+          const next = this.withSwap(s, word(l.data, 2), word(l.data, 3), word(l.data, 4));
+          return { next, refetch: this.nearWindowEdge(next) };
+        }
+        return { next: null, refetch: true }; // Mint / Burn / anything else: re-read ticks
       }
       case 'algebra': {
         if (t0 === TOPIC.V3_SWAP.toLowerCase() && s?.type === 'cl') {
-          next = this.withSwap(s, word(l.data, 2), word(l.data, 3), word(l.data, 4));
-          needsRefetch = this.nearWindowEdge(next as ClState);
-        } else if ((t0 === TOPIC.ALGEBRA_FEE2.toLowerCase() || t0 === TOPIC.ALGEBRA_FEE1.toLowerCase()) && s?.type === 'cl') {
+          const next = this.withSwap(s, word(l.data, 2), word(l.data, 3), word(l.data, 4));
+          return { next, refetch: this.nearWindowEdge(next) };
+        }
+        if ((t0 === TOPIC.ALGEBRA_FEE2.toLowerCase() || t0 === TOPIC.ALGEBRA_FEE1.toLowerCase()) && s?.type === 'cl') {
           const f0 = word(l.data, 0);
           const f1 = t0 === TOPIC.ALGEBRA_FEE2.toLowerCase() ? word(l.data, 1) : f0;
-          next = { ...s, fee: f0, fee0to1: f0, fee1to0: f1 };
-        } else needsRefetch = true;
-        break;
+          return { next: { ...s, fee: f0, fee0to1: f0, fee1to0: f1 }, refetch: false };
+        }
+        return { next: null, refetch: true };
       }
       case 'uniV4': {
         if (t0 === TOPIC.V4_SWAP.toLowerCase() && s?.type === 'cl') {
-          next = this.withSwap(s, word(l.data, 2), word(l.data, 3), word(l.data, 4));
-          needsRefetch = this.nearWindowEdge(next as ClState);
-        } else needsRefetch = true;
-        break;
+          const next = this.withSwap(s, word(l.data, 2), word(l.data, 3), word(l.data, 4));
+          return { next, refetch: this.nearWindowEdge(next) };
+        }
+        return { next: null, refetch: true };
       }
     }
-    if (next) {
-      p.state = next;
-      p.block = l.blockNumber;
-      p.lastLogIndex = l.logIndex;
-      p.updatedAtMs = this.now();
-      this.stats.applied++;
-      this.changed.add(p.meta.id);
-      this.scheduleFlush();
+    return { next: null, refetch: false };
+  }
+
+  /**
+   * Applies a feed transaction's simulated logs to our pool copies before its block exists
+   * (TODO §6 step 2). The pool's block and log position stay as they were, so the real logs
+   * replace this state when the block lands; if they don't within ttlMs, the pool is re-read.
+   * A pool already carrying another pending transaction, or a log we can't apply exactly
+   * (liquidity change, tick-window edge), is marked dirty and re-read: not traded on a guess.
+   * Returns the ids of pools that changed.
+   */
+  applySpeculative(logs: readonly Pick<RawLog, 'address' | 'topics' | 'data'>[], tx: PendingTx, ttlMs = 3_000): string[] {
+    const byPool = new Map<SpecPool, Pick<RawLog, 'address' | 'topics' | 'data'>[]>();
+    for (const l of logs) {
+      const pool = this.route(l) as SpecPool | undefined;
+      if (pool) byPool.set(pool, [...(byPool.get(pool) ?? []), l]);
     }
-    if (needsRefetch) this.refetch([p.meta.id]);
+    const applied: string[] = [];
+    for (const [p, ls] of byPool) {
+      if (!this.isFresh(p)) continue;
+      let ok = !(p.pendingTx && p.pendingTx.hash !== tx.hash);
+      let st = p.state;
+      for (const l of ls) {
+        if (!ok) break;
+        const r = this.nextState({ meta: p.meta, state: st }, l);
+        if (r.refetch) ok = false;
+        else if (r.next) st = r.next;
+      }
+      if (!ok) {
+        this.stats.speculativeConflicts++;
+        p.dirty = true;
+        this.refetch([p.meta.id]);
+        continue;
+      }
+      if (st === p.state) continue;
+      p.state = st;
+      p.pendingTx = tx;
+      p.updatedAtMs = this.now();
+      this.stats.speculative++;
+      this.changed.add(p.meta.id);
+      applied.push(p.meta.id);
+    }
+    if (applied.length) {
+      this.scheduleFlush();
+      setTimeout(() => {
+        const stale = applied.filter((id) => (this.pools.get(id) as SpecPool | undefined)?.pendingTx?.hash === tx.hash);
+        if (stale.length) this.refetch(stale);
+      }, ttlMs).unref?.();
+    }
+    return applied;
+  }
+
+  /**
+   * The feed transaction a route has to be simulated after, from its pool addresses: undefined
+   * when none of them carries one, 'conflict' when they carry different ones.
+   */
+  pendingFor(poolAddrs: readonly string[]): { tx: PendingTx; sqrtByPool: Map<string, bigint> } | 'conflict' | undefined {
+    let tx: PendingTx | undefined;
+    const sqrtByPool = new Map<string, bigint>();
+    for (const a of poolAddrs) {
+      const p = this.byAddr.get(a.toLowerCase()) as SpecPool | undefined;
+      if (!p?.pendingTx) continue;
+      if (tx && tx.hash !== p.pendingTx.hash) return 'conflict';
+      tx = p.pendingTx;
+      if (p.state?.type === 'cl') sqrtByPool.set(a.toLowerCase(), p.state.sqrtPriceX96);
+    }
+    return tx ? { tx, sqrtByPool } : undefined;
   }
 
   private withSwap(s: ClState, sqrt: bigint, liq: bigint, tickWord: bigint): ClState {
@@ -356,7 +447,8 @@ export class ChainWatcher {
           }
           p.state = st ?? null;
           p.block = at;
-          (p as Pool & { lastLogIndex: number }).lastLogIndex = FETCHED;
+          (p as SpecPool).lastLogIndex = FETCHED;
+          (p as SpecPool).pendingTx = undefined;
           p.updatedAtMs = this.now();
           p.dirty = st === null || st === undefined;
           this.changed.add(p.meta.id);
@@ -402,12 +494,13 @@ export class ChainWatcher {
     this.stats.reconciles++;
     const mismatched: string[] = [];
     for (const p of pools) {
-      if (p.block > at || p.dirty) continue;
+      // A pool carrying a feed tx ahead of its block is skipped; its own re-read follows.
+      if (p.block > at || p.dirty || (p as SpecPool).pendingTx) continue;
       const fresh = states.get(p.meta.id) ?? null;
       if (p.block === at && !sameState(p.state, fresh)) mismatched.push(p.meta.id);
       p.state = fresh;
       p.block = at;
-      (p as Pool & { lastLogIndex: number }).lastLogIndex = FETCHED;
+      (p as SpecPool).lastLogIndex = FETCHED;
       p.updatedAtMs = this.now();
       p.dirty = fresh === null;
       this.changed.add(p.meta.id);

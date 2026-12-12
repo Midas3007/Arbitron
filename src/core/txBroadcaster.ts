@@ -88,6 +88,11 @@ export interface BroadcasterDeps {
   /** Returns a reason to halt live trading (kill switch), or null. */
   killSwitch?: () => string | null;
   gasTracker?: GasTracker;
+  /**
+   * Sequencer-feed tx a route's pools are already priced after (TODO §6): the trade is simulated
+   * after it, and its price checks use the pools' state after it. 'conflict': two different ones.
+   */
+  pendingFor?: (pools: readonly string[]) => { tx: { hash: Hex; from: Address; to: Address | null; data: Hex; value: bigint; gas: bigint }; sqrtByPool: Map<string, bigint> } | 'conflict' | undefined;
   /** Race-meter view for the bid policy: is a route's pool contested, what do rivals pay there. */
   bidContext?: (pools: readonly string[], grossUsd: number) => { contested?: boolean; rivalCostPct?: number };
   /** Injectable for tests. */
@@ -274,14 +279,18 @@ export class TxBroadcaster {
     const nowSec = Math.floor(t0 / 1000);
     const draft: Plan = { ...req.plan, deadline: BigInt(nowSec + cfg.deadlineSec) };
     const draftData = encodeExecute(req.strategyId, draft);
+    const routePools = draft.hops.map((h) => h.pool.toLowerCase()).filter((p) => p !== ZERO);
+    const pend = this.d.pendingFor?.(routePools);
+    if (pend === 'conflict') return this.skip(req, 'two different feed transactions pending on this route');
+    if (pend) this.d.logger.debug({ id: req.id, after: pend.tx.hash }, 'pricing after a sequencer-feed transaction');
 
     const [sim, block, tokenUsd, nativeUsd, balance, autoChecks] = await Promise.all([
-      simulator.simulate({ from: this.d.wallet, to: this.d.executor, data: draftData }),
+      simulator.simulate({ from: this.d.wallet, to: this.d.executor, data: draftData, preceding: pend?.tx }),
       client.getBlock({ blockTag: 'latest' }),
       prices.usd(token.address),
       prices.usd(chain.wrappedNative),
       client.getBalance({ address: this.d.wallet }),
-      req.plan.checks.length > 0 ? Promise.resolve(req.plan.checks) : this.autoPriceChecks(req.plan),
+      req.plan.checks.length > 0 ? Promise.resolve(req.plan.checks) : this.autoPriceChecks(req.plan, pend?.sqrtByPool),
     ]);
     if (!sim.ok) return this.skip(req, `simulation reverted: ${sim.error}`);
     if (req.expectedProfit !== undefined && req.expectedProfit > 0n) {
@@ -318,8 +327,7 @@ export class TxBroadcaster {
     let maxTip = cfg.maxPriorityFeePerGas;
     if (chain.ordering !== 'fcfs-timeboost' && cfg.bidPolicy && policyActive(cfg.bidPolicy)) {
       const grossUsd = toUsd(sim.profit, token.decimals, tokenUsd);
-      const pools = draft.hops.map((h) => h.pool.toLowerCase()).filter((p) => p !== ZERO);
-      const ctx = this.d.bidContext?.(pools, grossUsd) ?? {};
+      const ctx = this.d.bidContext?.(routePools, grossUsd) ?? {};
       const pol = applyBidPolicy({ shareBps, maxTipWei: maxTip }, cfg.bidPolicy, { now: t0, grossUsd, ...ctx });
       if (pol.skip) return this.skip(req, pol.skip);
       if (pol.notes.length) this.d.logger.debug({ id: req.id, policy: pol.notes }, 'bid policy');
@@ -400,7 +408,7 @@ export class TxBroadcaster {
    * If any pool has moved more than the tolerance by the time the tx executes, it reverts with
    * GapGone for ~40k gas instead of burning the whole route (~480k on Base).
    */
-  private async autoPriceChecks(plan: Plan): Promise<readonly PriceCheck[]> {
+  private async autoPriceChecks(plan: Plan, sqrtAfterFeed?: Map<string, bigint>): Promise<readonly PriceCheck[]> {
     const bps = this.d.cfg.priceCheckToleranceBps ?? 0;
     if (bps <= 0) return [];
     const pools = [...new Set(plan.hops.filter((h) => V3_LIKE.has(h.venue)).map((h) => h.pool))].slice(0, MAX_PRICE_CHECKS);
@@ -408,7 +416,8 @@ export class TxBroadcaster {
     await Promise.all(
       pools.map(async (pool) => {
         try {
-          const sqrtP = await this.d.client.readContract({ address: pool, abi: SLOT0_ABI, functionName: 'slot0' });
+          // After a pending feed tx the chain's slot0 is the old price; use the price after it.
+          const sqrtP = sqrtAfterFeed?.get(pool.toLowerCase()) ?? (await this.d.client.readContract({ address: pool, abi: SLOT0_ABI, functionName: 'slot0' }));
           const { min, max } = sqrtBand(sqrtP, bps);
           out.push({ pool, minSqrtPriceX96: min, maxSqrtPriceX96: max });
         } catch {
