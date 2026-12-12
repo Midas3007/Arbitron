@@ -8,7 +8,7 @@ import type { ExecutionRequest } from '../../src/core/txBroadcaster.js';
 import type { FlashBook } from '../../src/engine/flash.js';
 import { nullLogger } from '../../src/utils/logger.js';
 import { amountOut, type Pool } from '../../src/venues/pools.js';
-import { LiquidationWorker, type LiquidationConfig } from '../../src/workers/liquidationWorker.js';
+import { effectiveBonusBps, LiquidationWorker, type LiquidationConfig } from '../../src/workers/liquidationWorker.js';
 import { cbBTC, tok, tokens, USDC, v2Pool, WETH } from '../engine/helpers.js';
 
 const AAVE = {
@@ -36,7 +36,16 @@ interface Position {
 }
 
 /** A fake chain: Aave reserves WETH (5% bonus, 10% protocol fee) / USDC / cbBTC, oracle prices, positions. */
-function fakeClient(o: { positions: Record<string, Position>; logs?: { block: bigint; user: Address }[]; maxSpan?: bigint; head?: bigint; zeroPrice?: Address }): PublicClient & { spans: bigint[] } {
+interface FakeEMode {
+  /** user -> E-mode category id */
+  users: Record<string, number>;
+  /** category id -> bonus (Aave format, e.g. 10_100) and the collateral reserve ids it covers */
+  categories: Record<number, { bonus: number; collateralIds: number[] }>;
+  /** Simulate a v3.0/3.1 pool: no bitmap getters; each reserve has one category. */
+  legacy?: { reserveCategory: Record<string, number>; priceSource?: Address };
+}
+
+function fakeClient(o: { positions: Record<string, Position>; logs?: { block: bigint; user: Address }[]; maxSpan?: bigint; head?: bigint; zeroPrice?: Address; emode?: FakeEMode }): PublicClient & { spans: bigint[] } {
   const prices: Record<string, bigint> = { [WETH.toLowerCase()]: 2_000n * 10n ** 8n, [USDC.toLowerCase()]: 10n ** 8n, [cbBTC.toLowerCase()]: 60_000n * 10n ** 8n };
   const reserves: Record<string, { decimals: bigint; bonus: bigint; fee: bigint }> = {
     [WETH.toLowerCase()]: { decimals: 18n, bonus: 10_500n, fee: 1_000n },
@@ -51,12 +60,29 @@ function fakeClient(o: { positions: Record<string, Position>; logs?: { block: bi
     getBlockNumber: async () => o.head ?? 1_000n,
     readContract: async ({ functionName, args }: { functionName: string; args?: readonly unknown[] }) => {
       if (functionName === 'getReservesList') return [WETH, USDC, cbBTC];
+      if (functionName === 'getReservesCount') return 3n;
+      if (functionName === 'getUserEMode') return BigInt(o.emode?.users[(args![0] as string).toLowerCase()] ?? 0);
+      if (functionName === 'getEModeCategoryCollateralConfig') {
+        if (o.emode?.legacy) throw new Error('no such function');
+        const c = o.emode!.categories[Number(args![0])]!;
+        return { ltv: 9_000, liquidationThreshold: 9_300, liquidationBonus: c.bonus };
+      }
+      if (functionName === 'getEModeCategoryCollateralBitmap') {
+        const c = o.emode!.categories[Number(args![0])]!;
+        return c.collateralIds.reduce((m, id) => m | (1n << BigInt(id)), 0n);
+      }
+      if (functionName === 'getEModeCategoryData') {
+        const c = o.emode!.categories[Number(args![0])]!;
+        return { ltv: 9_000, liquidationThreshold: 9_300, liquidationBonus: c.bonus, priceSource: o.emode?.legacy?.priceSource ?? '0x0000000000000000000000000000000000000000', label: 'x' };
+      }
       if (functionName === 'getAssetsPrices') return (args![0] as Address[]).map((a) => (a.toLowerCase() === o.zeroPrice?.toLowerCase() ? 0n : prices[a.toLowerCase()]!));
       throw new Error(`readContract ${functionName}`);
     },
     multicall: async ({ contracts }: { contracts: { functionName: string; args: readonly unknown[] }[] }) =>
       contracts.map(({ functionName, args }) => {
-        const a = (args[0] as string).toLowerCase();
+        if (functionName === 'getReserveAddressById') return { status: 'success', result: [WETH, USDC, cbBTC][Number(args[0])] };
+        const a = String(args[0]).toLowerCase();
+        if (functionName === 'getReserveEModeCategory') return o.emode?.legacy ? { status: 'success', result: BigInt(o.emode.legacy.reserveCategory[a] ?? 0) } : { status: 'failure' };
         if (functionName === 'getReserveConfigurationData') return { status: 'success', result: [reserves[a]!.decimals, 8_000n, 8_300n, reserves[a]!.bonus, 1_500n, true, true, false, true, false] };
         if (functionName === 'getLiquidationProtocolFee') return { status: 'success', result: reserves[a]!.fee };
         if (functionName === 'getUserReserveData') {
@@ -134,6 +160,46 @@ describe('LiquidationWorker pricing', () => {
     expect(opp.plan.hops).toHaveLength(1);
     expect(opp.plan.hops[0]!.tokenIn).toBe(WETH);
     expect(decodeLiquidation(opp.plan.extra)).toEqual({ collateralAsset: WETH, debtAsset: USDC, user: getAddress(ALICE), debtToCover: ask });
+  });
+
+  describe('E-mode borrowers (audit M2)', () => {
+    const alice = (emode: FakeEMode) =>
+      fakeClient({ emode, positions: { [ALICE.toLowerCase()]: { coll: { [WETH.toLowerCase()]: 6n * E18 }, debt: { [USDC.toLowerCase()]: usdc(10_000) }, hf: 97n * 10n ** 16n, debtBase: 10_000n * 10n ** 8n } } });
+
+    it("uses the category's bonus when the seized collateral is in the user's category (v3.2+ bitmap)", async () => {
+      const { w, priv } = makeWorker(alice({ users: { [ALICE.toLowerCase()]: 1 }, categories: { 1: { bonus: 10_100, collateralIds: [0] } } }), [wethUsdc]);
+      await priv.loadReserves();
+      const opp = (await w.build(ALICE, 97n * 10n ** 16n))!;
+      expect(opp.bonusBps).toBe(100);
+      // 5000 USDC at $2000 + 1% = 2.525 WETH; the protocol keeps 10% of the 0.025 bonus
+      expect(opp.expectedCollateral).toBe(2_522_500_000_000_000_000n);
+    });
+
+    it("keeps the reserve's bonus when the collateral is outside the user's category", async () => {
+      const { w, priv } = makeWorker(alice({ users: { [ALICE.toLowerCase()]: 1 }, categories: { 1: { bonus: 10_100, collateralIds: [2] } } }), [wethUsdc]);
+      await priv.loadReserves();
+      const opp = (await w.build(ALICE, 97n * 10n ** 16n))!;
+      expect(opp.bonusBps).toBe(500);
+      expect(opp.expectedCollateral).toBe(2_612_500_000_000_000_000n);
+    });
+
+    it('older pools (v3.0/3.1): the reserve-level category decides; a category price source is skipped', async () => {
+      const legacy = { users: { [ALICE.toLowerCase()]: 1 }, categories: { 1: { bonus: 10_200, collateralIds: [] } }, legacy: { reserveCategory: { [WETH.toLowerCase()]: 1 } } };
+      const a = makeWorker(alice(legacy), [wethUsdc]);
+      await a.priv.loadReserves();
+      expect((await a.w.build(ALICE, 97n * 10n ** 16n))!.bonusBps).toBe(200);
+      const b = makeWorker(alice({ ...legacy, legacy: { ...legacy.legacy, priceSource: '0x00000000000000000000000000000000000000ff' as Address } }), [wethUsdc]);
+      await b.priv.loadReserves();
+      expect(await b.w.build(ALICE, 97n * 10n ** 16n)).toBeNull();
+    });
+
+    it('effectiveBonusBps', () => {
+      const r = { asset: WETH, decimals: 18, bonusBps: 500, protocolFeeBps: 0, id: 3 };
+      expect(effectiveBonusBps(r, undefined)).toBe(500);
+      expect(effectiveBonusBps(r, { id: 2, bonusBps: 100, bitmap: 1n << 3n })).toBe(100);
+      expect(effectiveBonusBps(r, { id: 2, bonusBps: 100, bitmap: 1n << 4n })).toBe(500);
+      expect(effectiveBonusBps({ ...r, id: undefined, legacyEMode: 2 }, { id: 2, bonusBps: 100 })).toBe(100);
+    });
   });
 
   it('HF under 0.95: the whole debt is covered', async () => {

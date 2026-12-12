@@ -38,11 +38,19 @@ const POOL_ABI = parseAbi([
   'function getUserAccountData(address) view returns (uint256 totalCollateralBase, uint256 totalDebtBase, uint256 availableBorrowsBase, uint256 currentLiquidationThreshold, uint256 ltv, uint256 healthFactor)',
   'function getReservesList() view returns (address[])',
   'function getUserEMode(address) view returns (uint256)',
+  'function getReservesCount() view returns (uint256)',
+  'function getReserveAddressById(uint16 id) view returns (address)',
+  // Aave v3.2+: E-mode categories hold their own LT / bonus and a bitmap of the collateral reserves they cover.
+  'function getEModeCategoryCollateralConfig(uint8 id) view returns ((uint16 ltv, uint16 liquidationThreshold, uint16 liquidationBonus))',
+  'function getEModeCategoryCollateralBitmap(uint8 id) view returns (uint128)',
+  // Aave v3.0 / v3.1: one category per reserve, and an optional category price source.
+  'function getEModeCategoryData(uint8 id) view returns ((uint16 ltv, uint16 liquidationThreshold, uint16 liquidationBonus, address priceSource, string label))',
 ]);
 const DP_ABI = parseAbi([
   'function getUserReserveData(address asset, address user) view returns (uint256 currentATokenBalance, uint256 currentStableDebt, uint256 currentVariableDebt, uint256 principalStableDebt, uint256 scaledVariableDebt, uint256 stableBorrowRate, uint256 liquidityRate, uint40 stableRateLastUpdated, bool usageAsCollateralEnabled)',
   'function getReserveConfigurationData(address asset) view returns (uint256 decimals, uint256 ltv, uint256 liquidationThreshold, uint256 liquidationBonus, uint256 reserveFactor, bool usageAsCollateralEnabled, bool borrowingEnabled, bool stableBorrowRateEnabled, bool isActive, bool isFrozen)',
   'function getLiquidationProtocolFee(address asset) view returns (uint256)',
+  'function getReserveEModeCategory(address asset) view returns (uint256)',
 ]);
 /** Aave LiquidationLogic: MIN_BASE_MAX_CLOSE_FACTOR_THRESHOLD and MIN_LEFTOVER_BASE (USD, 8 decimals). */
 const MIN_FULL_BASE = 2_000n * 10n ** 8n;
@@ -104,13 +112,47 @@ interface ReserveInfo {
   decimals: number;
   bonusBps: number; // e.g. 500 = 5% (Aave stores 10500)
   protocolFeeBps: number; // share of the bonus kept by the protocol
+  /** Aave reserve id (bit position in E-mode collateral bitmaps). */
+  id?: number;
+  /** Aave v3.0/3.1 only: the one E-mode category this reserve belongs to (0 = none). */
+  legacyEMode?: number;
 }
+
+/**
+ * An E-mode category as liquidation sees it (audit 12 Dec, M2). Aave's LiquidationLogic pays the
+ * category's bonus instead of the reserve's when the borrower is in that category AND the
+ * collateral being seized belongs to it (v3.2+: is set in the category's collateral bitmap;
+ * v3.0/3.1: the reserve's own category equals the user's). Health factors already include E-mode,
+ * because we read them from the pool.
+ */
+export interface EModeCategory {
+  id: number;
+  bonusBps: number;
+  /** Reserve ids covered as collateral (v3.2+). */
+  bitmap?: bigint;
+  /** v3.0/3.1: a category price source we don't model; such users are skipped. */
+  ownPriceSource?: boolean;
+}
+
+/** The bonus Aave pays for seizing `collateral` from a borrower in `cat` (undefined = not in E-mode). */
+export function effectiveBonusBps(collateral: ReserveInfo, cat: EModeCategory | undefined): number {
+  if (!cat || cat.id === 0) return collateral.bonusBps;
+  const inCat =
+    cat.bitmap !== undefined
+      ? collateral.id !== undefined && ((cat.bitmap >> BigInt(collateral.id)) & 1n) === 1n
+      : collateral.legacyEMode === cat.id;
+  return inCat ? cat.bonusBps : collateral.bonusBps;
+}
+
+const EMODE_TTL_MS = 3_600_000;
 
 export interface LiquidationOpportunity {
   user: Address;
   hf: number;
   debt: ReserveInfo;
   collateral: ReserveInfo;
+  /** The liquidation bonus used (the E-mode category's where Aave applies it). */
+  bonusBps: number;
   debtToCover: bigint;
   expectedCovered: bigint;
   expectedCollateral: bigint;
@@ -121,12 +163,14 @@ export interface LiquidationOpportunity {
 }
 
 export class LiquidationWorker {
-  readonly stats = { users: 0, active: 0, hot: 0, liquidatable: 0, sweeps: 0, hotSweeps: 0, lastHfMin: Infinity, scannedTo: 0n, noRoute: 0, noFlash: 0, belowMin: 0, dust: 0, submitted: 0, errors: 0, priceTriggers: 0 };
+  readonly stats = { users: 0, active: 0, hot: 0, liquidatable: 0, sweeps: 0, hotSweeps: 0, lastHfMin: Infinity, scannedTo: 0n, noRoute: 0, noFlash: 0, belowMin: 0, dust: 0, submitted: 0, errors: 0, priceTriggers: 0, eModeBuilt: 0, eModeSkipped: 0 };
   private users = new Set<string>();
   /** user -> last health factor (1e18 = 1.0); users with no debt are dropped after a full sweep. */
   private readonly hf = new Map<string, bigint>();
   private reserves = new Map<string, ReserveInfo>();
   private reserveList: Address[] = [];
+  /** E-mode categories by id, re-read hourly (governance can change bonuses). */
+  private readonly emodes = new Map<number, { cat: EModeCategory | null; at: number }>();
   private lastBlock: bigint | undefined;
   private span: bigint;
   private readonly timers: NodeJS.Timeout[] = [];
@@ -210,7 +254,59 @@ export class LiquidationWorker {
       });
     });
     this.reserveList = list.map((a) => getAddress(a));
+    await this.loadReserveIds(list).catch((e) => this.o.logger.warn({ err: (e as Error).message.split('\n')[0] }, 'aave reserve ids not loaded; E-mode borrowers will be skipped'));
     this.o.logger.info({ reserves: this.reserves.size, tradeable: [...this.reserves.keys()].filter((a) => this.tok.has(a)).length }, 'aave reserves loaded');
+  }
+
+  /** Reserve ids (v3.2+ bitmaps) and, for older pools, each reserve's own E-mode category. */
+  private async loadReserveIds(list: readonly Address[]): Promise<void> {
+    const c = this.o.client;
+    const count = Number(await c.readContract({ address: this.o.aave.pool, abi: POOL_ABI, functionName: 'getReservesCount' }));
+    const ids = Array.from({ length: Math.min(count, 256) }, (_, i) => i);
+    const addrs = (await c.multicall({
+      contracts: ids.map((id) => ({ address: this.o.aave.pool, abi: POOL_ABI, functionName: 'getReserveAddressById', args: [id] })),
+      allowFailure: true,
+    } as never)) as { status: string; result?: unknown }[];
+    ids.forEach((id, i) => {
+      const a = addrs[i];
+      if (a?.status !== 'success') return;
+      const r = this.reserves.get(String(a.result).toLowerCase());
+      if (r) r.id = id;
+    });
+    const legacy = (await c.multicall({
+      contracts: list.map((a) => ({ address: this.o.aave.dataProvider, abi: DP_ABI, functionName: 'getReserveEModeCategory', args: [a] })),
+      allowFailure: true,
+    } as never)) as { status: string; result?: unknown }[];
+    list.forEach((a, i) => {
+      const r = this.reserves.get(a.toLowerCase());
+      if (r && legacy[i]?.status === 'success') r.legacyEMode = Number(legacy[i]!.result as bigint);
+    });
+  }
+
+  /** The E-mode category `id`, from cache or the pool. null = unreadable (skip such borrowers). */
+  async eModeCategory(id: number): Promise<EModeCategory | null> {
+    const hit = this.emodes.get(id);
+    if (hit && this.clock() - hit.at < EMODE_TTL_MS) return hit.cat;
+    const c = this.o.client;
+    const pool = this.o.aave.pool;
+    let cat: EModeCategory | null = null;
+    try {
+      const [cfg, bitmap] = await Promise.all([
+        c.readContract({ address: pool, abi: POOL_ABI, functionName: 'getEModeCategoryCollateralConfig', args: [id] }) as Promise<{ liquidationBonus: number }>,
+        c.readContract({ address: pool, abi: POOL_ABI, functionName: 'getEModeCategoryCollateralBitmap', args: [id] }) as Promise<bigint>,
+      ]);
+      cat = { id, bonusBps: Number(cfg.liquidationBonus) - 10_000, bitmap };
+    } catch {
+      try {
+        const d = (await c.readContract({ address: pool, abi: POOL_ABI, functionName: 'getEModeCategoryData', args: [id] })) as { liquidationBonus: number; priceSource: Address };
+        cat = { id, bonusBps: Number(d.liquidationBonus) - 10_000, ownPriceSource: d.priceSource !== '0x0000000000000000000000000000000000000000' };
+      } catch (e) {
+        this.o.logger.warn({ id, err: (e as Error).message.split('\n')[0] }, 'aave E-mode category unreadable');
+      }
+    }
+    if (cat && cat.bonusBps < 0) cat = null; // a category with no bonus set can't be liquidated into
+    this.emodes.set(id, { cat, at: this.clock() });
+    return cat;
   }
 
   private mining: Promise<void> | undefined;
@@ -384,10 +480,29 @@ export class LiquidationWorker {
     const assets = this.reserveList.filter((a) => this.tok.has(a.toLowerCase()) && this.reserves.has(a.toLowerCase()));
     if (!assets.length) return null;
     const c = this.o.client;
-    const [data, prices] = await Promise.all([
+    const [data, prices, eModeId] = await Promise.all([
       c.multicall({ contracts: assets.map((a) => ({ address: this.o.aave.dataProvider, abi: DP_ABI, functionName: 'getUserReserveData', args: [a, user] })), allowFailure: true } as never) as Promise<{ status: string; result?: readonly unknown[] }[]>,
       c.readContract({ address: this.o.aave.oracle, abi: ORACLE_ABI, functionName: 'getAssetsPrices', args: [assets] }) as Promise<readonly bigint[]>,
+      c.readContract({ address: this.o.aave.pool, abi: POOL_ABI, functionName: 'getUserEMode', args: [user] }).then(
+        (x) => Number(x as bigint),
+        () => -1,
+      ),
     ]);
+    // E-mode (audit M2): price the seized collateral with the category's bonus where Aave does.
+    let cat: EModeCategory | undefined;
+    if (eModeId < 0) {
+      this.stats.eModeSkipped++;
+      return null; // can't tell: a wrong bonus would misprice the plan
+    }
+    if (eModeId > 0) {
+      const got = await this.eModeCategory(eModeId);
+      if (!got || got.ownPriceSource) {
+        this.stats.eModeSkipped++;
+        return null;
+      }
+      cat = got;
+      this.stats.eModeBuilt++;
+    }
     type Pos = { r: ReserveInfo; price: bigint; coll: bigint; debt: bigint; collEnabled: boolean };
     const pos: Pos[] = [];
     assets.forEach((a, i) => {
@@ -406,7 +521,8 @@ export class LiquidationWorker {
     for (const d of debts.slice(0, 2)) {
       for (const k of colls.slice(0, 2)) {
         if (d.r.asset === k.r.asset) continue;
-        const opp = this.price(user, hf, d, k, totalDebtBase);
+        if (cat?.bitmap !== undefined && k.r.id === undefined) continue; // can't tell which bonus applies
+        const opp = this.price(user, hf, d, k, totalDebtBase, effectiveBonusBps(k.r, cat));
         if (opp && (!best || opp.profitUsd > best.profitUsd)) best = opp;
       }
     }
@@ -419,6 +535,7 @@ export class LiquidationWorker {
     d: { r: ReserveInfo; price: bigint; debt: bigint },
     k: { r: ReserveInfo; price: bigint; coll: bigint },
     totalDebtBase: bigint,
+    bonusBps: number = k.r.bonusBps,
   ): LiquidationOpportunity | null {
     const debtTok = this.tok.get(d.r.asset.toLowerCase())!;
     const usdPerDebt = Number(d.price) / 1e8; // Aave V3 base currency: USD, 8 decimals
@@ -444,7 +561,7 @@ export class LiquidationWorker {
       return null;
     }
     // Collateral for `covered` incl. bonus; limited by what the user holds.
-    const bonus = 10_000n + BigInt(k.r.bonusBps);
+    const bonus = 10_000n + BigInt(bonusBps);
     const collFor = (amt: bigint) => (amt * d.price * bonus * 10n ** BigInt(k.r.decimals)) / (k.price * 10_000n * 10n ** BigInt(d.r.decimals));
     const allColl = collFor(covered) >= k.coll;
     if (allColl) covered = (k.coll * k.price * 10_000n * 10n ** BigInt(d.r.decimals)) / (d.price * bonus * 10n ** BigInt(k.r.decimals));
@@ -502,7 +619,7 @@ export class LiquidationWorker {
       extra: encodeLiquidation({ collateralAsset: k.r.asset, debtAsset: d.r.asset, user, debtToCover }),
       checks: [],
     };
-    return { user, hf: Number(hf) / 1e18, debt: d.r, collateral: k.r, debtToCover, expectedCovered: covered, expectedCollateral: received, legs: route.legs, expectedOut: route.out, profitUsd, plan };
+    return { user, hf: Number(hf) / 1e18, debt: d.r, collateral: k.r, bonusBps, debtToCover, expectedCovered: covered, expectedCollateral: received, legs: route.legs, expectedOut: route.out, profitUsd, plan };
   }
 
   /** Best collateral -> debt route through tracked, fresh pools: direct, or one hop via any token. */
@@ -585,6 +702,7 @@ export class LiquidationWorker {
         indexedTo: this.stats.scannedTo,
         submitted: this.stats.submitted,
         priceTriggers: this.stats.priceTriggers,
+        eMode: { priced: this.stats.eModeBuilt, skipped: this.stats.eModeSkipped },
         skipped: { noRoute: this.stats.noRoute, noFlash: this.stats.noFlash, belowMin: this.stats.belowMin, dust: this.stats.dust },
       },
     };
