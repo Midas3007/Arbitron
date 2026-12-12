@@ -25,7 +25,8 @@
     "check:candidates": "tsx scripts/check-candidates.ts",
     "owner:calls": "tsx scripts/owner-calls.ts",
     "measure:lending": "tsx scripts/measure-lending.ts",
-    "scout:venues": "tsx scripts/unknown-venues.ts"
+    "scout:venues": "tsx scripts/unknown-venues.ts",
+    "drain:executor": "tsx scripts/drain-executor.ts"
   },
   "repository": {
     "type": "git",
