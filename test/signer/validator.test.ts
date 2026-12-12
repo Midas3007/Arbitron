@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest';
-import { FLASH_SOURCE, STRATEGY, VENUE, encodeLiquidation, hopData } from '../../src/core/planCodec.js';
+import { FLASH_SOURCE, STRATEGY, VENUE, encodeLiquidation, encodeMorphoLiquidation, hopData } from '../../src/core/planCodec.js';
 import { SignBudget, buildChainPolicy, validateTx } from '../../src/signer/validator.js';
 import { ANVIL_ADDR, EXECUTOR, LIMITS, META, NOW, SLIP_KEY, UNIV3_KEY, USDC, WETH, ZERO, crossDexPlan, executeTx } from './fixtures.js';
 
@@ -176,5 +176,28 @@ describe('retired executors', () => {
     } finally {
       (RETIRED_EXECUTORS.base as string[]).pop();
     }
+  });
+});
+
+describe('signer validator: Morpho (12 Dec)', () => {
+  const market = { loanToken: USDC, collateralToken: WETH, oracle: '0x00000000000000000000000000000000000000aa' as const, irm: '0x00000000000000000000000000000000000000bb' as const, lltv: 86n * 10n ** 16n };
+  const liq = (over: Record<string, unknown> = {}, p: Record<string, unknown> = {}) =>
+    crossDexPlan({
+      flashSource: FLASH_SOURCE.NONE,
+      hops: [{ venue: VENUE.UNIV3, venueKey: UNIV3_KEY, pool: ZERO, tokenIn: WETH, tokenOut: USDC, minOut: 1n, data: hopData.v3Fee(500) }],
+      extra: encodeMorphoLiquidation({ market, borrower: '0x2222222222222222222222222222222222222222', seizedAssets: 0n, repaidShares: 10n ** 12n, ...over }),
+      ...p,
+    });
+
+  it('accepts a Morpho liquidation and a Morpho flash loan', () => {
+    expect(run(executeTx(liq(), {}, STRATEGY.MORPHO_LIQUIDATION)).strategyId).toBe(STRATEGY.MORPHO_LIQUIDATION);
+    expect(run(executeTx(crossDexPlan({ flashSource: FLASH_SOURCE.MORPHO }))).kind).toBe('execute');
+  });
+
+  it('rejects a flash loan around it, both or neither amount, and a foreign loan token', () => {
+    expect(() => run(executeTx(liq({}, { flashSource: FLASH_SOURCE.UNIV4 }), {}, STRATEGY.MORPHO_LIQUIDATION))).toThrow(/no flash loan/);
+    expect(() => run(executeTx(liq({ seizedAssets: 1n }), {}, STRATEGY.MORPHO_LIQUIDATION))).toThrow(/exactly one/);
+    expect(() => run(executeTx(liq({ repaidShares: 0n }), {}, STRATEGY.MORPHO_LIQUIDATION))).toThrow(/exactly one/);
+    expect(() => run(executeTx(liq({ market: { ...market, loanToken: WETH } }), {}, STRATEGY.MORPHO_LIQUIDATION))).toThrow(/loanToken/);
   });
 });

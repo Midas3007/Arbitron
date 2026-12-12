@@ -1,39 +1,72 @@
 /**
  * Circuit breakers. Any of these halts live trading on the chain:
- *   - revert rate over the last N landed txs > threshold   (latches until manual reset)
+ *   - fault rate over the last N landed trades > threshold (latches; clears itself once after a
+ *     cool-down, a second latch on the same UTC day waits for /resume)
  *   - daily gas spend (USD) > cap                           (resets at 00:00 UTC)
  *   - daily realised PnL < -drawdown cap                    (resets at 00:00 UTC)
- *   - a stuck nonce the broadcaster could not clear         (latches until manual reset)
+ *   - a stuck nonce the broadcaster could not clear         (latches until /resume)
  * Plus a per-opportunity sanity ceiling: a simulated edge above SANITY_MAX_PROFIT_BPS of notional
  * is treated as a poisoned/manipulated pool and refused.
  *
- * State can be persisted to a JSON file so a restart doesn't silently reset the daily counters.
+ * What counts as a fault (audit 12 Dec, M1): only a trade that reverted for a reason other than
+ * losing the race. A lost race (the price check or profit floor refused because someone else took
+ * the gap first) and a deliberate cancel are normal on a competitive chain; they cost gas, which
+ * the daily gas and drawdown caps already limit, but they say nothing about the bot being broken.
+ * Before this change every lost race and cancel counted as a revert, so a busy hour latched the
+ * breaker for good (reset() was never called).
+ *
+ * State is persisted to a JSON file so a restart doesn't silently reset the daily counters. A file
+ * that can't be read starts the chain latched (fail-safe), rather than silently clearing a halt.
  */
 import { existsSync, readFileSync, renameSync, writeFileSync } from 'node:fs';
 
 export interface BreakerConfig {
+  /** Share of faults among the last `revertWindow` trades that latches the breaker. */
   revertRateThreshold: number;
   revertWindow: number;
   dailyGasCapUsd: number;
   dailyDrawdownCapUsd: number;
   sanityMaxProfitBps: number;
+  /** Minutes before a fault-rate latch clears itself (once per UTC day). 0 = never by itself. */
+  faultCooldownMin?: number;
   stateFile?: string;
 }
 
+/**
+ * How a landed transaction ended.
+ *   won       executed and paid
+ *   lost-race reverted at the price check / profit floor / price limit: someone was faster
+ *   cancelled our own 0-value self-send that replaced a trade no longer worth sending
+ *   fault     reverted for any other reason (or a reason we couldn't read): may be a bug
+ */
+export type OutcomeKind = 'won' | 'lost-race' | 'cancelled' | 'fault';
+
 export interface Outcome {
-  reverted: boolean;
+  kind: OutcomeKind;
   gasCostUsd: number;
-  /** Realised profit in USD before gas (0 when reverted). */
+  /** Realised profit in USD before gas (0 unless won). */
   profitUsd: number;
 }
 
+const STATE_VERSION = 2;
+const FAULT_LATCH = 'fault rate';
+
 interface State {
+  v: number;
   day: string;
   gasUsd: number;
   pnlUsd: number;
-  /** true = reverted */
+  /** Last N trades that got past the price check: true = fault. Lost races and cancels are not in here. */
   recent: boolean[];
   latched?: string;
+  /** When a fault-rate latch was set (ms), so it can clear itself after the cool-down. */
+  latchedAt?: number;
+  /** Fault-rate latches today; the second one doesn't clear by itself. */
+  faultTripsToday?: number;
+  /** Today's counts, for /status and the daily summary. */
+  lostRaces?: number;
+  cancels?: number;
+  faults?: number;
 }
 
 const utcDay = (now: number) => new Date(now).toISOString().slice(0, 10);
@@ -45,22 +78,48 @@ export class CircuitBreaker {
     private readonly cfg: BreakerConfig,
     private readonly clock: () => number = Date.now,
   ) {
-    this.state = this.load() ?? { day: utcDay(clock()), gasUsd: 0, pnlUsd: 0, recent: [] };
+    this.state = this.load() ?? this.fresh();
+  }
+
+  private fresh(): State {
+    return { v: STATE_VERSION, day: utcDay(this.clock()), gasUsd: 0, pnlUsd: 0, recent: [] };
   }
 
   private rollDay(): void {
     const today = utcDay(this.clock());
-    if (today !== this.state.day) this.state = { ...this.state, day: today, gasUsd: 0, pnlUsd: 0 };
+    if (today !== this.state.day) {
+      this.state = { ...this.state, day: today, gasUsd: 0, pnlUsd: 0, faultTripsToday: 0, lostRaces: 0, cancels: 0, faults: 0 };
+    }
+  }
+
+  private coolDown(): void {
+    const s = this.state;
+    const mins = this.cfg.faultCooldownMin ?? 0;
+    if (!s.latched?.startsWith(FAULT_LATCH) || mins <= 0 || s.latchedAt === undefined) return;
+    if ((s.faultTripsToday ?? 0) > 1) return; // second latch today: wait for a person
+    if (this.clock() - s.latchedAt < mins * 60_000) return;
+    s.latched = undefined;
+    s.latchedAt = undefined;
+    s.recent = [];
+    this.save();
   }
 
   /** null if trading is allowed, otherwise the halt reason. */
   haltReason(): string | null {
     this.rollDay();
+    this.coolDown();
     const s = this.state;
     if (s.latched) return s.latched;
     if (s.gasUsd > this.cfg.dailyGasCapUsd) return `daily gas spend $${s.gasUsd.toFixed(2)} > cap $${this.cfg.dailyGasCapUsd}`;
     if (s.pnlUsd < -this.cfg.dailyDrawdownCapUsd) return `daily drawdown $${(-s.pnlUsd).toFixed(2)} > cap $${this.cfg.dailyDrawdownCapUsd}`;
     return null;
+  }
+
+  /** The latched halt, if any (what /resume can clear; daily caps clear at midnight UTC). */
+  latched(): string | undefined {
+    this.rollDay();
+    this.coolDown();
+    return this.state.latched;
   }
 
   /** Returns a reason if a simulated edge is implausibly large for its notional. */
@@ -75,12 +134,19 @@ export class CircuitBreaker {
     const s = this.state;
     s.gasUsd += o.gasCostUsd;
     s.pnlUsd += o.profitUsd - o.gasCostUsd;
-    s.recent.push(o.reverted);
-    while (s.recent.length > this.cfg.revertWindow) s.recent.shift();
-    if (s.recent.length >= this.cfg.revertWindow) {
-      const rate = s.recent.filter(Boolean).length / s.recent.length;
-      if (rate > this.cfg.revertRateThreshold) {
-        s.latched = `revert rate ${(rate * 100).toFixed(0)}% over last ${s.recent.length} txs > ${(this.cfg.revertRateThreshold * 100).toFixed(0)}%`;
+    if (o.kind === 'lost-race') s.lostRaces = (s.lostRaces ?? 0) + 1;
+    else if (o.kind === 'cancelled') s.cancels = (s.cancels ?? 0) + 1;
+    else {
+      if (o.kind === 'fault') s.faults = (s.faults ?? 0) + 1;
+      s.recent.push(o.kind === 'fault');
+      while (s.recent.length > this.cfg.revertWindow) s.recent.shift();
+      if (!s.latched && s.recent.length >= this.cfg.revertWindow) {
+        const rate = s.recent.filter(Boolean).length / s.recent.length;
+        if (rate > this.cfg.revertRateThreshold) {
+          s.faultTripsToday = (s.faultTripsToday ?? 0) + 1;
+          s.latched = `${FAULT_LATCH} ${(rate * 100).toFixed(0)}% over last ${s.recent.length} trades > ${(this.cfg.revertRateThreshold * 100).toFixed(0)}% (not counting lost races)`;
+          s.latchedAt = this.clock();
+        }
       }
     }
     this.save();
@@ -88,12 +154,14 @@ export class CircuitBreaker {
 
   trip(reason: string): void {
     this.state.latched = reason;
+    this.state.latchedAt = undefined; // manual-only
     this.save();
   }
 
-  /** Manual operator reset of latched halts (daily caps still apply). */
+  /** Operator reset of latched halts (daily caps still apply). Called from Telegram /resume. */
   reset(): void {
     this.state.latched = undefined;
+    this.state.latchedAt = undefined;
     this.state.recent = [];
     this.save();
   }
@@ -106,11 +174,28 @@ export class CircuitBreaker {
   private load(): State | null {
     const f = this.cfg.stateFile;
     if (!f || !existsSync(f)) return null;
+    let raw: Partial<State>;
     try {
-      return JSON.parse(readFileSync(f, 'utf8')) as State;
+      raw = JSON.parse(readFileSync(f, 'utf8')) as Partial<State>;
+      if (typeof raw !== 'object' || raw === null || typeof raw.day !== 'string') throw new Error('bad shape');
     } catch {
-      return null;
+      return { ...this.fresh(), latched: `breaker state file ${f} could not be read at start; /resume to clear` };
     }
+    const s: State = {
+      ...this.fresh(),
+      ...raw,
+      v: STATE_VERSION,
+      gasUsd: Number(raw.gasUsd) || 0,
+      pnlUsd: Number(raw.pnlUsd) || 0,
+      recent: Array.isArray(raw.recent) ? raw.recent.map(Boolean) : [],
+    };
+    if ((raw.v ?? 1) < STATE_VERSION) {
+      // v1 counted lost races and cancels as reverts: its window and any revert-rate latch were
+      // built on that, so drop them. A stuck-nonce latch is kept.
+      s.recent = [];
+      if (s.latched?.startsWith('revert rate')) s.latched = undefined;
+    }
+    return s;
   }
 
   private save(): void {

@@ -18,6 +18,10 @@ import { FLASH_LOAN_WATERFALL, getProtocols } from './config/registry/venues.js'
 import type { ChainKey, TokenInfo } from './config/types.js';
 import { broadcasterConfigFromEnv } from './core/broadcasterConfig.js';
 import { CircuitBreaker } from './core/circuitBreaker.js';
+import { applyExecutorGate } from './config/executorGate.js';
+import { FeedSpeculator } from './watcher/feedSpeculator.js';
+import { SequencerFeedMeter } from './watcher/sequencerFeed.js';
+import { MorphoWorker } from './workers/morphoWorker.js';
 import { makeKillSwitch } from './core/killSwitch.js';
 import { NonceManager } from './core/nonceManager.js';
 import { makePublicClient } from './core/rpc.js';
@@ -67,8 +71,16 @@ async function startChain(key: ChainKey, env: EngineEnv, log: Logger, alerter: A
   const rt = env.chains[key]!;
   const clog = log.child({ chain: key });
   const client = makePublicClient(key, rt.httpUrls, 5_000);
-  const protocols = getProtocols(key);
-  const tokens: readonly TokenInfo[] = TOKENS[key];
+  // Only what the deployed executor allows: registry additions wait for the owner's setTokens /
+  // setVenue call, then go live on the next restart.
+  const gate = await applyExecutorGate(client, rt.executor, TOKENS[key], getProtocols(key));
+  if (gate.droppedTokens.length || gate.droppedVenues.length) {
+    clog.warn({ tokens: gate.droppedTokens, venues: gate.droppedVenues }, 'not allowed on the executor yet (owner setTokens / setVenue); left out until then');
+  }
+  const protocols = gate.protocols;
+  // Morpho flash loans need an executor built with Morpho support (12 Dec contract change).
+  const waterfall = FLASH_LOAN_WATERFALL[key].filter((s) => s.kind !== 'morphoBlue' || gate.morpho);
+  const tokens: readonly TokenInfo[] = gate.tokens;
 
   const universe = await buildUniverse({
     client,
@@ -103,7 +115,7 @@ async function startChain(key: ChainKey, env: EngineEnv, log: Logger, alerter: A
   });
 
   const hubs = tokens.filter((t) => t.hub).map((t) => t.address);
-  const flash = new FlashBook(client, FLASH_LOAN_WATERFALL[key], hubs, cfg.wrappedNative, clog, env.AAVE_FLASH_FALLBACK);
+  const flash = new FlashBook(client, waterfall, hubs, cfg.wrappedNative, clog, env.AAVE_FLASH_FALLBACK);
   await flash.refresh();
 
   let submitter: Submitter;
@@ -111,6 +123,7 @@ async function startChain(key: ChainKey, env: EngineEnv, log: Logger, alerter: A
   let broadcaster: TxBroadcaster | undefined;
   let revm: RevmSidecarSimulator | undefined;
   let breaker: CircuitBreaker | undefined;
+  let race: RaceMeter | undefined;
   if (!rt.executor || !rt.executionWallet) {
     mode = 'watch-only';
     submitter = new WatchOnlySubmitter(clog);
@@ -142,6 +155,7 @@ async function startChain(key: ChainKey, env: EngineEnv, log: Logger, alerter: A
       dailyGasCapUsd: env.CB_DAILY_GAS_CAP_USD,
       dailyDrawdownCapUsd: env.CB_DAILY_DRAWDOWN_CAP_USD,
       sanityMaxProfitBps: env.SANITY_MAX_PROFIT_BPS,
+      faultCooldownMin: env.CB_FAULT_COOLDOWN_MIN,
       stateFile: env.CB_STATE_DIR ? `${env.CB_STATE_DIR}/breaker-${key}.json` : undefined,
     });
     // revm sidecar (optional) answers simulations locally; eth_call is always the fallback. Never on
@@ -155,6 +169,10 @@ async function startChain(key: ChainKey, env: EngineEnv, log: Logger, alerter: A
       }
     }
     broadcaster = new TxBroadcaster({
+      // Bid policy (TODO §4): the race meter tells whether a route's pools are contested.
+      bidContext: (pools, grossUsd) => race?.bidContext(pools, grossUsd, env.TIP_CONTESTED_WINDOW_MIN * 60_000) ?? {},
+      // Feed trading (TODO §6): routes priced after a pending feed tx are simulated after it.
+      pendingFor: key === 'arbitrum' && env.ARBITRUM_FEED_TRADING ? (pools) => watcher.pendingFor(pools) : undefined,
       chain: cfg,
       client,
       simulator,
@@ -176,7 +194,6 @@ async function startChain(key: ChainKey, env: EngineEnv, log: Logger, alerter: A
   // Every try passes through the monitor: outcome counts, ledger, timing medians, daily totals.
   const ledgerDir = env.LEDGER_DIR ?? (env.CB_STATE_DIR ? `${env.CB_STATE_DIR}/ledger` : undefined);
   let walletEth: number | undefined;
-  let race: RaceMeter | undefined;
   const stopExtra: (() => void)[] = [];
   if (revm) {
     const r = revm;
@@ -192,7 +209,13 @@ async function startChain(key: ChainKey, env: EngineEnv, log: Logger, alerter: A
     logger: clog,
     headLagMs: () => watcher.headLagMs(),
     onDayEnd: (d) => {
-      alerter.send(`daily:${key}:${d.day}`, 'info', formatDaily(key, mode, d, { walletEth, race: race?.summary() }), { force: true });
+      alerter.send(`daily:${key}:${d.day}`, 'info', formatDaily(key, mode, d, {
+          walletEth,
+          race: race?.summary(),
+          potPct: env.RUNNING_COSTS_POT_PCT,
+          // Weekly race board on Sundays (UTC), with the week's last daily summary.
+          weekly: new Date(`${d.day}T00:00:00Z`).getUTCDay() === 0 ? race?.weeklySummary() : undefined,
+        }), { force: true });
       race?.rollover();
     },
   });
@@ -254,11 +277,31 @@ async function startChain(key: ChainKey, env: EngineEnv, log: Logger, alerter: A
       stopExtra.push(() => swaps.stop());
     }
   }
+  // Sequencer feed (TODO 15 Dec §6): measured always; traded on only with ARBITRUM_FEED_TRADING=true.
+  if (key === 'arbitrum' && env.ARBITRUM_FEED_TRADING && !env.ARBITRUM_SEQUENCER_FEED_URL) clog.warn('ARBITRUM_FEED_TRADING is on but ARBITRUM_SEQUENCER_FEED_URL is empty; feed trading stays off');
+  let seqFeed: SequencerFeedMeter | undefined;
+  let feedSpec: FeedSpeculator | undefined;
+  if (key === 'arbitrum' && env.ARBITRUM_SEQUENCER_FEED_URL) {
+    const strip = (a: string) => a.toLowerCase().slice(2);
+    if (env.ARBITRUM_FEED_TRADING) feedSpec = new FeedSpeculator({ client, watcher, logger: clog.child({ part: 'feed-trading' }) });
+    const spec = feedSpec;
+    const m = new SequencerFeedMeter({
+      onFlagged: spec ? (t) => void spec.onFlagged(t) : undefined,
+      url: env.ARBITRUM_SEQUENCER_FEED_URL,
+      logger: clog.child({ part: 'seq-feed' }),
+      pools: () => new Set([...watcher.pools.values()].filter((p) => p.meta.kind !== 'uniV4').map((p) => strip(p.meta.address))),
+      tokens: new Set(tokens.map((t) => strip(t.address))),
+    });
+    seqFeed = m;
+    watcher.tap({ log: (pool, l) => m.onPoolLog(pool, l) });
+    m.start();
+    stopExtra.push(() => m.stop());
+  }
   // Aave liquidations (on unless STRATEGY_LIQUIDATION=false). Free flash sources only: borrowing
   // from Aave to liquidate on Aave is avoided on purpose.
   let liq: LiquidationWorker | undefined;
   if (env.STRATEGY_LIQUIDATION && protocols.aaveV3) {
-    const liqFlash = new FlashBook(client, FLASH_LOAN_WATERFALL[key], tokens.map((t) => t.address), cfg.wrappedNative, clog, false);
+    const liqFlash = new FlashBook(client, waterfall, tokens.map((t) => t.address), cfg.wrappedNative, clog, false);
     await liqFlash.refresh();
     const t = setInterval(() => void liqFlash.refresh(), env.FLASH_REFRESH_MS);
     t.unref?.();
@@ -290,6 +333,38 @@ async function startChain(key: ChainKey, env: EngineEnv, log: Logger, alerter: A
     const w = liq;
     stopExtra.push(() => w.stop());
   }
+  // Morpho Blue liquidations: only with an executor that has Morpho support, and only when switched on.
+  let morphoW: MorphoWorker | undefined;
+  if (env.STRATEGY_MORPHO_LIQUIDATION && protocols.morphoBlue) {
+    if (!gate.morpho && rt.executor) clog.warn('STRATEGY_MORPHO_LIQUIDATION is on but this executor has no Morpho support (redeploy needed); Morpho stays off');
+    else {
+      const w = new MorphoWorker({
+        chain: key,
+        client,
+        logsClient: env.LIQ_LOGS_RPC_URL ? makePublicClient(key, [env.LIQ_LOGS_RPC_URL], 30_000) : undefined,
+        morpho: protocols.morphoBlue,
+        tokens,
+        prices,
+        pools: () => watcher.pools.values(),
+        isFresh: (p) => watcher.isFresh(p),
+        submitter: monitor,
+        logger: clog.child({ worker: 'morpho' }),
+        head: () => watcher.head?.number,
+        stateFile: env.CB_STATE_DIR ? `${env.CB_STATE_DIR}/morpho-borrowers-${key}.json` : undefined,
+        cfg: {
+          minProfitUsd: env.MIN_PROFIT_USD,
+          maxTradeUsd: env.MAX_TRADE_USD,
+          sweepMs: env.LIQ_SWEEP_MS,
+          hotSweepMs: env.LIQ_HOT_SWEEP_MS,
+          lookbackBlocks: BigInt(env.LIQ_LOOKBACK_BLOCKS),
+          logSpan: BigInt(env.LIQ_LOG_SPAN),
+          deadlineSec: env.TX_DEADLINE_SEC,
+        },
+      });
+      morphoW = w;
+      stopExtra.push(() => w.stop());
+    }
+  }
   engine.start();
   watcher.start();
   // A liquidation start failure (e.g. an Aave read) must not take arbitrage down with it.
@@ -304,13 +379,15 @@ async function startChain(key: ChainKey, env: EngineEnv, log: Logger, alerter: A
         label: 'oracle-updates',
         logger: clog,
         staleMs: 60_000,
-        handlers: { onHead: () => undefined, onLog: () => w.onPriceUpdate(), onConnected: () => undefined, onDisconnected: () => undefined },
+        handlers: { onHead: () => undefined, onLog: () => (w.onPriceUpdate(), morphoW?.onPriceUpdate()), onConnected: () => undefined, onDisconnected: () => undefined },
       });
       prices.setFilters([LiquidationWorker.priceUpdateFilter()]);
       prices.start();
       stopExtra.push(() => prices.stop());
     }
   }
+
+  if (morphoW) await morphoW.start().catch((e) => clog.warn({ err: (e as Error).message.split('\n')[0] }, 'morpho worker failed to start; arbitrage continues'));
 
   const timers: NodeJS.Timeout[] = [];
   const every = (ms: number, fn: () => unknown) => {
@@ -368,6 +445,9 @@ async function startChain(key: ChainKey, env: EngineEnv, log: Logger, alerter: A
         ...monitor.statusFields(),
         ...(race?.statusFields() ?? {}),
         ...(liq?.statusFields() ?? {}),
+        ...(seqFeed?.statusFields() ?? {}),
+        ...(feedSpec?.statusFields() ?? {}),
+        ...(morphoW?.statusFields() ?? {}),
         watcher: watcher.stats,
         engine: engine.stats,
       },
@@ -384,6 +464,12 @@ async function startChain(key: ChainKey, env: EngineEnv, log: Logger, alerter: A
       return monitor.today;
     },
     recent: () => monitor.recent,
+    latched: () => breaker?.latched(),
+    resetBreaker: () => {
+      if (!breaker?.latched()) return;
+      clog.warn({ was: breaker.latched() }, 'circuit breaker reset from Telegram /resume');
+      breaker.reset();
+    },
     status: () => {
       const pools = [...watcher.pools.values()];
       const age = watcher.headAgeMs();
@@ -392,7 +478,9 @@ async function startChain(key: ChainKey, env: EngineEnv, log: Logger, alerter: A
         `Data: block ${watcher.head?.number ?? '?'}, ${Number.isFinite(age) ? (age / 1000).toFixed(1) + ' s old' : 'no block yet'}, ${pools.filter((p) => watcher.isFresh(p)).length}/${pools.length} pools fresh`,
         `Gas wallet: ${walletEth === undefined ? 'unknown' : walletEth.toFixed(4) + ' ETH'}`,
         liqLine(liq),
+        ...(seqFeed ? [seqFeed.summaryLine()] : []),
         halt ? `Circuit breaker: HALTED (${halt})` : 'Circuit breaker: ok',
+        breakerCounts(breaker),
       ].join('\n');
     },
   };
@@ -408,6 +496,12 @@ async function startChain(key: ChainKey, env: EngineEnv, log: Logger, alerter: A
       watcher.stop();
     },
   };
+}
+
+function breakerCounts(b: CircuitBreaker | undefined): string {
+  if (!b) return 'Lost races today: n/a (not live)';
+  const s = b.snapshot();
+  return `Today: ${s.lostRaces ?? 0} lost races, ${s.cancels ?? 0} cancels, ${s.faults ?? 0} faults (only faults count toward a halt)`;
 }
 
 function liqLine(liq: LiquidationWorker | undefined): string {

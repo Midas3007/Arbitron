@@ -4,8 +4,9 @@
  * What it can do, and nothing else:
  *   /status  /today  /last  /wallet   read-only
  *   /pause                            creates the kill file: no new live trades (fail-safe direction)
- *   /resume                           removes it, after a second tap within 60 s; can be switched off
- *                                     with TELEGRAM_ALLOW_RESUME=false
+ *   /resume                           removes it and clears a latched circuit-breaker halt (lost-nonce
+ *                                     or fault rate), after a second tap within 60 s; can be switched
+ *                                     off with TELEGRAM_ALLOW_RESUME=false. Daily caps still apply.
  * It cannot move funds, change a setting, or reach the signing key: the engine process holds no
  * key, and no command here takes an amount, an address or a setting.
  *
@@ -27,6 +28,10 @@ export interface ChainView {
   status(): string;
   today(): DayTotals;
   recent(): readonly RecentTry[];
+  /** A latched circuit-breaker halt on this chain, if any (what /resume can clear). */
+  latched?(): string | undefined;
+  /** Clears a latched circuit-breaker halt. Daily gas / drawdown caps still apply. */
+  resetBreaker?(): void;
 }
 
 export interface ControlOptions {
@@ -63,7 +68,7 @@ const HELP = [
   '/today – today so far, including what it would have executed',
   '/last – the last 10 would-execute lines or trades',
   '/pause – stop sending live trades (dry-run checks keep going). Survives restarts.',
-  '/resume – allow live trades again (asks you to confirm)',
+  '/resume – allow live trades again and clear a circuit-breaker halt (asks you to confirm)',
   'This chat can only pause, resume and read. It cannot move money or change settings.',
 ].join('\n');
 
@@ -179,12 +184,21 @@ export class TelegramControl {
     return 'Paused. No new live trades on any chain from now on (a trade already sent still finishes). Dry-run checks and alerts keep running. This survives restarts. /resume to start again.';
   }
 
+  private latches(): string[] {
+    return this.o.chains.flatMap((c) => {
+      const l = c.latched?.();
+      return l ? [`${c.key}: ${l}`] : [];
+    });
+  }
+
   private askResume(): string {
     if (this.o.liveEnvOff) return 'LIVE=0 is set in Railway variables; change it there to resume. Telegram cannot override it.';
-    if (!this.paused()) return 'Not paused: live sending is already allowed.';
+    const latches = this.latches();
+    if (!this.paused() && !latches.length) return 'Not paused and no circuit-breaker halt: live sending is already allowed.';
     if (!this.o.allowResume) return 'Resuming from Telegram is switched off (TELEGRAM_ALLOW_RESUME=false). Resume from Railway instead.';
     this.resumeAskedAt = this.clock();
-    return 'Resume live trading? The bot will send trades again, within all its usual limits. Tap /confirm_resume within 60 seconds to confirm.';
+    const what = latches.length ? `\nThis also clears the circuit-breaker halt:\n${latches.join('\n')}` : '';
+    return `Resume live trading? The bot will send trades again, within all its usual limits.${what}\nTap /confirm_resume within 60 seconds to confirm.`;
   }
 
   private resume(): string {
@@ -193,6 +207,7 @@ export class TelegramControl {
     if (!this.o.allowResume || this.o.liveEnvOff) return this.askResume();
     if (asked === undefined || this.clock() - asked > 60_000) return 'No resume pending (or it expired). Send /resume first.';
     rmSync(this.o.killFile, { force: true });
+    for (const c of this.o.chains) c.resetBreaker?.();
     this.o.logger.warn('live sending resumed from Telegram');
     return 'Resumed. Live trades are allowed again (circuit-breaker limits still apply).';
   }

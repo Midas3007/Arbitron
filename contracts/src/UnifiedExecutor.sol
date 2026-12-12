@@ -12,9 +12,12 @@ import {
     IBalancerV2Vault,
     IBalancerV3Vault,
     IAavePool,
+    IMorpho,
     IUniswapV2Pair,
     IAerodromePool,
     IAerodromeFactory,
+    IAlgebraFactory,
+    ICamelotFactory,
     IV3Pool,
     ISlipstreamFactory,
     ICurvePool,
@@ -28,6 +31,7 @@ import {
     Hop,
     Plan,
     LiquidationParams,
+    MorphoLiquidationParams,
     PriceCheck,
     VenueConfig,
     PoolKey
@@ -35,8 +39,8 @@ import {
 
 /// @title UnifiedExecutor
 /// @notice Single-entry atomic executor for cross-DEX, triangular, ERC-4626 and Aave V3 liquidation
-///         strategies, funded by a zero-fee-first flash-loan waterfall
-///         (Uniswap v4 -> Balancer V2 -> Balancer V3 -> Aave V3).
+///         strategies, Aave V3 and Morpho Blue liquidations, funded by a zero-fee-first flash-loan
+///         waterfall (Uniswap v4 -> Balancer V2 -> Balancer V3 -> Morpho -> Aave V3).
 ///
 /// Security model
 ///  - Only operators (the execution wallet) can call `execute`; only the owner (cold wallet) can
@@ -70,6 +74,8 @@ contract UnifiedExecutor is Ownable2Step, IUnlockCallback {
     address public immutable balancerV2Vault;
     address public immutable balancerV3Vault;
     address public immutable aavePool;
+    /// Morpho Blue singleton (flash loans at 0% fee, and liquidations). address(0) = not used.
+    address public immutable morpho;
 
     // --------------------------------------------------------------------- storage
 
@@ -96,6 +102,7 @@ contract UnifiedExecutor is Ownable2Step, IUnlockCallback {
     address private transient _swapPool; // V3-style pool whose swap callback we expect
     address private transient _swapToken;
     uint256 private transient _swapMaxIn;
+    uint256 private transient _morphoCollBefore; // collateral held before a Morpho liquidate()
 
     /// @dev Where the current input amount lives: in the executor (ERC-20 `asset`) or as a positive
     ///      delta inside the v4 PoolManager (`asset` is the PM currency, address(0) = native).
@@ -156,13 +163,15 @@ contract UnifiedExecutor is Ownable2Step, IUnlockCallback {
         address poolManager_,
         address balancerV2Vault_,
         address balancerV3Vault_,
-        address aavePool_
+        address aavePool_,
+        address morpho_
     ) Ownable(owner_) {
         wrappedNative = wrappedNative_;
         poolManager = poolManager_;
         balancerV2Vault = balancerV2Vault_;
         balancerV3Vault = balancerV3Vault_;
         aavePool = aavePool_;
+        morpho = morpho_;
     }
 
     modifier onlyOperator() {
@@ -177,7 +186,7 @@ contract UnifiedExecutor is Ownable2Step, IUnlockCallback {
 
     // ===================================================================== entry point
 
-    /// @param strategyId Strategy.CROSS_DEX | TRIANGULAR | LIQUIDATION | ERC4626
+    /// @param strategyId Strategy.CROSS_DEX | TRIANGULAR | LIQUIDATION | ERC4626 | MORPHO_LIQUIDATION
     /// @param payload    abi.encode(Plan)
     /// @return profit    Net gain in plan.flashToken (>= plan.minProfit, else the call reverts).
     function execute(uint8 strategyId, bytes calldata payload) external onlyOperator returns (uint256 profit) {
@@ -197,8 +206,20 @@ contract UnifiedExecutor is Ownable2Step, IUnlockCallback {
         bytes memory data = abi.encodePacked(strategyId, payload);
         uint8 src = plan.flashSource;
 
-        if (src == FlashSource.NONE) {
+        if (strategyId == Strategy.MORPHO_LIQUIDATION) {
+            // No capital needed: Morpho hands over the collateral first, we sell it inside its
+            // callback, and it then pulls the repayment. flashSource is NONE (checked in _validate).
+            MorphoLiquidationParams memory mlp = abi.decode(plan.extra, (MorphoLiquidationParams));
+            _morphoCollBefore = IERC20(mlp.market.collateralToken).balanceOf(address(this));
+            _arm(morpho, data);
+            IMorpho(morpho).liquidate(mlp.market, mlp.borrower, mlp.seizedAssets, mlp.repaidShares, data);
+            _clearApproval(plan.flashToken, morpho);
+        } else if (src == FlashSource.NONE) {
             _runWithFunds(strategyId, plan, usesV4, data);
+        } else if (src == FlashSource.MORPHO) {
+            _arm(morpho, data);
+            IMorpho(morpho).flashLoan(plan.flashToken, plan.flashAmount, data);
+            _clearApproval(plan.flashToken, morpho); // Morpho pulled the principal back
         } else if (src == FlashSource.UNIV4) {
             bytes memory unlockData = abi.encodePacked(MODE_V4_FLASH, data);
             _arm(poolManager, unlockData);
@@ -333,6 +354,29 @@ contract UnifiedExecutor is Ownable2Step, IUnlockCallback {
         return true;
     }
 
+    /// @notice Morpho Blue flash loan callback (0 fee). Morpho pulls `assets` back afterwards.
+    function onMorphoFlashLoan(uint256 assets, bytes calldata data) external {
+        _consumeArm(data);
+        (uint8 strategyId, Plan memory plan) = _decodeFlashData(data);
+        if (assets != plan.flashAmount) revert UnauthorizedCallback();
+        _runWithFunds(strategyId, plan, _hasV4Hop(plan), data);
+        _ensureBalance(plan.flashToken, assets);
+        _approveExact(plan.flashToken, morpho, assets);
+    }
+
+    /// @notice Morpho Blue liquidate callback: the seized collateral is already here; sell it along
+    ///         the plan's hops into the loan token and approve exactly what Morpho will pull.
+    function onMorphoLiquidate(uint256 repaidAssets, bytes calldata data) external {
+        _consumeArm(data);
+        (, Plan memory plan) = _decodeFlashData(data);
+        address collateral = plan.hops[0].tokenIn; // == market.collateralToken (checked in _validate)
+        uint256 received = IERC20(collateral).balanceOf(address(this)) - _morphoCollBefore;
+        if (received == 0) revert InsufficientOutput(0, 1);
+        _runHops(plan, Holding(false, collateral, received));
+        _ensureBalance(plan.flashToken, repaidAssets);
+        _approveExact(plan.flashToken, morpho, repaidAssets);
+    }
+
     // ===================================================================== swap callbacks
 
     function uniswapV3SwapCallback(int256 amount0Delta, int256 amount1Delta, bytes calldata) external {
@@ -340,6 +384,11 @@ contract UnifiedExecutor is Ownable2Step, IUnlockCallback {
     }
 
     function pancakeV3SwapCallback(int256 amount0Delta, int256 amount1Delta, bytes calldata) external {
+        _v3Callback(amount0Delta, amount1Delta);
+    }
+
+    /// @notice Algebra (Camelot V3) pools pay through this callback.
+    function algebraSwapCallback(int256 amount0Delta, int256 amount1Delta, bytes calldata) external {
         _v3Callback(amount0Delta, amount1Delta);
     }
 
@@ -367,6 +416,10 @@ contract UnifiedExecutor is Ownable2Step, IUnlockCallback {
 
     function _runStrategy(uint8 strategyId, Plan memory plan, Holding memory h) internal returns (Holding memory) {
         if (strategyId == Strategy.LIQUIDATION) h = _liquidate(plan, h);
+        return _runHops(plan, h);
+    }
+
+    function _runHops(Plan memory plan, Holding memory h) internal returns (Holding memory) {
         uint256 n = plan.hops.length;
         for (uint256 i; i < n; ++i) {
             h = _hop(plan.hops[i], h);
@@ -400,8 +453,8 @@ contract UnifiedExecutor is Ownable2Step, IUnlockCallback {
         uint256 out;
         uint8 v = hop.venue;
         if (v == Venue.UNIV2) out = _swapV2(hop, h.amount);
-        else if (v == Venue.AERODROME_V2) out = _swapAerodrome(hop, h.amount);
-        else if (v == Venue.UNIV3 || v == Venue.PANCAKE_V3 || v == Venue.SLIPSTREAM) out = _swapV3Like(hop, h.amount);
+        else if (v == Venue.AERODROME_V2 || v == Venue.CAMELOT_V2) out = _swapAerodrome(hop, h.amount);
+        else if (v == Venue.UNIV3 || v == Venue.PANCAKE_V3 || v == Venue.SLIPSTREAM || v == Venue.ALGEBRA) out = _swapV3Like(hop, h.amount);
         else if (v == Venue.CURVE) out = _swapCurve(hop, h.amount);
         else if (v == Venue.BALANCER_V2) out = _swapBalancerV2(hop, h.amount);
         else if (v == Venue.ERC4626_DEPOSIT) out = _erc4626Deposit(hop, h.amount);
@@ -430,10 +483,13 @@ contract UnifiedExecutor is Ownable2Step, IUnlockCallback {
         IUniswapV2Pair(pair).swap(zeroForOne ? 0 : out, zeroForOne ? out : 0, address(this), "");
     }
 
+    /// @dev Aerodrome V2 and Camelot V2: both authenticated by their factory's lookup and priced by
+    ///      the pair's own getAmountOut(amountIn, tokenIn) (Camelot fees are per pair and direction).
     function _swapAerodrome(Hop memory hop, uint256 amountIn) internal returns (uint256 out) {
-        _requireVenue(hop.venueKey, Venue.AERODROME_V2);
-        bool stable = abi.decode(hop.data, (bool));
-        address pool = IAerodromeFactory(hop.venueKey).getPool(hop.tokenIn, hop.tokenOut, stable);
+        _requireVenue(hop.venueKey, hop.venue);
+        address pool = hop.venue == Venue.CAMELOT_V2
+            ? ICamelotFactory(hop.venueKey).getPair(hop.tokenIn, hop.tokenOut)
+            : IAerodromeFactory(hop.venueKey).getPool(hop.tokenIn, hop.tokenOut, abi.decode(hop.data, (bool)));
         if (pool == address(0) || pool != hop.pool) revert PoolMismatch(pool, hop.pool);
 
         out = IAerodromePool(pool).getAmountOut(amountIn, hop.tokenIn);
@@ -450,6 +506,8 @@ contract UnifiedExecutor is Ownable2Step, IUnlockCallback {
         if (hop.venue == Venue.SLIPSTREAM) {
             int24 tickSpacing = abi.decode(hop.data, (int24));
             pool = ISlipstreamFactory(hop.venueKey).getPool(t0, t1, tickSpacing);
+        } else if (hop.venue == Venue.ALGEBRA) {
+            pool = IAlgebraFactory(hop.venueKey).poolByPair(t0, t1);
         } else {
             uint24 fee = abi.decode(hop.data, (uint24));
             pool = _create2(hop.venueKey, keccak256(abi.encode(t0, t1, fee)), cfg.initCodeHash);
@@ -665,11 +723,20 @@ contract UnifiedExecutor is Ownable2Step, IUnlockCallback {
             if (lp.debtAsset != plan.flashToken || lp.collateralAsset == lp.debtAsset) revert BadStrategy();
             if (!tokenAllowed[lp.collateralAsset]) revert TokenNotAllowed(lp.collateralAsset);
             if (hops[0].tokenIn != lp.collateralAsset || lp.debtToCover == 0) revert BadStrategy();
+        } else if (strategyId == Strategy.MORPHO_LIQUIDATION) {
+            if (morpho == address(0)) revert NotConfigured();
+            // Collateral is sold inside Morpho's callback, outside any PoolManager unlock.
+            if (src != FlashSource.NONE || usesV4) revert BadStrategy();
+            MorphoLiquidationParams memory mlp = abi.decode(plan.extra, (MorphoLiquidationParams));
+            address coll = mlp.market.collateralToken;
+            if (mlp.market.loanToken != plan.flashToken || coll == plan.flashToken) revert BadStrategy();
+            if (!tokenAllowed[coll]) revert TokenNotAllowed(coll);
+            if (hops[0].tokenIn != coll) revert BadStrategy();
         } else {
             revert BadStrategy();
         }
 
-        if (src > FlashSource.AAVE_V3) revert BadFlashSource();
+        if (src > FlashSource.MORPHO) revert BadFlashSource();
         if (src != FlashSource.NONE && _flashProvider(src) == address(0)) revert NotConfigured();
         if (plan.flashNative && (src != FlashSource.UNIV4 || plan.flashToken != wrappedNative)) {
             revert BadFlashSource();
@@ -683,6 +750,7 @@ contract UnifiedExecutor is Ownable2Step, IUnlockCallback {
         if (src == FlashSource.UNIV4) return poolManager;
         if (src == FlashSource.BALANCER_V2) return balancerV2Vault;
         if (src == FlashSource.BALANCER_V3) return balancerV3Vault;
+        if (src == FlashSource.MORPHO) return morpho;
         return aavePool;
     }
 
@@ -774,7 +842,9 @@ contract UnifiedExecutor is Ownable2Step, IUnlockCallback {
 
     /// @param kind Venue.UNIV2..Venue.SLIPSTREAM, or 0 to remove.
     function setVenue(address key, uint8 kind, uint16 feeBps, bytes32 initCodeHash) external onlyOwner {
-        if (kind > Venue.SLIPSTREAM || feeBps >= 10_000) revert UnknownVenue(kind);
+        if ((kind > Venue.SLIPSTREAM && kind < Venue.ALGEBRA) || kind > Venue.CAMELOT_V2 || feeBps >= 10_000) {
+            revert UnknownVenue(kind);
+        }
         _venues[key] = VenueConfig(kind, feeBps, initCodeHash);
         emit VenueSet(key, kind, feeBps, initCodeHash);
     }

@@ -5,6 +5,7 @@
   "balancerV2Vault": "0xBA12222222228d8Ba445958a75a0704d566BF2C8",
   "balancerV3Vault": "0xbA1333333333a1BA1108E8412f11850A5C319bA9",
   "aavePool": "0xA238Dd80C259a72e81d7e4664a9801593F98d1c5",
+  "morpho": "0xBBBBBbbBBb9cC5e90e3b3Af64bdAF62C37EEFFCb",
   "tokens": [
     "0x4200000000000000000000000000000000000006",
     "0x833589fCD6eDb6E08f4c7C32D4f71b54bdA02913",
@@ -57,6 +58,18 @@
       "kind": 3
     },
     {
+      "feeBps": 30,
+      "initCodeHash": "0xe18a34eb0e04b04f7a0ac29a6e80748dca96319b42c54d679cb821dca90c6303",
+      "key": "0x71524B4f93c58fcbF659783284E38825f0622859",
+      "kind": 1
+    },
+    {
+      "feeBps": 0,
+      "initCodeHash": "0xe34f199b19b2b4f47f68442619d555527d244f78a3297ea89325f843f87b8b54",
+      "key": "0xc35DADB65012eC5796536bD9864eD8773aBc74C4",
+      "kind": 3
+    },
+    {
       "feeBps": 0,
       "initCodeHash": "0x6ce8eb472fa82df5469c6ab6d485f17c3ad13c8cd7af59b3d4a8026c5ce0f7e2",
       "key": "0x41ff9AA7e16B8B1a8a8dc4f0eFacd93D02d071c9",
@@ -101,6 +114,25 @@
       "swapRouter": "0x2626664c2603336E57B271c5C0b26F421741e481",
       "quoterV2": "0x3d4e44Eb1374240CE5F1B871ab261CD16335B76a",
       "poolDeployer": "0x33128a8fC17869897dcE68Ed026d694621f6FDfD",
+      "poolInitCodeHash": "0xe34f199b19b2b4f47f68442619d555527d244f78a3297ea89325f843f87b8b54",
+      "feeTiers": {
+        "100": 1,
+        "500": 10,
+        "3000": 60,
+        "10000": 200
+      }
+    },
+    "sushiV2": {
+      "factory": "0x71524B4f93c58fcbF659783284E38825f0622859",
+      "router": "0x6BDED42c6DA8FBf0d2bA55B2fa120C5e0c8D7891",
+      "pairInitCodeHash": "0xe18a34eb0e04b04f7a0ac29a6e80748dca96319b42c54d679cb821dca90c6303",
+      "feeBps": 30
+    },
+    "sushiV3": {
+      "factory": "0xc35DADB65012eC5796536bD9864eD8773aBc74C4",
+      "swapRouter": "0x0000000000000000000000000000000000000000",
+      "quoterV2": "0xb1E835Dc2785b52265711e17fCCb0fd018226a6e",
+      "poolDeployer": "0xc35DADB65012eC5796536bD9864eD8773aBc74C4",
       "poolInitCodeHash": "0xe34f199b19b2b4f47f68442619d555527d244f78a3297ea89325f843f87b8b54",
       "feeTiers": {
         "100": 1,
@@ -173,6 +205,11 @@
       "addressesProvider": "0xe20fCBdBfFC4Dd138cE8b2E6FBb6CB49777ad64D",
       "oracle": "0x2Cc0Fc26eD4563A5ce5e8bdcfe1A2878676Ae156",
       "dataProvider": "0x0F43731EB8d45A581f4a36DD74F5f358bc90C73A"
+    },
+    "morphoBlue": {
+      "address": "0xBBBBBbbBBb9cC5e90e3b3Af64bdAF62C37EEFFCb",
+      "adaptiveCurveIrm": "0x46415998764C29aB2a25CbeA6254146D50D22687",
+      "deployBlock": 13977148
     },
     "erc4626": [
       {

@@ -32,7 +32,7 @@ contract UnifiedExecutorUnitTest is Test {
     address bad = makeAddr("notAllowlisted");
 
     function setUp() public {
-        ex = new UnifiedExecutor(address(this), weth, pm, balV2, balV3, aave);
+        ex = new UnifiedExecutor(address(this), weth, pm, balV2, balV3, aave, address(0));
         ex.setOperator(operator, true);
         address[] memory toks = new address[](4);
         (toks[0], toks[1], toks[2], toks[3]) = (A, B, C, weth);
@@ -282,13 +282,13 @@ contract UnifiedExecutorUnitTest is Test {
     }
 
     function test_validate_unconfiguredProviders() public {
-        UnifiedExecutor bare = new UnifiedExecutor(address(this), weth, address(0), address(0), address(0), address(0));
+        UnifiedExecutor bare = new UnifiedExecutor(address(this), weth, address(0), address(0), address(0), address(0), address(0));
         bare.setOperator(operator, true);
         address[] memory toks = new address[](2);
         (toks[0], toks[1]) = (A, B);
         bare.setTokens(toks, true);
 
-        uint8[4] memory sources = [FlashSource.UNIV4, FlashSource.BALANCER_V2, FlashSource.BALANCER_V3, FlashSource.AAVE_V3];
+        uint8[5] memory sources = [FlashSource.UNIV4, FlashSource.BALANCER_V2, FlashSource.BALANCER_V3, FlashSource.AAVE_V3, FlashSource.MORPHO];
         for (uint256 i; i < sources.length; ++i) {
             vm.prank(operator);
             vm.expectRevert(UnifiedExecutor.NotConfigured.selector);
@@ -413,7 +413,7 @@ contract UnifiedExecutorV3HopTest is Test {
     address operator = makeAddr("operator");
 
     function setUp() public {
-        ex = new UnifiedExecutor(address(this), address(0), address(0), address(0), address(0), address(0));
+        ex = new UnifiedExecutor(address(this), address(0), address(0), address(0), address(0), address(0), address(0));
         ex.setOperator(operator, true);
         deployer = new MockV3Deployer();
         MockToken a = new MockToken();
@@ -563,7 +563,7 @@ contract UnifiedExecutorTopUpTest is Test {
         weth = new MockWETH();
         MockToken other = new MockToken();
         (t0, t1) = address(weth) < address(other) ? (MockToken(weth), other) : (other, MockToken(weth));
-        ex = new UnifiedExecutor(owner, address(weth), address(0), address(0), address(0), address(0));
+        ex = new UnifiedExecutor(owner, address(weth), address(0), address(0), address(0), address(0), address(0));
         vm.startPrank(owner);
         ex.setOperator(operator, true);
         address[] memory toks = new address[](2);
@@ -634,7 +634,7 @@ contract UnifiedExecutorTopUpTest is Test {
     }
 
     function test_topUp_offByDefaultAndOwnerOnly() public {
-        UnifiedExecutor fresh = new UnifiedExecutor(owner, address(weth), address(0), address(0), address(0), address(0));
+        UnifiedExecutor fresh = new UnifiedExecutor(owner, address(weth), address(0), address(0), address(0), address(0), address(0));
         assertEq(fresh.topUpTo(), 0);
         vm.prank(operator);
         vm.expectRevert(abi.encodeWithSelector(Ownable.OwnableUnauthorizedAccount.selector, operator));

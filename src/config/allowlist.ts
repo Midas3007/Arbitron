@@ -11,7 +11,7 @@ import { PROTOCOLS } from './registry/venues.js';
 import type { ChainKey, ChainProtocols, TokenInfo } from './types.js';
 
 /** Must match `Venue` in contracts/src/libraries/ExecutorTypes.sol. */
-export const VENUE_KIND = { UNIV2: 1, AERODROME_V2: 2, UNIV3: 3, PANCAKE_V3: 4, SLIPSTREAM: 5 } as const;
+export const VENUE_KIND = { UNIV2: 1, AERODROME_V2: 2, UNIV3: 3, PANCAKE_V3: 4, SLIPSTREAM: 5, ALGEBRA: 11, CAMELOT_V2: 12 } as const;
 
 const ZERO_HASH: Hex = `0x${'0'.repeat(64)}`;
 
@@ -39,6 +39,19 @@ export function buildAllowlist(chain: ChainKey) {
   if (p.uniswapV3) {
     venues.push({ feeBps: 0, initCodeHash: p.uniswapV3.poolInitCodeHash, key: p.uniswapV3.poolDeployer, kind: VENUE_KIND.UNIV3 });
   }
+  // SushiSwap forks: same venue kinds as Uniswap, their own factory as key.
+  if (p.sushiV2) {
+    venues.push({ feeBps: p.sushiV2.feeBps, initCodeHash: p.sushiV2.pairInitCodeHash, key: p.sushiV2.factory, kind: VENUE_KIND.UNIV2 });
+  }
+  if (p.sushiV3) {
+    venues.push({ feeBps: 0, initCodeHash: p.sushiV3.poolInitCodeHash, key: p.sushiV3.poolDeployer, kind: VENUE_KIND.UNIV3 });
+  }
+  if (p.ramsesV3) {
+    venues.push({ feeBps: 0, initCodeHash: p.ramsesV3.poolInitCodeHash, key: p.ramsesV3.poolDeployer, kind: VENUE_KIND.UNIV3 });
+  }
+  // Camelot: authenticated by the factory's lookup on chain (no init hash).
+  if (p.camelotV2) venues.push({ feeBps: 0, initCodeHash: ZERO_HASH, key: p.camelotV2.factory, kind: VENUE_KIND.CAMELOT_V2 });
+  if (p.camelotV3) venues.push({ feeBps: 0, initCodeHash: ZERO_HASH, key: p.camelotV3.factory, kind: VENUE_KIND.ALGEBRA });
   if (p.pancakeV3) {
     // Pancake pools are CREATE2-deployed by the PoolDeployer, so that is the venue key.
     venues.push({ feeBps: 0, initCodeHash: p.pancakeV3.poolInitCodeHash, key: p.pancakeV3.poolDeployer, kind: VENUE_KIND.PANCAKE_V3 });
@@ -57,6 +70,7 @@ export function buildAllowlist(chain: ChainKey) {
     balancerV2Vault: p.balancerV2?.vault ?? ZERO_ADDRESS,
     balancerV3Vault: p.balancerV3?.vault ?? ZERO_ADDRESS,
     aavePool: p.aaveV3?.pool ?? ZERO_ADDRESS,
+    morpho: p.morphoBlue?.address ?? ZERO_ADDRESS,
     // ERC-4626 share tokens are allowlisted too: the executor holds them between legs.
     tokens: [...tokens.map((t) => t.address), ...vaults.map((v) => v.address)],
     directPools: [...(p.curve?.pools ?? []).map((c) => c.address), ...vaults.map((v) => v.address)],

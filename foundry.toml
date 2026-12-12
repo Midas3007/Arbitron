@@ -8,7 +8,7 @@ libs = ["contracts/lib"]
 solc_version = "0.8.28"   # >= 0.8.26 required; 0.8.28 adds the `transient` keyword
 evm_version = "cancun"    # EIP-1153 TSTORE/TLOAD
 optimizer = true
-optimizer_runs = 10_000    # 1e6 exceeds EIP-170 (27.7 KB); 10k = 23.3 KB
+optimizer_runs = 1_000     # EIP-170 cap is 24,576 bytes. With Morpho (12 Dec): 10k = 25.8 KB (too big), 1k = 23.7 KB
 via_ir = true
 bytecode_hash = "none"
 # Deploy script and fork tests read the generated allowlist JSON.

@@ -154,7 +154,7 @@ export type VenueKind =
   | 'balancerV3'
   | 'erc4626';
 
-export type FlashLoanProviderKind = 'uniswapV4' | 'balancerV2' | 'balancerV3' | 'aaveV3';
+export type FlashLoanProviderKind = 'uniswapV4' | 'balancerV2' | 'balancerV3' | 'aaveV3' | 'morphoBlue';
 
 export interface UniswapV2Like {
   factory: Address;
@@ -215,6 +215,15 @@ export interface AaveV3Deployment {
   dataProvider: Address;
 }
 
+export interface MorphoBlueDeployment {
+  /** Morpho Blue singleton: 0%-fee flash loans and per-market liquidations. */
+  address: Address;
+  /** AdaptiveCurveIrm (used by the fork test to open a test market). */
+  adaptiveCurveIrm: Address;
+  /** Block Morpho was deployed at: where market indexing starts. */
+  deployBlock: number;
+}
+
 export interface Erc4626Vault {
   address: Address;
   symbol: string;
@@ -230,6 +239,24 @@ export interface Erc4626Vault {
 export interface ChainProtocols {
   uniswapV2?: UniswapV2Like;
   uniswapV3?: UniswapV3Like;
+  /**
+   * SushiSwap V2 / V3: plain Uniswap forks (same swap, callback and maths), so they run as
+   * uniV2 / uniV3 pools with their own factory as venue key. Inert until the owner registers the
+   * key on the executor with setVenue: the engine drops venues the executor doesn't know.
+   */
+  sushiV2?: UniswapV2Like;
+  sushiV3?: UniswapV3Like;
+  /**
+   * Ramses V3 (Arbitrum): a Uniswap V3 fork keyed by tick spacing instead of fee. CREATE2 salt is
+   * keccak256(abi.encode(token0, token1, int24 tickSpacing)), which encodes exactly like a uint24
+   * fee, so it runs as uniV3 with feeTiers mapping tickSpacing -> tickSpacing. Fees are per pool
+   * and read on chain. Inert until the owner's setVenue.
+   */
+  ramsesV3?: UniswapV3Like;
+  /** Camelot V2 (Arbitrum): pairs found by factory.getPair; fees per pair and direction. Needs the 12 Dec executor. */
+  camelotV2?: { factory: Address; router: Address; pairInitCodeHash: Hex };
+  /** Camelot V3 (Arbitrum): Algebra pools found by factory.poolByPair; directional dynamic fees. Needs the 12 Dec executor. */
+  camelotV3?: { factory: Address; quoter: Address; swapRouter: Address };
   uniswapV4?: UniswapV4Deployment;
   pancakeV3?: UniswapV3Like;
   aerodromeV2?: AerodromeV2Deployment;
@@ -238,6 +265,7 @@ export interface ChainProtocols {
   balancerV3?: { vault: Address };
   curve?: { pools: readonly CurvePool[] };
   aaveV3?: AaveV3Deployment;
+  morphoBlue?: MorphoBlueDeployment;
   erc4626?: readonly Erc4626Vault[];
 }
 

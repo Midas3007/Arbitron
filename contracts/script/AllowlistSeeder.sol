@@ -30,7 +30,8 @@ abstract contract AllowlistSeeder {
             _VM.parseJsonAddress(json, ".poolManager"),
             _VM.parseJsonAddress(json, ".balancerV2Vault"),
             _VM.parseJsonAddress(json, ".balancerV3Vault"),
-            _VM.parseJsonAddress(json, ".aavePool")
+            _VM.parseJsonAddress(json, ".aavePool"),
+            _VM.parseJsonAddress(json, ".morpho")
         );
         executor.setTokens(_VM.parseJsonAddressArray(json, ".tokens"), true);
         executor.setDirectPools(_VM.parseJsonAddressArray(json, ".directPools"), true);

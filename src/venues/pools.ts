@@ -9,9 +9,10 @@ import { hopData, VENUE, type V4PoolKey } from '../core/planCodec.js';
 import { aerodromeStableOut, aerodromeStableSpot, aerodromeVolatileOut, v2AmountOut } from './math/v2math.js';
 import { swapExactIn, v4SwapFee, type ConcentratedState } from './math/v3math.js';
 
-export type PoolKind = 'uniV2' | 'aeroV2' | 'uniV3' | 'pancakeV3' | 'slipstream' | 'uniV4';
+export type PoolKind = 'uniV2' | 'aeroV2' | 'uniV3' | 'pancakeV3' | 'slipstream' | 'uniV4' | 'algebra' | 'camelotV2';
 
-export const CL_KINDS: readonly PoolKind[] = ['uniV3', 'pancakeV3', 'slipstream', 'uniV4'];
+/** algebra (Camelot V3): its tick bitmap is over raw ticks, so the engine models it with tickSpacing 1. */
+export const CL_KINDS: readonly PoolKind[] = ['uniV3', 'pancakeV3', 'slipstream', 'uniV4', 'algebra'];
 export const isCl = (k: PoolKind): boolean => CL_KINDS.includes(k);
 
 export interface PoolMeta {
@@ -38,8 +39,10 @@ export interface V2State {
   type: 'v2';
   reserve0: bigint;
   reserve1: bigint;
-  /** Uniswap V2: fee bps. Aerodrome: factory.getFee() units (denominator 10_000). */
+  /** Uniswap V2: fee bps. Aerodrome: factory.getFee() units (denominator 10_000). Camelot V2: token0-in fee, of 100_000. */
   fee: bigint;
+  /** Camelot V2 only: token1-in fee, of 100_000 (fees are per direction). */
+  fee1?: bigint;
   /** Aerodrome stable pools only: 10**decimals of token0 / token1 (curve x^3y + xy^3). */
   stable?: { dec0: bigint; dec1: bigint };
 }
@@ -79,6 +82,7 @@ export function amountOut(pool: Pool, zeroForOne: boolean, amountIn: bigint): bi
   if (s.type === 'v2') {
     if (s.stable) return aerodromeStableOut(amountIn, zeroForOne, s.reserve0, s.reserve1, s.stable.dec0, s.stable.dec1, s.fee);
     const [rin, rout] = zeroForOne ? [s.reserve0, s.reserve1] : [s.reserve1, s.reserve0];
+    if (pool.meta.kind === 'camelotV2') return camelotVolatileOut(amountIn, rin, rout, zeroForOne ? s.fee : (s.fee1 ?? s.fee));
     return pool.meta.kind === 'aeroV2' ? aerodromeVolatileOut(amountIn, rin, rout, s.fee) : v2AmountOut(amountIn, rin, rout, s.fee);
   }
   return swapExactIn(s, zeroForOne, amountIn, zeroForOne ? s.fee0to1 : s.fee1to0);
@@ -92,7 +96,7 @@ export function spotRate(pool: Pool, zeroForOne: boolean): number {
   if (!s) return 0;
   if (s.type === 'v2') {
     if (s.reserve0 === 0n || s.reserve1 === 0n) return 0;
-    const keep = 1 - Number(s.fee) / 10_000;
+    const keep = pool.meta.kind === 'camelotV2' ? 1 - Number(zeroForOne ? s.fee : (s.fee1 ?? s.fee)) / 100_000 : 1 - Number(s.fee) / 10_000;
     if (s.stable) return aerodromeStableSpot(zeroForOne, s.reserve0, s.reserve1, s.stable.dec0, s.stable.dec1) * keep;
     const r = Number(s.reserve1) / Number(s.reserve0);
     return (zeroForOne ? r : 1 / r) * keep;
@@ -120,7 +124,16 @@ export const VENUE_OF: Record<PoolKind, number> = {
   pancakeV3: VENUE.PANCAKE_V3,
   slipstream: VENUE.SLIPSTREAM,
   uniV4: VENUE.UNIV4,
+  algebra: VENUE.ALGEBRA,
+  camelotV2: VENUE.CAMELOT_V2,
 };
+
+/** Camelot V2 volatile pair (CamelotPair._getAmountOut): fee per direction, denominator 100_000. */
+export function camelotVolatileOut(amountIn: bigint, reserveIn: bigint, reserveOut: bigint, feePercent: bigint): bigint {
+  if (amountIn <= 0n || reserveIn <= 0n || reserveOut <= 0n) return 0n;
+  const inWithFee = amountIn * (100_000n - feePercent);
+  return (inWithFee * reserveOut) / (reserveIn * 100_000n + inWithFee);
+}
 
 export const hopDataFor = {
   v3: (fee: number): Hex => hopData.v3Fee(fee),

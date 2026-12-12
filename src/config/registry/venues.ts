@@ -37,6 +37,49 @@ const PCS_FACTORY = addr('0x0BFbCF9fa4f9C56B0F40a671Ad40E0805A091865');
 const PCS_DEPLOYER = addr('0x41ff9AA7e16B8B1a8a8dc4f0eFacd93D02d071c9');
 const PCS_QUOTER_V2 = addr('0xB048Bbc1Ee6b733FFfCFb9e9CeF7375518e25997');
 
+/**
+ * SushiSwap (TODO 15 Dec §5b). Source: the `sushi` npm package v7.7.1 published by Sushi
+ * (evm/config/features/sushiswap-v2.js and sushiswap-v3.js). V3 uses Uniswap V3's pool init code
+ * hash; V2 its own. Run `npm run verify:registry` against live RPCs before the owner's setVenue.
+ */
+const SUSHI_V2_INIT_HASH = '0xe18a34eb0e04b04f7a0ac29a6e80748dca96319b42c54d679cb821dca90c6303';
+/** Sushi V3 fee tiers we track (its 2% and 4% tiers hold nothing among our tokens). */
+const SUSHI_V3_FEE_TIERS = { 100: 1, 500: 10, 3000: 60, 10000: 200 } as const;
+/** Not used by the engine (it swaps against pools directly); kept zero rather than guessed. */
+const NO_ROUTER = addr('0x0000000000000000000000000000000000000000');
+
+/**
+ * Morpho Blue (TODO 15 Dec §2). Source: npm `@morpho-org/morpho-ts` 4.7.0, lib/cjs/addresses.js
+ * (blue, adaptiveCurveIrm, deployment blocks). Base uses the canonical address; Arbitrum doesn't.
+ */
+const MORPHO = {
+  base: { address: addr('0xBBBBBbbBBb9cC5e90e3b3Af64bdAF62C37EEFFCb'), adaptiveCurveIrm: addr('0x46415998764C29aB2a25CbeA6254146D50D22687'), deployBlock: 13_977_148 },
+  arbitrum: { address: addr('0x6c247b1F6182318877311737BaC0844bAa518F5e'), adaptiveCurveIrm: addr('0x66F30587FB8D4206918deb78ecA7d5eBbafD06DA'), deployBlock: 296_446_593 },
+} as const;
+
+/**
+ * Camelot (Arbitrum). Source: docs.camelot.exchange, Contracts > Arbitrum > One (Mainnet), read 12 Dec
+ * 2026. The executor authenticates both through the factory's own lookup, so no init hash is used.
+ */
+const CAMELOT = {
+  v2: { factory: addr('0x6EcCab422D763aC031210895C81787E87B43A652'), router: addr('0xc873fEcbd354f5A56E00E710B90EF4201db2448d'), pairInitCodeHash: '0xa856464ae65f7619087bc369daaf7e387dae1e5af69cfa7935850ebf754b04c1' as const },
+  v3: { factory: addr('0x1a3c9B1d2F0529D97f2afC5136Cc23e58f1FD35B'), quoter: addr('0x0Fc73040b26E9bC8514fA028D998E73A254Fa76E'), swapRouter: addr('0x1F721E2E82F6676FCE4eA07A5958cF098D339e18') },
+};
+
+/**
+ * Ramses V3 (Arbitrum). Source: ramses.xyz/docs contract addresses (Arbitrum, V3 AMM) and
+ * RamsesExchange/ramses-v3-contracts RamsesV3PoolDeployer.sol (salt) and RamsesV3Factory.sol (tick
+ * spacings 1/5/10/50/100/200), read 12 Dec 2026.
+ */
+const RAMSES_V3 = {
+  factory: addr('0xd0019e86edB35E1fedaaB03aED5c3c60f115d28b'),
+  swapRouter: addr('0x4730e03EB4a58A5e20244062D5f9A99bCf5770a6'),
+  quoterV2: addr('0x00d4FeA3Dd90C4480992f9c7Ea13b8a6A8F7E124'),
+  poolDeployer: addr('0xb722efaAbe807FAeA16068f595EaA9aa1a62CECD'),
+  poolInitCodeHash: '0x892f127ed4b26ca352056c8fb54585a3268f76f97fdd84d5836ef4bda8d8c685' as const,
+  feeTiers: { 1: 1, 5: 5, 10: 10, 50: 50, 100: 100, 200: 200 } as const,
+};
+
 const AAVE_V3_LEGACY = {
   // Arbitrum / OP / Polygon / Avalanche share these addresses.
   pool: addr('0x794a61358D6845594F94dc1DB02A252b5b4814aD'),
@@ -58,6 +101,20 @@ export const PROTOCOLS = {
       poolDeployer: addr('0x33128a8fC17869897dcE68Ed026d694621f6FDfD'),
       poolInitCodeHash: UNI_V3_INIT_HASH,
       feeTiers: UNI_V3_FEE_TIERS,
+    },
+    sushiV2: {
+      factory: addr('0x71524B4f93c58fcbF659783284E38825f0622859'),
+      router: addr('0x6BDED42c6DA8FBf0d2bA55B2fa120C5e0c8D7891'),
+      pairInitCodeHash: SUSHI_V2_INIT_HASH,
+      feeBps: 30,
+    },
+    sushiV3: {
+      factory: addr('0xc35DADB65012eC5796536bD9864eD8773aBc74C4'),
+      swapRouter: NO_ROUTER,
+      quoterV2: addr('0xb1E835Dc2785b52265711e17fCCb0fd018226a6e'),
+      poolDeployer: addr('0xc35DADB65012eC5796536bD9864eD8773aBc74C4'),
+      poolInitCodeHash: UNI_V3_INIT_HASH,
+      feeTiers: SUSHI_V3_FEE_TIERS,
     },
     uniswapV4: {
       poolManager: addr('0x498581fF718922c3f8e6A244956aF099B2652b2b'),
@@ -109,6 +166,7 @@ export const PROTOCOLS = {
       oracle: addr('0x2Cc0Fc26eD4563A5ce5e8bdcfe1A2878676Ae156'),
       dataProvider: addr('0x0F43731EB8d45A581f4a36DD74F5f358bc90C73A'),
     },
+    morphoBlue: MORPHO.base,
     erc4626: [
       { address: addr('0xc1256Ae5FF1cf2719D4937adb3bbCCab2E00A2Ca'), symbol: 'mwUSDC', asset: addr('0x833589fCD6eDb6E08f4c7C32D4f71b54bdA02913'), decimals: 18, protocol: 'metamorpho' },
       { address: addr('0x7BfA7C4f149E7415b73bdeDfe609237e29CBF34A'), symbol: 'sparkUSDC', asset: addr('0x833589fCD6eDb6E08f4c7C32D4f71b54bdA02913'), decimals: 18, protocol: 'metamorpho' },
@@ -128,6 +186,23 @@ export const PROTOCOLS = {
       feeBps: 30,
     },
     uniswapV3: UNI_V3_LEGACY,
+    sushiV2: {
+      factory: addr('0xc35DADB65012eC5796536bD9864eD8773aBc74C4'),
+      router: addr('0x1b02dA8Cb0d097eB8D57A175b88c7D8b47997506'),
+      pairInitCodeHash: SUSHI_V2_INIT_HASH,
+      feeBps: 30,
+    },
+    ramsesV3: RAMSES_V3,
+    camelotV2: CAMELOT.v2,
+    camelotV3: CAMELOT.v3,
+    sushiV3: {
+      factory: addr('0x1af415a1EbA07a4986a52B6f2e7dE7003D82231e'),
+      swapRouter: NO_ROUTER,
+      quoterV2: addr('0x0524E833cCD057e4d7A296e3aaAb9f7675964Ce1'),
+      poolDeployer: addr('0x1af415a1EbA07a4986a52B6f2e7dE7003D82231e'),
+      poolInitCodeHash: UNI_V3_INIT_HASH,
+      feeTiers: SUSHI_V3_FEE_TIERS,
+    },
     uniswapV4: {
       poolManager: addr('0x360E68faCcca8cA495c1B759Fd9EEe466db9FB32'),
       stateView: addr('0x76Fd297e2D437cd7f76d50F01AfE6160f86e9990'),
@@ -162,6 +237,7 @@ export const PROTOCOLS = {
       oracle: addr('0xb56c2F0B653B2e0b10C9b928C8580Ac5Df02C7C7'),
       dataProvider: addr('0x243Aa95cAC2a25651eda86e80bEe66114413c43b'),
     },
+    morphoBlue: MORPHO.arbitrum,
     erc4626: [
       { address: addr('0x1A996cb54bb95462040408C06122D45D6Cdb6096'), symbol: 'fUSDC', asset: addr('0xaf88d065e77c8cC2239327C5EDb3A432268e5831'), decimals: 6, protocol: 'fluid' },
       { address: addr('0x4A03F37e7d3fC243e3f99341d36f4b829BEe5E03'), symbol: 'fUSDT', asset: addr('0xFd086bC7CD5C481DCC9C85ebE478A1C0b69FCbb9'), decimals: 6, protocol: 'fluid' },
@@ -249,12 +325,15 @@ export const FLASH_LOAN_WATERFALL: Record<ChainKey, readonly FlashLoanSource[]> 
     { kind: 'uniswapV4', address: PROTOCOLS.base.uniswapV4.poolManager, expectedFeeBps: 0 },
     { kind: 'balancerV2', address: CANONICAL.balancerV2Vault, expectedFeeBps: 0 },
     { kind: 'balancerV3', address: CANONICAL.balancerV3Vault, expectedFeeBps: 0 },
+    // Only used once the executor has Morpho support (engine checks morpho() at start).
+    { kind: 'morphoBlue', address: MORPHO.base.address, expectedFeeBps: 0 },
     { kind: 'aaveV3', address: PROTOCOLS.base.aaveV3.pool, expectedFeeBps: 5 },
   ],
   arbitrum: [
     { kind: 'uniswapV4', address: PROTOCOLS.arbitrum.uniswapV4.poolManager, expectedFeeBps: 0 },
     { kind: 'balancerV2', address: CANONICAL.balancerV2Vault, expectedFeeBps: 0 },
     { kind: 'balancerV3', address: CANONICAL.balancerV3Vault, expectedFeeBps: 0 },
+    { kind: 'morphoBlue', address: MORPHO.arbitrum.address, expectedFeeBps: 0 },
     { kind: 'aaveV3', address: PROTOCOLS.arbitrum.aaveV3.pool, expectedFeeBps: 5 },
   ],
   polygon: [
@@ -293,6 +372,7 @@ export function venueAllowlist(chain: ChainKey): Address[] {
   const add = (a?: Address) => a && a !== '0x0000000000000000000000000000000000000000' && out.add(a);
   add(p.uniswapV2?.factory);
   add(p.uniswapV3?.factory);
+  add(p.morphoBlue?.address);
   add(p.uniswapV3?.poolDeployer);
   add(p.pancakeV3?.factory);
   add(p.pancakeV3?.poolDeployer);

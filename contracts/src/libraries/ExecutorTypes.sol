@@ -7,6 +7,7 @@ library Strategy {
     uint8 internal constant TRIANGULAR = 1; // 3-hop loop A -> B -> C -> A across up to three venues
     uint8 internal constant LIQUIDATION = 2; // Aave V3 liquidationCall + collateral -> debt swap
     uint8 internal constant ERC4626 = 3; // loop containing at least one ERC-4626 deposit/redeem leg
+    uint8 internal constant MORPHO_LIQUIDATION = 4; // Morpho Blue liquidate(); collateral sold inside its callback
 }
 
 /// @notice Where the trade capital comes from. Ordered by the off-chain waterfall preference.
@@ -16,9 +17,10 @@ library FlashSource {
     uint8 internal constant BALANCER_V2 = 2; // Vault.flashLoan (0 fee)
     uint8 internal constant BALANCER_V3 = 3; // Vault.unlock + sendTo/settle (0 fee)
     uint8 internal constant AAVE_V3 = 4; // Pool.flashLoanSimple (premium)
+    uint8 internal constant MORPHO = 5; // Morpho Blue flashLoan (0 fee)
 }
 
-/// @notice Hop venue types. Values 1-5 double as the `kind` of an allowlisted factory/deployer.
+/// @notice Hop venue types. Values 1-5, 11 and 12 double as the `kind` of an allowlisted factory/deployer.
 library Venue {
     uint8 internal constant UNIV2 = 1; // CREATE2-authenticated V2 pair (fee from venue config)
     uint8 internal constant AERODROME_V2 = 2; // Solidly pool, authenticated by factory.getPool()
@@ -30,6 +32,8 @@ library Venue {
     uint8 internal constant BALANCER_V2 = 8; // Vault.swap (GIVEN_IN)
     uint8 internal constant ERC4626_DEPOSIT = 9; // asset -> shares
     uint8 internal constant ERC4626_REDEEM = 10; // shares -> asset
+    uint8 internal constant ALGEBRA = 11; // Algebra CL pool (Camelot V3), authenticated by factory.poolByPair(), algebraSwapCallback
+    uint8 internal constant CAMELOT_V2 = 12; // Camelot V2 pair, authenticated by factory.getPair(), priced by pair.getAmountOut()
 }
 
 /// @notice One swap leg. Legs are chained exact-in: the output of hop i is the input of hop i+1.
@@ -50,7 +54,7 @@ struct Hop {
     ///   CURVE              : abi.encode(int128 i, int128 j, bool uint256Indices)
     ///   BALANCER_V2        : abi.encode(bytes32 poolId)
     ///   UNIV4              : abi.encode(PoolKey key, bytes hookData)
-    ///   UNIV2 / ERC4626_*  : empty
+    ///   UNIV2 / ERC4626_* / ALGEBRA / CAMELOT_V2 : empty
     bytes data;
 }
 
@@ -67,7 +71,8 @@ struct Plan {
     /// Unix timestamp. (block.number is not portable: on Arbitrum it returns the L1 block.)
     uint64 deadline;
     Hop[] hops;
-    /// LIQUIDATION: abi.encode(LiquidationParams). Empty otherwise.
+    /// LIQUIDATION: abi.encode(LiquidationParams). MORPHO_LIQUIDATION: abi.encode(MorphoLiquidationParams).
+    /// Empty otherwise.
     bytes extra;
     /// Pre-swap price checks, run before the flash loan. If any pool has moved outside the
     /// band the bot simulated against, the call reverts with GapGone for a fraction of the gas
@@ -88,6 +93,23 @@ struct LiquidationParams {
     address debtAsset;
     address user;
     uint256 debtToCover;
+}
+
+/// @notice Morpho Blue market identity (Morpho's own MarketParams layout).
+struct MarketParams {
+    address loanToken;
+    address collateralToken;
+    address oracle;
+    address irm;
+    uint256 lltv;
+}
+
+/// @notice MORPHO_LIQUIDATION plan.extra. Exactly one of seizedAssets / repaidShares is non-zero.
+struct MorphoLiquidationParams {
+    MarketParams market;
+    address borrower;
+    uint256 seizedAssets;
+    uint256 repaidShares;
 }
 
 /// @notice Factory / deployer entry in the on-chain venue allowlist.

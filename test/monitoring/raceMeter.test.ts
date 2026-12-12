@@ -123,6 +123,20 @@ describe('RaceMeter', () => {
     expect(m.isContested(A)).toBe(true);
   });
 
+  it('bid context and weekly board come from rival fills', async () => {
+    const m = make({ sight: () => ({ looked: true, stale: false, bestNetUsd: 0.5 }) });
+    m.attachSwapStream();
+    arb(m);
+    await settle(m);
+    // One rival fill: contested, but too few fills for a rival price unless minFills is 1.
+    expect(m.bidContext([A.toUpperCase()], 3)).toEqual({ contested: true, rivalCostPct: undefined });
+    expect(m.bidContext([A], 3, 60_000, 86_400_000, 1).rivalCostPct).toBeCloseTo(0.06, 2);
+    // Another gap size bucket has no data; another pool isn't contested.
+    expect(m.bidContext([A], 50, 60_000, 86_400_000, 1).rivalCostPct).toBeUndefined();
+    expect(m.bidContext(['0x00000000000000000000000000000000000000ee'], 3).contested).toBe(false);
+    expect(m.weeklySummary()).toContain('1 fills (100.0%)');
+  });
+
   it('missed-gap reasons: lost race, stale data, backrun in the same block', async () => {
     const lost = make({ attempt: () => ({ status: 'included', detail: 'beaten-at-check' }) });
     lost.attachSwapStream();

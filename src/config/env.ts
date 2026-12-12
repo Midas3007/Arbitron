@@ -31,6 +31,9 @@ const urlList = z
   .transform((s) => s.split(',').map((x) => x.trim()).filter(Boolean))
   .pipe(z.array(z.url()).min(1));
 const bps = z.coerce.number().int().min(0).max(10_000);
+
+/** Optional number: empty string or unset = undefined. */
+const optNum = <T extends z.ZodTypeAny>(t: T) => z.preprocess((v) => (v === '' ? undefined : v), t.optional());
 const usd = z.coerce.number().nonnegative();
 const address = z.string().regex(/^0x[0-9a-fA-F]{40}$/);
 
@@ -77,6 +80,24 @@ const engineSchema = z.object({
    * instead of ~$3.60. Revisit with race-meter data. Set equal to MAX_PRIORITY_FEE_GWEI to disable.
    */
   UNCHECKED_MAX_PRIORITY_FEE_GWEI: z.preprocess((v) => (v === '' ? undefined : v), z.coerce.number().min(0).max(50).optional().default(0.5)),
+  // --- per-trade tip policy (TODO §4; Base only; each is off when unset, so bids stay as today) ---
+  /** Share of the edge when a rival filled one of the route's pools within TIP_CONTESTED_WINDOW_MIN. */
+  TIP_SHARE_CONTESTED_BPS: optNum(z.coerce.number().int().min(1_000).max(6_000)),
+  /** Share of the edge when no rival filled those pools within the window. */
+  TIP_SHARE_QUIET_BPS: optNum(z.coerce.number().int().min(1_000).max(6_000)),
+  TIP_CONTESTED_WINDOW_MIN: z.coerce.number().int().min(1).max(1_440).default(60),
+  /** Skip a race when rivals on its pools paid more than this % of gross at that gap size (median, 7 days). */
+  RIVAL_SKIP_COST_PCT: optNum(z.coerce.number().min(10).max(100)),
+  /** Tip tiers: below MID gap the cap is FLOOR, below BIG gap it is MID, above it MAX_PRIORITY_FEE_GWEI. Needs all four. */
+  TIP_TIER_MID_GAP_USD: optNum(z.coerce.number().min(0)),
+  TIP_TIER_BIG_GAP_USD: optNum(z.coerce.number().min(0)),
+  TIP_TIER_FLOOR_GWEI: optNum(z.coerce.number().min(0).max(50)),
+  TIP_TIER_MID_GWEI: optNum(z.coerce.number().min(0).max(50)),
+  /** Separate tip cap for quiet hours, TIP_NIGHT_HOURS_UTC as "start-end" (e.g. 0-6). */
+  TIP_NIGHT_CAP_GWEI: optNum(z.coerce.number().min(0).max(50)),
+  TIP_NIGHT_HOURS_UTC: z.string().regex(/^\d{1,2}-\d{1,2}$/).default('0-6'),
+  /** Daily summary only: the share of the day's net shown as set aside for gas and hosting. 0 hides the line. Moves no money. */
+  RUNNING_COSTS_POT_PCT: z.coerce.number().min(0).max(100).default(10),
   /** Trades in flight per chain (field notes §4.6). Nonces are still allocated one at a time. */
   MAX_IN_FLIGHT: z.coerce.number().int().min(1).max(3).default(2),
   /** Kill switch: LIVE=0 stops all live sending. Also: touch $KILL_SWITCH_FILE. */
@@ -106,6 +127,8 @@ const engineSchema = z.object({
   CB_REVERT_WINDOW: z.coerce.number().int().positive().default(20),
   CB_DAILY_GAS_CAP_USD: usd.default(50),
   CB_DAILY_DRAWDOWN_CAP_USD: usd.default(100),
+  /** A fault-rate halt clears itself after this many minutes, once per UTC day (0 = only /resume). */
+  CB_FAULT_COOLDOWN_MIN: z.coerce.number().int().min(0).max(1_440).default(60),
   /** Persist breaker counters across restarts (recommended in production). */
   CB_STATE_DIR: z.string().optional(),
 
@@ -141,6 +164,22 @@ const engineSchema = z.object({
   LIQ_LOGS_RPC_URL: z.url().optional(),
   /** Race meter (rival fills, missed gaps). Reads receipts of multi-pool txs on our pools. */
   RACE_METER: bool.default(true),
+  /**
+   * Morpho Blue liquidations (TODO 15 Dec §2). Off by default: needs the 12 Dec executor (with
+   * morpho()), and the TODO asks for 2-3 days of dry run before going live with it.
+   */
+  STRATEGY_MORPHO_LIQUIDATION: bool.default(false),
+  /**
+   * Arbitrum sequencer feed, measured only (TODO 15 Dec §6): how much earlier our pools' swaps
+   * appear there than in blocks. Read-only; unset = off. Suggested: wss://arb1-feed.arbitrum.io/feed
+   */
+  ARBITRUM_SEQUENCER_FEED_URL: z.string().url().optional(),
+  /**
+   * TODO §6 steps 2-3: apply flagged feed transactions to our pool copies ahead of their block and
+   * trade behind them (simulated after them). Needs ARBITRUM_SEQUENCER_FEED_URL and an RPC with
+   * eth_simulateV1. Off by default: the feed is then only measured.
+   */
+  ARBITRUM_FEED_TRADING: bool.default(false),
   /** Receipt reads per minute for the race meter (it never competes with trading beyond this). */
   RACE_MAX_RECEIPTS_PER_MIN: z.coerce.number().int().min(1).max(3_000).default(120),
   /** Rival fills at or above this gross USD get a missed-gap record. */

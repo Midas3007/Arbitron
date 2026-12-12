@@ -24,7 +24,7 @@ export function dryRunLines(d: DayTotals, top = 5): string[] {
   return lines;
 }
 
-export function formatDaily(chain: string, mode: string, d: DayTotals, extra: { walletEth?: number; race?: string } = {}): string {
+export function formatDaily(chain: string, mode: string, d: DayTotals, extra: { walletEth?: number; race?: string; potPct?: number; weekly?: string } = {}): string {
   const lines = [`${chain} daily summary ${d.day} (${mode})`];
   if (mode === 'dry-run' || d.dryRuns > 0) lines.push(...dryRunLines(d));
   if (d.sent > 0) {
@@ -39,6 +39,8 @@ export function formatDaily(chain: string, mode: string, d: DayTotals, extra: { 
       .slice(0, 3)
       .map(([k, v]) => `${k} ${usd(v.netUsd)} (${v.wins} wins)`);
     if (top.length) lines.push(`Top routes: ${top.join('; ')}.`);
+    // Bookkeeping only (field notes §7): no money moves.
+    if (extra.potPct && d.netUsd > 0) lines.push(`Running-costs pot: ${usd((d.netUsd * extra.potPct) / 100)} of today's net (${extra.potPct}%) counts as set aside for gas and hosting. Nothing was moved.`);
   } else if (mode === 'live') {
     lines.push('No trades sent.');
   }
@@ -48,6 +50,7 @@ export function formatDaily(chain: string, mode: string, d: DayTotals, extra: { 
   if (ended.length) lines.push(`Tries not sent: ${ended.join(', ')}.`);
   if (d.stuck || d.sendFailed) lines.push(`Problems: ${d.stuck} stuck, ${d.sendFailed} failed to send.`);
   if (extra.race) lines.push(extra.race);
+  if (extra.weekly) lines.push(extra.weekly);
   if (extra.walletEth !== undefined) lines.push(`Gas wallet: ${extra.walletEth.toFixed(4)} ETH.`);
   return lines.join('\n');
 }
