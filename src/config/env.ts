@@ -106,6 +106,8 @@ const engineSchema = z.object({
   CB_REVERT_WINDOW: z.coerce.number().int().positive().default(20),
   CB_DAILY_GAS_CAP_USD: usd.default(50),
   CB_DAILY_DRAWDOWN_CAP_USD: usd.default(100),
+  /** A fault-rate halt clears itself after this many minutes, once per UTC day (0 = only /resume). */
+  CB_FAULT_COOLDOWN_MIN: z.coerce.number().int().min(0).max(1_440).default(60),
   /** Persist breaker counters across restarts (recommended in production). */
   CB_STATE_DIR: z.string().optional(),
 

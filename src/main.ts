@@ -142,6 +142,7 @@ async function startChain(key: ChainKey, env: EngineEnv, log: Logger, alerter: A
       dailyGasCapUsd: env.CB_DAILY_GAS_CAP_USD,
       dailyDrawdownCapUsd: env.CB_DAILY_DRAWDOWN_CAP_USD,
       sanityMaxProfitBps: env.SANITY_MAX_PROFIT_BPS,
+      faultCooldownMin: env.CB_FAULT_COOLDOWN_MIN,
       stateFile: env.CB_STATE_DIR ? `${env.CB_STATE_DIR}/breaker-${key}.json` : undefined,
     });
     // revm sidecar (optional) answers simulations locally; eth_call is always the fallback. Never on
@@ -384,6 +385,12 @@ async function startChain(key: ChainKey, env: EngineEnv, log: Logger, alerter: A
       return monitor.today;
     },
     recent: () => monitor.recent,
+    latched: () => breaker?.latched(),
+    resetBreaker: () => {
+      if (!breaker?.latched()) return;
+      clog.warn({ was: breaker.latched() }, 'circuit breaker reset from Telegram /resume');
+      breaker.reset();
+    },
     status: () => {
       const pools = [...watcher.pools.values()];
       const age = watcher.headAgeMs();
@@ -393,6 +400,7 @@ async function startChain(key: ChainKey, env: EngineEnv, log: Logger, alerter: A
         `Gas wallet: ${walletEth === undefined ? 'unknown' : walletEth.toFixed(4) + ' ETH'}`,
         liqLine(liq),
         halt ? `Circuit breaker: HALTED (${halt})` : 'Circuit breaker: ok',
+        breakerCounts(breaker),
       ].join('\n');
     },
   };
@@ -408,6 +416,12 @@ async function startChain(key: ChainKey, env: EngineEnv, log: Logger, alerter: A
       watcher.stop();
     },
   };
+}
+
+function breakerCounts(b: CircuitBreaker | undefined): string {
+  if (!b) return 'Lost races today: n/a (not live)';
+  const s = b.snapshot();
+  return `Today: ${s.lostRaces ?? 0} lost races, ${s.cancels ?? 0} cancels, ${s.faults ?? 0} faults (only faults count toward a halt)`;
 }
 
 function liqLine(liq: LiquidationWorker | undefined): string {

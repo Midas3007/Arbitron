@@ -1,4 +1,4 @@
-import { encodeAbiParameters, encodeEventTopics, keccak256, type Hex, type PublicClient } from 'viem';
+import { encodeAbiParameters, encodeErrorResult, encodeEventTopics, keccak256, RawContractError, type Hex, type PublicClient } from 'viem';
 import { describe, expect, it } from 'vitest';
 import { CHAINS } from '../../src/config/chains.js';
 import { CircuitBreaker } from '../../src/core/circuitBreaker.js';
@@ -47,6 +47,8 @@ function executedLog(profit: bigint) {
 interface Harness {
   includeOnSend?: number; // include the Nth sent tx (0-based)
   sim?: SimResult;
+  /** The included tx reverted; the replay at block end throws this. */
+  revertedWith?: unknown;
 }
 
 function harness(h: Harness = {}, over: Partial<BroadcasterConfig> = {}, clockStart = 1_800_000_000_000, extra: Partial<ConstructorParameters<typeof TxBroadcaster>[0]> = {}) {
@@ -62,6 +64,9 @@ function harness(h: Harness = {}, over: Partial<BroadcasterConfig> = {}, clockSt
     readContract: async ({ functionName }: { functionName: string }) =>
       functionName === 'slot0' ? 79_228_162_514_264_337_593_543_950_336n : 2_000_000_000n, // slot0 or L1 fee
     estimateGas: async () => 21_000n,
+    call: async () => {
+      throw h.revertedWith ?? new Error('no replay in this test');
+    },
     getTransactionReceipt: async ({ hash }: { hash: Hex }) => {
       if (hash !== minedHash()) throw new Error('not found');
       const s = sent.find((x) => x.hash === hash)!;
@@ -69,12 +74,12 @@ function harness(h: Harness = {}, over: Partial<BroadcasterConfig> = {}, clockSt
       return {
         transactionHash: hash,
         blockNumber: 1n,
-        status: 'success',
+        status: h.revertedWith && !isCancel ? 'reverted' : 'success',
         to: s.tx.to,
         gasUsed: isCancel ? 21_000n : 450_000n,
         effectiveGasPrice: 6_000_000n,
         l1Fee: 2_000_000_000n,
-        logs: isCancel ? [] : [executedLog(9_000_000n)],
+        logs: isCancel || h.revertedWith ? [] : [executedLog(9_000_000n)],
       };
     },
   } as unknown as PublicClient;
@@ -164,6 +169,27 @@ describe('TxBroadcaster', () => {
     expect(out.realizedProfit).toBe(9_000_000n);
     expect(out.reverted).toBe(false);
     expect(breaker.snapshot().pnlUsd).toBeGreaterThan(8.9);
+  });
+
+  it('live: a landed revert that replays as GapGone is a lost race, not a fault (audit M1)', async () => {
+    const data = encodeErrorResult({ abi: UNIFIED_EXECUTOR_ABI, errorName: 'GapGone', args: [POOL, 1n, 2n, 3n] });
+    const { b, breaker, stop } = harness({ includeOnSend: 0, revertedWith: new RawContractError({ data }) });
+    const out = await b.submit(req);
+    stop();
+    expect(out).toMatchObject({ status: 'included', reverted: true, outcome: 'lost-race' });
+    const s = breaker.snapshot();
+    expect(s.lostRaces).toBe(1);
+    expect(s.recent).toHaveLength(0);
+    expect(s.gasUsd).toBeGreaterThan(0);
+  });
+
+  it('live: a landed revert with any other error is a fault', async () => {
+    const data = encodeErrorResult({ abi: UNIFIED_EXECUTOR_ABI, errorName: 'UnauthorizedCallback', args: [] });
+    const { b, breaker, stop } = harness({ includeOnSend: 0, revertedWith: new RawContractError({ data }) });
+    const out = await b.submit(req);
+    stop();
+    expect(out).toMatchObject({ status: 'included', reverted: true, outcome: 'fault' });
+    expect(breaker.snapshot().recent).toEqual([true]);
   });
 
   it('live: bumps fees when not included, replacement lands', async () => {

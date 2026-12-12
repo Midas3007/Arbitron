@@ -28,10 +28,24 @@ function setup(o: { liveEnvOff?: boolean; allowResume?: boolean; mode?: string }
       return new Response('{}');
     }) as unknown as typeof fetch,
   });
-  return { c, killFile, advance: (ms: number) => (now += ms), calls };
+  return { c, view, killFile, advance: (ms: number) => (now += ms), calls };
 }
 
 describe('Telegram control panel', () => {
+  it('/resume clears a latched circuit-breaker halt even when not paused (audit M1)', async () => {
+    const { c, view, advance } = setup();
+    let latch: string | undefined = 'fault rate 40% over last 20 trades';
+    view.latched = () => latch;
+    view.resetBreaker = () => (latch = undefined);
+    const ask = await c.handle('/resume');
+    expect(ask).toContain('circuit-breaker halt');
+    expect(ask).toContain('fault rate 40%');
+    advance(1_000);
+    expect(await c.handle('/confirm_resume')).toContain('Resumed');
+    expect(latch).toBeUndefined();
+    expect(await c.handle('/resume')).toContain('Not paused');
+  });
+
   it('pauses by creating the kill file, and resumes only after a confirm within 60 s', async () => {
     const { c, killFile, advance } = setup();
     expect(await c.handle('/status')).toContain('Live sending: allowed');

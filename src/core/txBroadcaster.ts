@@ -25,7 +25,8 @@ import type { Signer } from '../signer/client.js';
 import type { Logger } from '../utils/logger.js';
 import { sleep } from '../utils/mutex.js';
 import { bumpFees, computeBid, type Bid } from './bidding.js';
-import type { CircuitBreaker } from './circuitBreaker.js';
+import type { CircuitBreaker, OutcomeKind } from './circuitBreaker.js';
+import { classifyLandedRevert } from './revertCause.js';
 import { UNIFIED_EXECUTOR_ABI } from './executorAbi.js';
 import { estimateL1Fee } from './gas.js';
 import type { NonceManager } from './nonceManager.js';
@@ -154,6 +155,8 @@ export type ExecutionOutcome =
       costWei: bigint;
       realizedProfit: bigint;
       netUsd: number;
+      /** won / lost-race / cancelled / fault (what the circuit breaker counted). */
+      outcome?: OutcomeKind;
       assessment: Assessment;
     }
   | { status: 'stuck'; reason: string; assessment: Assessment };
@@ -477,7 +480,7 @@ export class TxBroadcaster {
         a.timing.sendToLandedMs = landed - started;
         if (pickedAt !== undefined) a.timing.pickToLandedMs = landed - pickedAt;
         a.timing.blockLanded = receipt.blockNumber;
-        return this.settle(a, token, receipt, bumps, log);
+        return await this.settle(a, token, receipt, bumps, log);
       }
 
       const now = this.clock();
@@ -560,13 +563,13 @@ export class TxBroadcaster {
     return results.find((r) => r !== null) ?? null;
   }
 
-  private settle(
+  private async settle(
     a: Assessment,
     token: TokenInfo,
     receipt: TransactionReceipt,
     bumps: number,
     log: Logger,
-  ): ExecutionOutcome {
+  ): Promise<ExecutionOutcome> {
     const isCancel = receipt.to?.toLowerCase() === this.d.wallet.toLowerCase();
     const reverted = receipt.status !== 'success';
     const l1Fee = (receipt as TransactionReceipt & { l1Fee?: bigint | null }).l1Fee ?? 0n;
@@ -589,7 +592,23 @@ export class TxBroadcaster {
     const gasCostUsd = toUsd(costWei, 18, a.nativeUsd);
     const netUsd = profitUsd - gasCostUsd;
 
-    this.d.breaker.record({ reverted: reverted || isCancel, gasCostUsd, profitUsd });
+    let kind: OutcomeKind = 'won';
+    let revertWhy: string | undefined;
+    if (isCancel) kind = 'cancelled';
+    else if (reverted) {
+      const c = await classifyLandedRevert({
+        client: this.d.client,
+        wallet: this.d.wallet,
+        executor: this.d.executor,
+        data: a.data,
+        blockNumber: receipt.blockNumber,
+        gasUsed: receipt.gasUsed,
+        gasIncludesL1: this.d.chain.l1Fee.kind === 'arbitrum',
+      });
+      kind = c.kind;
+      revertWhy = c.why;
+    }
+    this.d.breaker.record({ kind, gasCostUsd, profitUsd });
     if (!reverted && !isCancel) this.gasTracker.record(a.routeKey, receipt.gasUsed);
     this.stats.included++;
     if (reverted) this.stats.reverted++;
@@ -605,6 +624,8 @@ export class TxBroadcaster {
       costWei,
       realizedProfit,
       netUsd: netUsd.toFixed(4),
+      outcome: kind,
+      revertWhy,
       checked: a.checked,
       timing: a.timing,
     };
@@ -621,6 +642,7 @@ export class TxBroadcaster {
       costWei,
       realizedProfit,
       netUsd,
+      outcome: kind,
       assessment: a,
     };
   }
