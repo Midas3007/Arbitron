@@ -42,6 +42,18 @@
       "kind": 3
     },
     {
+      "feeBps": 30,
+      "initCodeHash": "0xe18a34eb0e04b04f7a0ac29a6e80748dca96319b42c54d679cb821dca90c6303",
+      "key": "0xc35DADB65012eC5796536bD9864eD8773aBc74C4",
+      "kind": 1
+    },
+    {
+      "feeBps": 0,
+      "initCodeHash": "0xe34f199b19b2b4f47f68442619d555527d244f78a3297ea89325f843f87b8b54",
+      "key": "0x1af415a1EbA07a4986a52B6f2e7dE7003D82231e",
+      "kind": 3
+    },
+    {
       "feeBps": 0,
       "initCodeHash": "0x6ce8eb472fa82df5469c6ab6d485f17c3ad13c8cd7af59b3d4a8026c5ce0f7e2",
       "key": "0x41ff9AA7e16B8B1a8a8dc4f0eFacd93D02d071c9",
@@ -73,6 +85,25 @@
       "swapRouter": "0x68b3465833fb72A70ecDF485E0e4C7bD8665Fc45",
       "quoterV2": "0x61fFE014bA17989E743c5F6cB21bF9697530B21e",
       "poolDeployer": "0x1F98431c8aD98523631AE4a59f267346ea31F984",
+      "poolInitCodeHash": "0xe34f199b19b2b4f47f68442619d555527d244f78a3297ea89325f843f87b8b54",
+      "feeTiers": {
+        "100": 1,
+        "500": 10,
+        "3000": 60,
+        "10000": 200
+      }
+    },
+    "sushiV2": {
+      "factory": "0xc35DADB65012eC5796536bD9864eD8773aBc74C4",
+      "router": "0x1b02dA8Cb0d097eB8D57A175b88c7D8b47997506",
+      "pairInitCodeHash": "0xe18a34eb0e04b04f7a0ac29a6e80748dca96319b42c54d679cb821dca90c6303",
+      "feeBps": 30
+    },
+    "sushiV3": {
+      "factory": "0x1af415a1EbA07a4986a52B6f2e7dE7003D82231e",
+      "swapRouter": "0x0000000000000000000000000000000000000000",
+      "quoterV2": "0x0524E833cCD057e4d7A296e3aaAb9f7675964Ce1",
+      "poolDeployer": "0x1af415a1EbA07a4986a52B6f2e7dE7003D82231e",
       "poolInitCodeHash": "0xe34f199b19b2b4f47f68442619d555527d244f78a3297ea89325f843f87b8b54",
       "feeTiers": {
         "100": 1,

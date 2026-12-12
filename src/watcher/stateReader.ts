@@ -139,12 +139,12 @@ export async function discoverPools(r: Reader, p: ChainProtocols, tokens: readon
   for (let i = 0; i < tokens.length; i++) {
     for (let j = i + 1; j < tokens.length; j++) {
       const [t0, t1] = sortTokens(tokens[i]!, tokens[j]!);
-      if (p.uniswapV2) {
-        const v = p.uniswapV2;
+      for (const v of [p.uniswapV2, p.sushiV2]) {
+        if (!v) continue;
         const pair = getContractAddress({ opcode: 'CREATE2', from: v.factory, salt: keccak256(encodePacked(['address', 'address'], [t0, t1])), bytecodeHash: v.pairInitCodeHash });
         push({ kind: 'uniV2', address: pair, token0: t0, token1: t1, venueKey: v.factory, hopData: hopData.none, feeTier: v.feeBps }, { address: pair, abi: V2_ABI, functionName: 'getReserves' });
       }
-      for (const [kind, v] of [['uniV3', p.uniswapV3], ['pancakeV3', p.pancakeV3]] as const) {
+      for (const [kind, v] of [['uniV3', p.uniswapV3], ['uniV3', p.sushiV3], ['pancakeV3', p.pancakeV3]] as const) {
         if (!v) continue;
         for (const [feeStr, ts] of Object.entries(v.feeTiers)) {
           const fee = Number(feeStr);

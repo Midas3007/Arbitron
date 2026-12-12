@@ -18,6 +18,7 @@ import { FLASH_LOAN_WATERFALL, getProtocols } from './config/registry/venues.js'
 import type { ChainKey, TokenInfo } from './config/types.js';
 import { broadcasterConfigFromEnv } from './core/broadcasterConfig.js';
 import { CircuitBreaker } from './core/circuitBreaker.js';
+import { applyExecutorGate } from './config/executorGate.js';
 import { makeKillSwitch } from './core/killSwitch.js';
 import { NonceManager } from './core/nonceManager.js';
 import { makePublicClient } from './core/rpc.js';
@@ -67,8 +68,14 @@ async function startChain(key: ChainKey, env: EngineEnv, log: Logger, alerter: A
   const rt = env.chains[key]!;
   const clog = log.child({ chain: key });
   const client = makePublicClient(key, rt.httpUrls, 5_000);
-  const protocols = getProtocols(key);
-  const tokens: readonly TokenInfo[] = TOKENS[key];
+  // Only what the deployed executor allows: registry additions wait for the owner's setTokens /
+  // setVenue call, then go live on the next restart.
+  const gate = await applyExecutorGate(client, rt.executor, TOKENS[key], getProtocols(key));
+  if (gate.droppedTokens.length || gate.droppedVenues.length) {
+    clog.warn({ tokens: gate.droppedTokens, venues: gate.droppedVenues }, 'not allowed on the executor yet (owner setTokens / setVenue); left out until then');
+  }
+  const protocols = gate.protocols;
+  const tokens: readonly TokenInfo[] = gate.tokens;
 
   const universe = await buildUniverse({
     client,

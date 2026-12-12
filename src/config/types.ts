@@ -230,6 +230,13 @@ export interface Erc4626Vault {
 export interface ChainProtocols {
   uniswapV2?: UniswapV2Like;
   uniswapV3?: UniswapV3Like;
+  /**
+   * SushiSwap V2 / V3: plain Uniswap forks (same swap, callback and maths), so they run as
+   * uniV2 / uniV3 pools with their own factory as venue key. Inert until the owner registers the
+   * key on the executor with setVenue: the engine drops venues the executor doesn't know.
+   */
+  sushiV2?: UniswapV2Like;
+  sushiV3?: UniswapV3Like;
   uniswapV4?: UniswapV4Deployment;
   pancakeV3?: UniswapV3Like;
   aerodromeV2?: AerodromeV2Deployment;

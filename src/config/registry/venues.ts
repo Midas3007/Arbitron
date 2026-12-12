@@ -37,6 +37,17 @@ const PCS_FACTORY = addr('0x0BFbCF9fa4f9C56B0F40a671Ad40E0805A091865');
 const PCS_DEPLOYER = addr('0x41ff9AA7e16B8B1a8a8dc4f0eFacd93D02d071c9');
 const PCS_QUOTER_V2 = addr('0xB048Bbc1Ee6b733FFfCFb9e9CeF7375518e25997');
 
+/**
+ * SushiSwap (TODO 15 Dec §5b). Source: the `sushi` npm package v7.7.1 published by Sushi
+ * (evm/config/features/sushiswap-v2.js and sushiswap-v3.js). V3 uses Uniswap V3's pool init code
+ * hash; V2 its own. Run `npm run verify:registry` against live RPCs before the owner's setVenue.
+ */
+const SUSHI_V2_INIT_HASH = '0xe18a34eb0e04b04f7a0ac29a6e80748dca96319b42c54d679cb821dca90c6303';
+/** Sushi V3 fee tiers we track (its 2% and 4% tiers hold nothing among our tokens). */
+const SUSHI_V3_FEE_TIERS = { 100: 1, 500: 10, 3000: 60, 10000: 200 } as const;
+/** Not used by the engine (it swaps against pools directly); kept zero rather than guessed. */
+const NO_ROUTER = addr('0x0000000000000000000000000000000000000000');
+
 const AAVE_V3_LEGACY = {
   // Arbitrum / OP / Polygon / Avalanche share these addresses.
   pool: addr('0x794a61358D6845594F94dc1DB02A252b5b4814aD'),
@@ -58,6 +69,20 @@ export const PROTOCOLS = {
       poolDeployer: addr('0x33128a8fC17869897dcE68Ed026d694621f6FDfD'),
       poolInitCodeHash: UNI_V3_INIT_HASH,
       feeTiers: UNI_V3_FEE_TIERS,
+    },
+    sushiV2: {
+      factory: addr('0x71524B4f93c58fcbF659783284E38825f0622859'),
+      router: addr('0x6BDED42c6DA8FBf0d2bA55B2fa120C5e0c8D7891'),
+      pairInitCodeHash: SUSHI_V2_INIT_HASH,
+      feeBps: 30,
+    },
+    sushiV3: {
+      factory: addr('0xc35DADB65012eC5796536bD9864eD8773aBc74C4'),
+      swapRouter: NO_ROUTER,
+      quoterV2: addr('0xb1E835Dc2785b52265711e17fCCb0fd018226a6e'),
+      poolDeployer: addr('0xc35DADB65012eC5796536bD9864eD8773aBc74C4'),
+      poolInitCodeHash: UNI_V3_INIT_HASH,
+      feeTiers: SUSHI_V3_FEE_TIERS,
     },
     uniswapV4: {
       poolManager: addr('0x498581fF718922c3f8e6A244956aF099B2652b2b'),
@@ -128,6 +153,20 @@ export const PROTOCOLS = {
       feeBps: 30,
     },
     uniswapV3: UNI_V3_LEGACY,
+    sushiV2: {
+      factory: addr('0xc35DADB65012eC5796536bD9864eD8773aBc74C4'),
+      router: addr('0x1b02dA8Cb0d097eB8D57A175b88c7D8b47997506'),
+      pairInitCodeHash: SUSHI_V2_INIT_HASH,
+      feeBps: 30,
+    },
+    sushiV3: {
+      factory: addr('0x1af415a1EbA07a4986a52B6f2e7dE7003D82231e'),
+      swapRouter: NO_ROUTER,
+      quoterV2: addr('0x0524E833cCD057e4d7A296e3aaAb9f7675964Ce1'),
+      poolDeployer: addr('0x1af415a1EbA07a4986a52B6f2e7dE7003D82231e'),
+      poolInitCodeHash: UNI_V3_INIT_HASH,
+      feeTiers: SUSHI_V3_FEE_TIERS,
+    },
     uniswapV4: {
       poolManager: addr('0x360E68faCcca8cA495c1B759Fd9EEe466db9FB32'),
       stateView: addr('0x76Fd297e2D437cd7f76d50F01AfE6160f86e9990'),

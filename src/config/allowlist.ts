@@ -39,6 +39,13 @@ export function buildAllowlist(chain: ChainKey) {
   if (p.uniswapV3) {
     venues.push({ feeBps: 0, initCodeHash: p.uniswapV3.poolInitCodeHash, key: p.uniswapV3.poolDeployer, kind: VENUE_KIND.UNIV3 });
   }
+  // SushiSwap forks: same venue kinds as Uniswap, their own factory as key.
+  if (p.sushiV2) {
+    venues.push({ feeBps: p.sushiV2.feeBps, initCodeHash: p.sushiV2.pairInitCodeHash, key: p.sushiV2.factory, kind: VENUE_KIND.UNIV2 });
+  }
+  if (p.sushiV3) {
+    venues.push({ feeBps: 0, initCodeHash: p.sushiV3.poolInitCodeHash, key: p.sushiV3.poolDeployer, kind: VENUE_KIND.UNIV3 });
+  }
   if (p.pancakeV3) {
     // Pancake pools are CREATE2-deployed by the PoolDeployer, so that is the venue key.
     venues.push({ feeBps: 0, initCodeHash: p.pancakeV3.poolInitCodeHash, key: p.pancakeV3.poolDeployer, kind: VENUE_KIND.PANCAKE_V3 });
