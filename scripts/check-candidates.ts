@@ -7,12 +7,13 @@
  * RPC: ARBITRUM_HTTP_RPC_URLS / BASE_HTTP_RPC_URLS (first URL), else the chains' public RPCs.
  *
  * For each candidate:
- *   - code, symbol() and decimals() match the registry entry; Aave oracle price > 0
+ *   - code, symbol() and decimals() match the registry entry; Aave oracle price shown when there is one
  *   - upgradeable proxy? (EIP-1967 implementation slot) -> 'upgradeable' quirk
  *   - plain transfer: eth_simulateV1 moves 1 token from its deepest pool to a fresh address and
  *     reads the balance back; anything but the exact amount (fee, rebase) = FAIL
- *   - depth: the candidate's balance in each Uniswap V3 / Sushi V3 / Uniswap V2 / Sushi V2 pool
- *     against the chain's hubs, in USD. PASS needs one pool >= MIN_DEPTH_USD (default 25,000).
+ *   - depth: the hub token's balance in each Uniswap V3 / Sushi V3 / Uniswap V2 / Sushi V2 pool
+ *     against the chain's hubs, x2, in USD (hubs priced by the Aave oracle, so candidates without an
+ *     Aave reserve work too). PASS needs one pool >= MIN_DEPTH_USD (default 25,000).
  *     The engine also drops pools under MIN_POOL_DEPTH_USD at runtime.
  * 30-day volume isn't measured here (that needs a log scan per pool); the dry run's "would
  * execute" before/after comparison is the volume check.
@@ -50,11 +51,13 @@ interface PoolDepth {
   usd: number;
 }
 
-async function depthFor(c: PublicClient, chain: Chain, cand: Candidate, price: number): Promise<PoolDepth[]> {
+async function depthFor(c: PublicClient, chain: Chain, cand: Candidate, oracle: Address | undefined): Promise<PoolDepth[]> {
   const p = getProtocols(chain);
   const hubs = (TOKENS[chain] as readonly TokenInfo[]).filter((t) => t.hub);
   const out: PoolDepth[] = [];
   for (const hub of hubs) {
+    const hubPrice = oracle ? Number(await c.readContract({ address: oracle, abi: ORACLE, functionName: 'getAssetPrice', args: [hub.address] }).catch(() => 0n)) / 1e8 : 0;
+    if (!(hubPrice > 0)) continue;
     const lookups: { venue: string; get: () => Promise<Address> }[] = [];
     for (const [name, v] of [['uniV3', p.uniswapV3], ['sushiV3', p.sushiV3]] as const) {
       if (!v) continue;
@@ -68,9 +71,9 @@ async function depthFor(c: PublicClient, chain: Chain, cand: Candidate, price: n
     for (const l of lookups) {
       const pool = await l.get().catch(() => ZERO as Address);
       if (pool === ZERO) continue;
-      const bal = await c.readContract({ address: cand.address, abi: ERC20, functionName: 'balanceOf', args: [pool] }).catch(() => 0n);
-      // Two-sided depth ~ 2x the candidate side.
-      out.push({ venue: l.venue, pool, hub: hub.symbol, usd: (2 * Number(bal) * price) / 10 ** cand.decimals });
+      const bal = await c.readContract({ address: hub.address, abi: ERC20, functionName: 'balanceOf', args: [pool] }).catch(() => 0n);
+      // Two-sided depth ~ 2x the hub side.
+      out.push({ venue: l.venue, pool, hub: hub.symbol, usd: (2 * Number(bal) * hubPrice) / 10 ** hub.decimals });
     }
   }
   return out.sort((a, b) => b.usd - a.usd);
@@ -121,8 +124,8 @@ async function checkChain(chain: Chain): Promise<{ pass: Candidate[]; lines: str
     const isProxy = !!impl && BigInt(impl) !== 0n;
     if (isProxy && !cand.quirks.includes('upgradeable')) notes.push("proxy: add the 'upgradeable' quirk");
     const price = oracle ? Number(await c.readContract({ address: oracle, abi: ORACLE, functionName: 'getAssetPrice', args: [cand.address] }).catch(() => 0n)) / 1e8 : 0;
-    if (!(price > 0)) problems.push('no Aave oracle price');
-    const pools = price > 0 ? await depthFor(c, chain, cand, price) : [];
+    if (!(price > 0)) notes.push('no Aave oracle price: the engine will price it from its deepest pool');
+    const pools = await depthFor(c, chain, cand, oracle);
     const best = pools[0];
     if (!best || best.usd < MIN_DEPTH_USD) problems.push(`thin: best pool $${Math.round(best?.usd ?? 0).toLocaleString('en-US')}`);
     if (best) {
@@ -130,7 +133,7 @@ async function checkChain(chain: Chain): Promise<{ pass: Candidate[]; lines: str
       if (t !== true) problems.push(t);
     }
     const top = pools.slice(0, 3).map((p) => `${p.venue} vs ${p.hub} $${Math.round(p.usd).toLocaleString('en-US')}`).join('; ');
-    lines.push(`  ${problems.length ? 'FAIL' : 'PASS'}  ${cand.symbol.padEnd(7)} $${price.toFixed(4)}  ${top || 'no pools'}${problems.length ? `  — ${problems.join('; ')}` : ''}${notes.length ? `  (${notes.join('; ')})` : ''}`);
+    lines.push(`  ${problems.length ? 'FAIL' : 'PASS'}  ${cand.symbol.padEnd(7)} ${price > 0 ? `$${price.toFixed(4)}` : 'no oracle'}  ${top || 'no pools'}${problems.length ? `  — ${problems.join('; ')}` : ''}${notes.length ? `  (${notes.join('; ')})` : ''}`);
     if (!problems.length) pass.push(cand);
   }
   return { pass, lines };
