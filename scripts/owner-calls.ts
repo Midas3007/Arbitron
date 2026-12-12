@@ -35,10 +35,17 @@ function main() {
   const executor = process.env[`${chain.toUpperCase()}_EXECUTOR_ADDRESS`] ?? '<EXECUTOR_ADDRESS>';
   const p = getProtocols(chain);
   if (what === 'venues') {
-    for (const [name, key, kind, fee, hash] of [
+    const ZERO_HASH = `0x${'0'.repeat(64)}` as const;
+    const list: (readonly [string, `0x${string}`, number, number, `0x${string}`])[] = [
       ['SushiSwap V2', p.sushiV2!.factory, VENUE_KIND.UNIV2, p.sushiV2!.feeBps, p.sushiV2!.pairInitCodeHash],
       ['SushiSwap V3', p.sushiV3!.poolDeployer, VENUE_KIND.UNIV3, 0, p.sushiV3!.poolInitCodeHash],
-    ] as const) {
+    ];
+    if (p.ramsesV3) list.push(['Ramses V3', p.ramsesV3.poolDeployer, VENUE_KIND.UNIV3, 0, p.ramsesV3.poolInitCodeHash]);
+    // Kinds 11 and 12 exist only in the 12 Dec executor: a fresh deploy seeds them from the allowlist
+    // JSON, so these two calls are only needed if that deploy didn't.
+    if (p.camelotV2) list.push(['Camelot V2 (new executor only)', p.camelotV2.factory, VENUE_KIND.CAMELOT_V2, 0, ZERO_HASH]);
+    if (p.camelotV3) list.push(['Camelot V3 / Algebra (new executor only)', p.camelotV3.factory, VENUE_KIND.ALGEBRA, 0, ZERO_HASH]);
+    for (const [name, key, kind, fee, hash] of list) {
       const data = encodeFunctionData({ abi: ABI, functionName: 'setVenue', args: [key, kind, fee, hash] });
       print(chain, executor, `setVenue: ${name}`, data, 'setVenue(address,uint8,uint16,bytes32)', [key, String(kind), String(fee), hash]);
     }

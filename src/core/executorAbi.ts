@@ -67,6 +67,29 @@ export const UNIFIED_EXECUTOR_ABI = [
   },
   {
     "type": "function",
+    "name": "algebraSwapCallback",
+    "inputs": [
+      {
+        "name": "amount0Delta",
+        "type": "int256",
+        "internalType": "int256"
+      },
+      {
+        "name": "amount1Delta",
+        "type": "int256",
+        "internalType": "int256"
+      },
+      {
+        "name": "",
+        "type": "bytes",
+        "internalType": "bytes"
+      }
+    ],
+    "outputs": [],
+    "stateMutability": "nonpayable"
+  },
+  {
+    "type": "function",
     "name": "balancerV2Vault",
     "inputs": [],
     "outputs": [

@@ -30,6 +30,9 @@ export const TOPIC = {
   PCS_SWAP: sig('Swap(address,address,int256,int256,uint160,uint128,int24,uint128,uint128)'),
   V4_SWAP: sig('Swap(bytes32,address,int128,int128,uint160,uint128,int24,uint24)'),
   V4_MODIFY: sig('ModifyLiquidity(bytes32,address,int24,int24,int256,bytes32)'),
+  /** Algebra directional-fee pools (Camelot V3) and single-fee Algebra v1.9. */
+  ALGEBRA_FEE2: sig('Fee(uint16,uint16)'),
+  ALGEBRA_FEE1: sig('Fee(uint16)'),
 } as const;
 
 const word = (data: Hex, i: number): bigint => BigInt(`0x${data.slice(2 + 64 * i, 2 + 64 * (i + 1)) || '0'}`);
@@ -254,8 +257,10 @@ export class ChainWatcher {
     let needsRefetch = false;
     switch (p.meta.kind) {
       case 'uniV2':
+      case 'camelotV2':
       case 'aeroV2': {
-        const want = p.meta.kind === 'uniV2' ? TOPIC.UNIV2_SYNC : TOPIC.AERO_SYNC;
+        const want = p.meta.kind === 'aeroV2' ? TOPIC.AERO_SYNC : TOPIC.UNIV2_SYNC;
+        if (p.meta.kind === 'camelotV2' && t0 !== want.toLowerCase()) return this.refetch([p.meta.id]); // fee change etc.
         if (t0 !== want.toLowerCase()) return; // Swap/Mint/Burn are followed by Sync in the same tx
         if (s?.type !== 'v2') return this.refetch([p.meta.id]);
         next = { ...s, reserve0: word(l.data, 0), reserve1: word(l.data, 1) };
@@ -269,6 +274,17 @@ export class ChainWatcher {
           next = this.withSwap(s, word(l.data, 2), word(l.data, 3), word(l.data, 4));
           needsRefetch = this.nearWindowEdge(next as ClState);
         } else needsRefetch = true; // Mint / Burn / anything else: re-read ticks
+        break;
+      }
+      case 'algebra': {
+        if (t0 === TOPIC.V3_SWAP.toLowerCase() && s?.type === 'cl') {
+          next = this.withSwap(s, word(l.data, 2), word(l.data, 3), word(l.data, 4));
+          needsRefetch = this.nearWindowEdge(next as ClState);
+        } else if ((t0 === TOPIC.ALGEBRA_FEE2.toLowerCase() || t0 === TOPIC.ALGEBRA_FEE1.toLowerCase()) && s?.type === 'cl') {
+          const f0 = word(l.data, 0);
+          const f1 = t0 === TOPIC.ALGEBRA_FEE2.toLowerCase() ? word(l.data, 1) : f0;
+          next = { ...s, fee: f0, fee0to1: f0, fee1to0: f1 };
+        } else needsRefetch = true;
         break;
       }
       case 'uniV4': {

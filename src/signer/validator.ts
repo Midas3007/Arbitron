@@ -216,6 +216,8 @@ export function validateTx(
       case VENUE.UNIV3:
       case VENUE.PANCAKE_V3:
       case VENUE.SLIPSTREAM:
+      case VENUE.ALGEBRA:
+      case VENUE.CAMELOT_V2:
         if (policy.venues.get(lc(h.venueKey)) !== h.venue) reject(`hop ${i}: venue key ${h.venueKey} not allowlisted for kind ${h.venue}`);
         break;
       case VENUE.CURVE:

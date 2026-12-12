@@ -20,7 +20,7 @@ library FlashSource {
     uint8 internal constant MORPHO = 5; // Morpho Blue flashLoan (0 fee)
 }
 
-/// @notice Hop venue types. Values 1-5 double as the `kind` of an allowlisted factory/deployer.
+/// @notice Hop venue types. Values 1-5, 11 and 12 double as the `kind` of an allowlisted factory/deployer.
 library Venue {
     uint8 internal constant UNIV2 = 1; // CREATE2-authenticated V2 pair (fee from venue config)
     uint8 internal constant AERODROME_V2 = 2; // Solidly pool, authenticated by factory.getPool()
@@ -32,6 +32,8 @@ library Venue {
     uint8 internal constant BALANCER_V2 = 8; // Vault.swap (GIVEN_IN)
     uint8 internal constant ERC4626_DEPOSIT = 9; // asset -> shares
     uint8 internal constant ERC4626_REDEEM = 10; // shares -> asset
+    uint8 internal constant ALGEBRA = 11; // Algebra CL pool (Camelot V3), authenticated by factory.poolByPair(), algebraSwapCallback
+    uint8 internal constant CAMELOT_V2 = 12; // Camelot V2 pair, authenticated by factory.getPair(), priced by pair.getAmountOut()
 }
 
 /// @notice One swap leg. Legs are chained exact-in: the output of hop i is the input of hop i+1.
@@ -52,7 +54,7 @@ struct Hop {
     ///   CURVE              : abi.encode(int128 i, int128 j, bool uint256Indices)
     ///   BALANCER_V2        : abi.encode(bytes32 poolId)
     ///   UNIV4              : abi.encode(PoolKey key, bytes hookData)
-    ///   UNIV2 / ERC4626_*  : empty
+    ///   UNIV2 / ERC4626_* / ALGEBRA / CAMELOT_V2 : empty
     bytes data;
 }
 

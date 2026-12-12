@@ -16,6 +16,8 @@ import {
     IUniswapV2Pair,
     IAerodromePool,
     IAerodromeFactory,
+    IAlgebraFactory,
+    ICamelotFactory,
     IV3Pool,
     ISlipstreamFactory,
     ICurvePool,
@@ -385,6 +387,11 @@ contract UnifiedExecutor is Ownable2Step, IUnlockCallback {
         _v3Callback(amount0Delta, amount1Delta);
     }
 
+    /// @notice Algebra (Camelot V3) pools pay through this callback.
+    function algebraSwapCallback(int256 amount0Delta, int256 amount1Delta, bytes calldata) external {
+        _v3Callback(amount0Delta, amount1Delta);
+    }
+
     function _v3Callback(int256 amount0Delta, int256 amount1Delta) internal {
         if (_status != 1 || msg.sender != _swapPool) revert UnauthorizedCallback();
         uint256 owed = amount0Delta > 0 ? uint256(amount0Delta) : uint256(amount1Delta);
@@ -446,8 +453,8 @@ contract UnifiedExecutor is Ownable2Step, IUnlockCallback {
         uint256 out;
         uint8 v = hop.venue;
         if (v == Venue.UNIV2) out = _swapV2(hop, h.amount);
-        else if (v == Venue.AERODROME_V2) out = _swapAerodrome(hop, h.amount);
-        else if (v == Venue.UNIV3 || v == Venue.PANCAKE_V3 || v == Venue.SLIPSTREAM) out = _swapV3Like(hop, h.amount);
+        else if (v == Venue.AERODROME_V2 || v == Venue.CAMELOT_V2) out = _swapAerodrome(hop, h.amount);
+        else if (v == Venue.UNIV3 || v == Venue.PANCAKE_V3 || v == Venue.SLIPSTREAM || v == Venue.ALGEBRA) out = _swapV3Like(hop, h.amount);
         else if (v == Venue.CURVE) out = _swapCurve(hop, h.amount);
         else if (v == Venue.BALANCER_V2) out = _swapBalancerV2(hop, h.amount);
         else if (v == Venue.ERC4626_DEPOSIT) out = _erc4626Deposit(hop, h.amount);
@@ -476,10 +483,13 @@ contract UnifiedExecutor is Ownable2Step, IUnlockCallback {
         IUniswapV2Pair(pair).swap(zeroForOne ? 0 : out, zeroForOne ? out : 0, address(this), "");
     }
 
+    /// @dev Aerodrome V2 and Camelot V2: both authenticated by their factory's lookup and priced by
+    ///      the pair's own getAmountOut(amountIn, tokenIn) (Camelot fees are per pair and direction).
     function _swapAerodrome(Hop memory hop, uint256 amountIn) internal returns (uint256 out) {
-        _requireVenue(hop.venueKey, Venue.AERODROME_V2);
-        bool stable = abi.decode(hop.data, (bool));
-        address pool = IAerodromeFactory(hop.venueKey).getPool(hop.tokenIn, hop.tokenOut, stable);
+        _requireVenue(hop.venueKey, hop.venue);
+        address pool = hop.venue == Venue.CAMELOT_V2
+            ? ICamelotFactory(hop.venueKey).getPair(hop.tokenIn, hop.tokenOut)
+            : IAerodromeFactory(hop.venueKey).getPool(hop.tokenIn, hop.tokenOut, abi.decode(hop.data, (bool)));
         if (pool == address(0) || pool != hop.pool) revert PoolMismatch(pool, hop.pool);
 
         out = IAerodromePool(pool).getAmountOut(amountIn, hop.tokenIn);
@@ -496,6 +506,8 @@ contract UnifiedExecutor is Ownable2Step, IUnlockCallback {
         if (hop.venue == Venue.SLIPSTREAM) {
             int24 tickSpacing = abi.decode(hop.data, (int24));
             pool = ISlipstreamFactory(hop.venueKey).getPool(t0, t1, tickSpacing);
+        } else if (hop.venue == Venue.ALGEBRA) {
+            pool = IAlgebraFactory(hop.venueKey).poolByPair(t0, t1);
         } else {
             uint24 fee = abi.decode(hop.data, (uint24));
             pool = _create2(hop.venueKey, keccak256(abi.encode(t0, t1, fee)), cfg.initCodeHash);
@@ -830,7 +842,9 @@ contract UnifiedExecutor is Ownable2Step, IUnlockCallback {
 
     /// @param kind Venue.UNIV2..Venue.SLIPSTREAM, or 0 to remove.
     function setVenue(address key, uint8 kind, uint16 feeBps, bytes32 initCodeHash) external onlyOwner {
-        if (kind > Venue.SLIPSTREAM || feeBps >= 10_000) revert UnknownVenue(kind);
+        if ((kind > Venue.SLIPSTREAM && kind < Venue.ALGEBRA) || kind > Venue.CAMELOT_V2 || feeBps >= 10_000) {
+            revert UnknownVenue(kind);
+        }
         _venues[key] = VenueConfig(kind, feeBps, initCodeHash);
         emit VenueSet(key, kind, feeBps, initCodeHash);
     }

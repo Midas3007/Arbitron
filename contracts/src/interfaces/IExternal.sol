@@ -90,6 +90,15 @@ interface IMorpho {
 
 // ------------------------------- AMMs -------------------------------
 
+/// @dev Algebra (Camelot V3) factory and Camelot V2 factory: pool lookup by sorted pair.
+interface IAlgebraFactory {
+    function poolByPair(address tokenA, address tokenB) external view returns (address);
+}
+
+interface ICamelotFactory {
+    function getPair(address tokenA, address tokenB) external view returns (address);
+}
+
 interface IUniswapV2Pair {
     function getReserves() external view returns (uint112 reserve0, uint112 reserve1, uint32 ts);
     function swap(uint256 amount0Out, uint256 amount1Out, address to, bytes calldata data) external;

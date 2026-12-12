@@ -26,7 +26,7 @@ describe('executor gate', () => {
   it('drops Sushi until setVenue, and tokens the executor refuses', async () => {
     const arb = tokens.find((t) => t.symbol === 'ARB')!;
     const g = await applyExecutorGate(client({ deny: [arb.address.toLowerCase()] }), EXEC, tokens, p);
-    expect(g.droppedVenues).toEqual(['sushiV2', 'sushiV3']);
+    expect(g.droppedVenues).toEqual(['sushiV2', 'sushiV3', 'ramsesV3', 'camelotV2', 'camelotV3']);
     expect(g.protocols.sushiV3).toBeUndefined();
     expect(g.protocols.uniswapV3).toBeDefined();
     expect(g.droppedTokens).toEqual(['ARB']);

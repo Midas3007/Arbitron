@@ -11,7 +11,7 @@ import { PROTOCOLS } from './registry/venues.js';
 import type { ChainKey, ChainProtocols, TokenInfo } from './types.js';
 
 /** Must match `Venue` in contracts/src/libraries/ExecutorTypes.sol. */
-export const VENUE_KIND = { UNIV2: 1, AERODROME_V2: 2, UNIV3: 3, PANCAKE_V3: 4, SLIPSTREAM: 5 } as const;
+export const VENUE_KIND = { UNIV2: 1, AERODROME_V2: 2, UNIV3: 3, PANCAKE_V3: 4, SLIPSTREAM: 5, ALGEBRA: 11, CAMELOT_V2: 12 } as const;
 
 const ZERO_HASH: Hex = `0x${'0'.repeat(64)}`;
 
@@ -46,6 +46,12 @@ export function buildAllowlist(chain: ChainKey) {
   if (p.sushiV3) {
     venues.push({ feeBps: 0, initCodeHash: p.sushiV3.poolInitCodeHash, key: p.sushiV3.poolDeployer, kind: VENUE_KIND.UNIV3 });
   }
+  if (p.ramsesV3) {
+    venues.push({ feeBps: 0, initCodeHash: p.ramsesV3.poolInitCodeHash, key: p.ramsesV3.poolDeployer, kind: VENUE_KIND.UNIV3 });
+  }
+  // Camelot: authenticated by the factory's lookup on chain (no init hash).
+  if (p.camelotV2) venues.push({ feeBps: 0, initCodeHash: ZERO_HASH, key: p.camelotV2.factory, kind: VENUE_KIND.CAMELOT_V2 });
+  if (p.camelotV3) venues.push({ feeBps: 0, initCodeHash: ZERO_HASH, key: p.camelotV3.factory, kind: VENUE_KIND.ALGEBRA });
   if (p.pancakeV3) {
     // Pancake pools are CREATE2-deployed by the PoolDeployer, so that is the venue key.
     venues.push({ feeBps: 0, initCodeHash: p.pancakeV3.poolInitCodeHash, key: p.pancakeV3.poolDeployer, kind: VENUE_KIND.PANCAKE_V3 });

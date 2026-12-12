@@ -18,7 +18,7 @@ const GATE_ABI = parseAbi([
 ]);
 
 /** Optional venues the gate may drop (the original venues are deployed with the executor). */
-const GATED_VENUES = ['sushiV2', 'sushiV3'] as const;
+const GATED_VENUES = ['sushiV2', 'sushiV3', 'ramsesV3', 'camelotV2', 'camelotV3'] as const;
 
 export interface GateResult {
   tokens: readonly TokenInfo[];
@@ -35,7 +35,7 @@ export async function applyExecutorGate(client: PublicClient, executor: Address 
   const venueKeys = GATED_VENUES.flatMap((v) => {
     const d = protocols[v];
     if (!d) return [];
-    return [{ name: v, key: 'poolDeployer' in d ? d.poolDeployer : d.factory }];
+    return [{ name: v, key: 'poolDeployer' in d ? (d as { poolDeployer: Address }).poolDeployer : d.factory }];
   });
   let res: { status: string; result?: unknown }[];
   try {

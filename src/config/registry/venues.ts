@@ -57,6 +57,29 @@ const MORPHO = {
   arbitrum: { address: addr('0x6c247b1F6182318877311737BaC0844bAa518F5e'), adaptiveCurveIrm: addr('0x66F30587FB8D4206918deb78ecA7d5eBbafD06DA'), deployBlock: 296_446_593 },
 } as const;
 
+/**
+ * Camelot (Arbitrum). Source: docs.camelot.exchange, Contracts > Arbitrum > One (Mainnet), read 12 Dec
+ * 2026. The executor authenticates both through the factory's own lookup, so no init hash is used.
+ */
+const CAMELOT = {
+  v2: { factory: addr('0x6EcCab422D763aC031210895C81787E87B43A652'), router: addr('0xc873fEcbd354f5A56E00E710B90EF4201db2448d'), pairInitCodeHash: '0xa856464ae65f7619087bc369daaf7e387dae1e5af69cfa7935850ebf754b04c1' as const },
+  v3: { factory: addr('0x1a3c9B1d2F0529D97f2afC5136Cc23e58f1FD35B'), quoter: addr('0x0Fc73040b26E9bC8514fA028D998E73A254Fa76E'), swapRouter: addr('0x1F721E2E82F6676FCE4eA07A5958cF098D339e18') },
+};
+
+/**
+ * Ramses V3 (Arbitrum). Source: ramses.xyz/docs contract addresses (Arbitrum, V3 AMM) and
+ * RamsesExchange/ramses-v3-contracts RamsesV3PoolDeployer.sol (salt) and RamsesV3Factory.sol (tick
+ * spacings 1/5/10/50/100/200), read 12 Dec 2026.
+ */
+const RAMSES_V3 = {
+  factory: addr('0xd0019e86edB35E1fedaaB03aED5c3c60f115d28b'),
+  swapRouter: addr('0x4730e03EB4a58A5e20244062D5f9A99bCf5770a6'),
+  quoterV2: addr('0x00d4FeA3Dd90C4480992f9c7Ea13b8a6A8F7E124'),
+  poolDeployer: addr('0xb722efaAbe807FAeA16068f595EaA9aa1a62CECD'),
+  poolInitCodeHash: '0x892f127ed4b26ca352056c8fb54585a3268f76f97fdd84d5836ef4bda8d8c685' as const,
+  feeTiers: { 1: 1, 5: 5, 10: 10, 50: 50, 100: 100, 200: 200 } as const,
+};
+
 const AAVE_V3_LEGACY = {
   // Arbitrum / OP / Polygon / Avalanche share these addresses.
   pool: addr('0x794a61358D6845594F94dc1DB02A252b5b4814aD'),
@@ -169,6 +192,9 @@ export const PROTOCOLS = {
       pairInitCodeHash: SUSHI_V2_INIT_HASH,
       feeBps: 30,
     },
+    ramsesV3: RAMSES_V3,
+    camelotV2: CAMELOT.v2,
+    camelotV3: CAMELOT.v3,
     sushiV3: {
       factory: addr('0x1af415a1EbA07a4986a52B6f2e7dE7003D82231e'),
       swapRouter: NO_ROUTER,

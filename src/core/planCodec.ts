@@ -31,6 +31,8 @@ export const VENUE = {
   BALANCER_V2: 8,
   ERC4626_DEPOSIT: 9,
   ERC4626_REDEEM: 10,
+  ALGEBRA: 11,
+  CAMELOT_V2: 12,
 } as const;
 
 export type StrategyId = (typeof STRATEGY)[keyof typeof STRATEGY];

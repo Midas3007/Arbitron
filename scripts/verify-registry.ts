@@ -195,6 +195,44 @@ async function verifyChain(chain: ChainKey) {
   if (p.sushiV2) await verifyV2Like(c, chain, 'sushiV2', p.sushiV2);
   if (p.uniswapV3) await verifyV3Like(c, chain, 'uniswapV3', p.uniswapV3, 'factory');
   if (p.sushiV3) await verifyV3Like(c, chain, 'sushiV3', p.sushiV3, 'factory');
+  if (p.ramsesV3) {
+    const v = p.ramsesV3;
+    await check(chain, 'ramsesV3.CREATE2 pool derivation (salt = token0, token1, int24 tickSpacing)', async () => {
+      const [t0, t1] = sortTokens(...probePair(chain));
+      for (const ts of Object.keys(v.feeTiers).map(Number)) {
+        const onchain = await c.readContract({ address: v.factory, abi: parseAbi(['function getPool(address,address,int24) view returns (address)']), functionName: 'getPool', args: [t0, t1, ts] });
+        if (onchain === '0x0000000000000000000000000000000000000000') continue;
+        const salt = keccak256(encodeAbiParameters([{ type: 'address' }, { type: 'address' }, { type: 'int24' }], [t0, t1, ts]));
+        const derived = getContractAddress({ opcode: 'CREATE2', from: v.poolDeployer, salt, bytecodeHash: v.poolInitCodeHash });
+        return eq(derived, onchain) ? true : `ts ${ts}: derived ${derived} != factory ${onchain}`;
+      }
+      return 'no probe pool found to test against';
+    });
+  }
+  if (p.camelotV2) {
+    const v = p.camelotV2;
+    await check(chain, 'camelotV2.router -> factory', async () => {
+      const got = await c.readContract({ address: v.router, abi: ABI.factoryGetter, functionName: 'factory' });
+      return eq(got, v.factory) ? true : `router.factory()=${got}`;
+    });
+    await check(chain, 'camelotV2.getPair(probe) exists', async () => {
+      const [t0, t1] = sortTokens(...probePair(chain));
+      const got = await c.readContract({ address: v.factory, abi: ABI.v2Factory, functionName: 'getPair', args: [t0, t1] });
+      return got !== '0x0000000000000000000000000000000000000000' ? true : 'no probe pair';
+    });
+  }
+  if (p.camelotV3) {
+    const v = p.camelotV3;
+    await check(chain, 'camelotV3.poolByPair(probe) exists and has globalState()', async () => {
+      const [t0, t1] = sortTokens(...probePair(chain));
+      const pool = await c.readContract({ address: v.factory, abi: parseAbi(['function poolByPair(address,address) view returns (address)']), functionName: 'poolByPair', args: [t0, t1] });
+      if (pool === '0x0000000000000000000000000000000000000000') return 'no probe pool';
+      const g = await c.readContract({ address: pool, abi: parseAbi(['function globalState() view returns (uint160, int24, uint16, uint16)']), functionName: 'globalState' });
+      // Directional-fee Algebra: words 2 and 3 are fees (pips). A single-fee pool would show a
+      // timepoint index in word 3, usually far above any fee: the engine would then misprice 1->0.
+      return g[2] <= 50_000 && g[3] <= 50_000 ? true : `globalState fees look wrong: ${g[2]}, ${g[3]} (single-fee Algebra?)`;
+    });
+  }
   if (p.pancakeV3) await verifyV3Like(c, chain, 'pancakeV3', p.pancakeV3, 'deployer');
 
   // Uniswap V4

@@ -38,6 +38,22 @@ export const AERO_FACTORY_ABI = parseAbi([
 ]);
 export const AERO_POOL_ABI = parseAbi(['function metadata() view returns (uint256 dec0, uint256 dec1, uint256 r0, uint256 r1, bool st, address t0, address t1)']);
 export const SLIP_FACTORY_ABI = parseAbi(['function getPool(address,address,int24) view returns (address)']);
+/** Camelot V2 pairs: getReserves also returns the per-direction fees (of 100_000). */
+export const CAMELOT_PAIR_ABI = parseAbi([
+  'function getReserves() view returns (uint112 r0, uint112 r1, uint16 fee0, uint16 fee1)',
+  'function stableSwap() view returns (bool)',
+]);
+export const CAMELOT_FACTORY_ABI = parseAbi(['function getPair(address,address) view returns (address)']);
+/** Algebra (Camelot V3): globalState's first four words; tickTable is over raw ticks. */
+export const ALGEBRA_ABI = parseAbi([
+  'function globalState() view returns (uint160 price, int24 tick, uint16 feeZto, uint16 feeOtz)',
+  'function liquidity() view returns (uint128)',
+  'function tickTable(int16) view returns (uint256)',
+  'function ticks(int24) view returns (uint128 liquidityTotal, int128 liquidityDelta)',
+]);
+export const ALGEBRA_FACTORY_ABI = parseAbi(['function poolByPair(address,address) view returns (address)']);
+/** Algebra pools are modelled on raw ticks (spacing 1): load this many more bitmap words each side. */
+export const ALGEBRA_WINDOW_FACTOR = 4;
 export const STATE_VIEW_ABI = parseAbi([
   'function getSlot0(bytes32) view returns (uint160 sqrtPriceX96, int24 tick, uint24 protocolFee, uint24 lpFee)',
   'function getLiquidity(bytes32) view returns (uint128)',
@@ -144,7 +160,7 @@ export async function discoverPools(r: Reader, p: ChainProtocols, tokens: readon
         const pair = getContractAddress({ opcode: 'CREATE2', from: v.factory, salt: keccak256(encodePacked(['address', 'address'], [t0, t1])), bytecodeHash: v.pairInitCodeHash });
         push({ kind: 'uniV2', address: pair, token0: t0, token1: t1, venueKey: v.factory, hopData: hopData.none, feeTier: v.feeBps }, { address: pair, abi: V2_ABI, functionName: 'getReserves' });
       }
-      for (const [kind, v] of [['uniV3', p.uniswapV3], ['uniV3', p.sushiV3], ['pancakeV3', p.pancakeV3]] as const) {
+      for (const [kind, v] of [['uniV3', p.uniswapV3], ['uniV3', p.sushiV3], ['uniV3', p.ramsesV3], ['pancakeV3', p.pancakeV3]] as const) {
         if (!v) continue;
         for (const [feeStr, ts] of Object.entries(v.feeTiers)) {
           const fee = Number(feeStr);
@@ -188,6 +204,14 @@ export async function discoverPools(r: Reader, p: ChainProtocols, tokens: readon
           });
         }
       }
+      if (p.camelotV2) {
+        const f = p.camelotV2.factory;
+        factoryCalls.push({ call: { address: f, abi: CAMELOT_FACTORY_ABI, functionName: 'getPair', args: [t0, t1] }, build: (pool) => ({ kind: 'camelotV2', address: pool, token0: t0, token1: t1, venueKey: f, hopData: hopData.none, feeTier: 0 }) });
+      }
+      if (p.camelotV3) {
+        const f = p.camelotV3.factory;
+        factoryCalls.push({ call: { address: f, abi: ALGEBRA_FACTORY_ABI, functionName: 'poolByPair', args: [t0, t1] }, build: (pool) => ({ kind: 'algebra', address: pool, token0: t0, token1: t1, venueKey: f, hopData: hopData.none, feeTier: 0, tickSpacing: 1 }) });
+      }
       for (const f of p.slipstream?.factories ?? []) {
         for (const ts of p.slipstream!.tickSpacings) {
           factoryCalls.push({ call: { address: f, abi: SLIP_FACTORY_ABI, functionName: 'getPool', args: [t0, t1, ts] }, build: (pool) => ({ kind: 'slipstream', address: pool, token0: t0, token1: t1, venueKey: f, hopData: hopData.tickSpacing(ts), feeTier: 0, tickSpacing: ts }) });
@@ -200,7 +224,7 @@ export async function discoverPools(r: Reader, p: ChainProtocols, tokens: readon
     if (!x.ok || x.v === zeroAddress) return;
     const pool = x.v as Address;
     const meta = factoryCalls[k]!.build(pool);
-    push(meta, meta.kind === 'aeroV2' ? { address: pool, abi: V2_ABI, functionName: 'getReserves' } : { address: pool, abi: V3_ABI, functionName: 'liquidity' });
+    push(meta, meta.kind === 'aeroV2' || meta.kind === 'camelotV2' ? { address: pool, abi: V2_ABI, functionName: 'getReserves' } : { address: pool, abi: V3_ABI, functionName: 'liquidity' });
   });
 
   const probes = await multi(r, cands.map((c) => c.probe!));
@@ -237,6 +261,12 @@ export async function fetchStates(r: Reader, p: ChainProtocols, pools: readonly 
       // stable pools: metadata() gives the token decimals the curve needs along with the reserves
       calls.push(m.stable ? { address: m.address, abi: AERO_POOL_ABI, functionName: 'metadata' } : { address: m.address, abi: V2_ABI, functionName: 'getReserves' });
       calls.push({ address: m.venueKey, abi: AERO_FACTORY_ABI, functionName: 'getFee', args: [m.address, !!m.stable] });
+    } else if (m.kind === 'camelotV2') {
+      calls.push({ address: m.address, abi: CAMELOT_PAIR_ABI, functionName: 'getReserves' });
+      calls.push({ address: m.address, abi: CAMELOT_PAIR_ABI, functionName: 'stableSwap' });
+    } else if (m.kind === 'algebra') {
+      calls.push({ address: m.address, abi: ALGEBRA_ABI, functionName: 'globalState' });
+      calls.push({ address: m.address, abi: ALGEBRA_ABI, functionName: 'liquidity' });
     } else if (m.kind === 'uniV4') {
       calls.push({ address: sv!, abi: STATE_VIEW_ABI, functionName: 'getSlot0', args: [m.v4!.poolId] });
       calls.push({ address: sv!, abi: STATE_VIEW_ABI, functionName: 'getLiquidity', args: [m.v4!.poolId] });
@@ -248,13 +278,19 @@ export async function fetchStates(r: Reader, p: ChainProtocols, pools: readonly 
   }
   const h = await multi(r, calls, blockNumber);
 
-  interface ClHead { m: PoolMeta; sqrt: bigint; tick: number; liq: bigint; fee: number; protocolFee?: number; words: number[] }
+  interface ClHead { m: PoolMeta; sqrt: bigint; tick: number; liq: bigint; fee: number; fee1to0?: number; protocolFee?: number; words: number[] }
   const cl: ClHead[] = [];
   pools.forEach((m, k) => {
     const i = idx[k]!;
     const a = h[i]!;
     const b = h[i + 1];
     if (!a.ok) return out.set(m.id, null);
+    if (m.kind === 'camelotV2') {
+      // Stable (Solidly-curve) Camelot pairs aren't modelled: left out rather than mispriced.
+      if (!b?.ok || b.v === true) return out.set(m.id, null);
+      const [r0, r1, f0, f1] = a.v as [bigint, bigint, number, number];
+      return out.set(m.id, { type: 'v2', reserve0: r0, reserve1: r1, fee: BigInt(f0), fee1: BigInt(f1) });
+    }
     if (m.kind === 'uniV2' || m.kind === 'aeroV2') {
       let fee = BigInt(m.feeTier);
       if (m.kind === 'aeroV2') {
@@ -271,7 +307,11 @@ export async function fetchStates(r: Reader, p: ChainProtocols, pools: readonly 
     }
     if (!b?.ok) return out.set(m.id, null);
     let sqrt: bigint, tick: number, fee: number, protocolFee: number | undefined;
-    if (m.kind === 'uniV4') {
+    let fee1to0: number | undefined;
+    if (m.kind === 'algebra') {
+      const g = a.v as [bigint, number, number, number];
+      [sqrt, tick, fee, fee1to0] = g;
+    } else if (m.kind === 'uniV4') {
       const s0 = a.v as [bigint, number, number, number];
       [sqrt, tick, protocolFee, fee] = s0;
       if (fee & 0x800000) return out.set(m.id, null); // dynamic-fee pools need a hook; excluded
@@ -286,8 +326,9 @@ export async function fetchStates(r: Reader, p: ChainProtocols, pools: readonly 
     const ts = m.tickSpacing!;
     const w = compress(tick, ts) >> 8;
     const words: number[] = [];
-    for (let d = -windowWords; d <= windowWords; d++) words.push(w + d);
-    cl.push({ m, sqrt, tick, liq: b.v as bigint, fee, protocolFee, words });
+    const span = m.kind === 'algebra' ? windowWords * ALGEBRA_WINDOW_FACTOR : windowWords;
+    for (let d = -span; d <= span; d++) words.push(w + d);
+    cl.push({ m, sqrt, tick, liq: b.v as bigint, fee, fee1to0, protocolFee, words });
   });
 
   // ---- round 2: bitmap words
@@ -297,7 +338,9 @@ export async function fetchStates(r: Reader, p: ChainProtocols, pools: readonly 
       bmCalls.push(
         c.m.kind === 'uniV4'
           ? { address: sv!, abi: STATE_VIEW_ABI, functionName: 'getTickBitmap', args: [c.m.v4!.poolId, w] }
-          : { address: c.m.address, abi: V3_ABI, functionName: 'tickBitmap', args: [w] },
+          : c.m.kind === 'algebra'
+            ? { address: c.m.address, abi: ALGEBRA_ABI, functionName: 'tickTable', args: [w] }
+            : { address: c.m.address, abi: V3_ABI, functionName: 'tickBitmap', args: [w] },
       );
     }
   }
@@ -324,7 +367,7 @@ export async function fetchStates(r: Reader, p: ChainProtocols, pools: readonly 
         tickCalls.push(
           c.m.kind === 'uniV4'
             ? { address: sv!, abi: STATE_VIEW_ABI, functionName: 'getTickLiquidity', args: [c.m.v4!.poolId, tick] }
-            : { address: c.m.address, abi: V3_ABI, functionName: 'ticks', args: [tick] },
+            : { address: c.m.address, abi: c.m.kind === 'algebra' ? ALGEBRA_ABI : V3_ABI, functionName: 'ticks', args: [tick] },
         );
       }
     }
@@ -355,7 +398,7 @@ export async function fetchStates(r: Reader, p: ChainProtocols, pools: readonly 
       c.m.id,
       c.m.kind === 'uniV4'
         ? v4State({ ...common, protocolFee: c.protocolFee ?? 0, lpFee: c.fee })
-        : makeClState({ ...common, fee0to1: BigInt(c.fee), fee1to0: BigInt(c.fee) }),
+        : makeClState({ ...common, fee0to1: BigInt(c.fee), fee1to0: BigInt(c.fee1to0 ?? c.fee) }),
     );
   }
   return out;

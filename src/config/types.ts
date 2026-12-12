@@ -246,6 +246,17 @@ export interface ChainProtocols {
    */
   sushiV2?: UniswapV2Like;
   sushiV3?: UniswapV3Like;
+  /**
+   * Ramses V3 (Arbitrum): a Uniswap V3 fork keyed by tick spacing instead of fee. CREATE2 salt is
+   * keccak256(abi.encode(token0, token1, int24 tickSpacing)), which encodes exactly like a uint24
+   * fee, so it runs as uniV3 with feeTiers mapping tickSpacing -> tickSpacing. Fees are per pool
+   * and read on chain. Inert until the owner's setVenue.
+   */
+  ramsesV3?: UniswapV3Like;
+  /** Camelot V2 (Arbitrum): pairs found by factory.getPair; fees per pair and direction. Needs the 12 Dec executor. */
+  camelotV2?: { factory: Address; router: Address; pairInitCodeHash: Hex };
+  /** Camelot V3 (Arbitrum): Algebra pools found by factory.poolByPair; directional dynamic fees. Needs the 12 Dec executor. */
+  camelotV3?: { factory: Address; quoter: Address; swapRouter: Address };
   uniswapV4?: UniswapV4Deployment;
   pancakeV3?: UniswapV3Like;
   aerodromeV2?: AerodromeV2Deployment;
