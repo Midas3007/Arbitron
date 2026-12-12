@@ -212,7 +212,7 @@ contract UnifiedExecutorUnitTest is Test {
         _expectExec(0, p, abi.encodeWithSelector(UnifiedExecutor.TokenNotAllowed.selector, bad));
         p.flashToken = A;
 
-        p.flashSource = 5;
+        p.flashSource = 6; // first unused id (5 is MORPHO)
         _expectExec(0, p, abi.encodeWithSelector(UnifiedExecutor.BadFlashSource.selector));
     }
 
