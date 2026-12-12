@@ -143,6 +143,11 @@ const engineSchema = z.object({
   LIQ_LOGS_RPC_URL: z.url().optional(),
   /** Race meter (rival fills, missed gaps). Reads receipts of multi-pool txs on our pools. */
   RACE_METER: bool.default(true),
+  /**
+   * Arbitrum sequencer feed, measured only (TODO 15 Dec §6): how much earlier our pools' swaps
+   * appear there than in blocks. Read-only; unset = off. Suggested: wss://arb1-feed.arbitrum.io/feed
+   */
+  ARBITRUM_SEQUENCER_FEED_URL: z.string().url().optional(),
   /** Receipt reads per minute for the race meter (it never competes with trading beyond this). */
   RACE_MAX_RECEIPTS_PER_MIN: z.coerce.number().int().min(1).max(3_000).default(120),
   /** Rival fills at or above this gross USD get a missed-gap record. */

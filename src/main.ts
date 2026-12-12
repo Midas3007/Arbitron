@@ -19,6 +19,7 @@ import type { ChainKey, TokenInfo } from './config/types.js';
 import { broadcasterConfigFromEnv } from './core/broadcasterConfig.js';
 import { CircuitBreaker } from './core/circuitBreaker.js';
 import { applyExecutorGate } from './config/executorGate.js';
+import { SequencerFeedMeter } from './watcher/sequencerFeed.js';
 import { makeKillSwitch } from './core/killSwitch.js';
 import { NonceManager } from './core/nonceManager.js';
 import { makePublicClient } from './core/rpc.js';
@@ -262,6 +263,21 @@ async function startChain(key: ChainKey, env: EngineEnv, log: Logger, alerter: A
       stopExtra.push(() => swaps.stop());
     }
   }
+  // Sequencer feed, measured only (TODO 15 Dec §6): no effect on trading.
+  let seqFeed: SequencerFeedMeter | undefined;
+  if (key === 'arbitrum' && env.ARBITRUM_SEQUENCER_FEED_URL) {
+    const strip = (a: string) => a.toLowerCase().slice(2);
+    const m = new SequencerFeedMeter({
+      url: env.ARBITRUM_SEQUENCER_FEED_URL,
+      logger: clog.child({ part: 'seq-feed' }),
+      pools: () => new Set([...watcher.pools.values()].filter((p) => p.meta.kind !== 'uniV4').map((p) => strip(p.meta.address))),
+      tokens: new Set(tokens.map((t) => strip(t.address))),
+    });
+    seqFeed = m;
+    watcher.tap({ log: (pool, l) => m.onPoolLog(pool, l) });
+    m.start();
+    stopExtra.push(() => m.stop());
+  }
   // Aave liquidations (on unless STRATEGY_LIQUIDATION=false). Free flash sources only: borrowing
   // from Aave to liquidate on Aave is avoided on purpose.
   let liq: LiquidationWorker | undefined;
@@ -376,6 +392,7 @@ async function startChain(key: ChainKey, env: EngineEnv, log: Logger, alerter: A
         ...monitor.statusFields(),
         ...(race?.statusFields() ?? {}),
         ...(liq?.statusFields() ?? {}),
+        ...(seqFeed?.statusFields() ?? {}),
         watcher: watcher.stats,
         engine: engine.stats,
       },
@@ -406,6 +423,7 @@ async function startChain(key: ChainKey, env: EngineEnv, log: Logger, alerter: A
         `Data: block ${watcher.head?.number ?? '?'}, ${Number.isFinite(age) ? (age / 1000).toFixed(1) + ' s old' : 'no block yet'}, ${pools.filter((p) => watcher.isFresh(p)).length}/${pools.length} pools fresh`,
         `Gas wallet: ${walletEth === undefined ? 'unknown' : walletEth.toFixed(4) + ' ETH'}`,
         liqLine(liq),
+        ...(seqFeed ? [seqFeed.summaryLine()] : []),
         halt ? `Circuit breaker: HALTED (${halt})` : 'Circuit breaker: ok',
         breakerCounts(breaker),
       ].join('\n');
