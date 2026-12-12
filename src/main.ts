@@ -122,6 +122,7 @@ async function startChain(key: ChainKey, env: EngineEnv, log: Logger, alerter: A
   let broadcaster: TxBroadcaster | undefined;
   let revm: RevmSidecarSimulator | undefined;
   let breaker: CircuitBreaker | undefined;
+  let race: RaceMeter | undefined;
   if (!rt.executor || !rt.executionWallet) {
     mode = 'watch-only';
     submitter = new WatchOnlySubmitter(clog);
@@ -167,6 +168,8 @@ async function startChain(key: ChainKey, env: EngineEnv, log: Logger, alerter: A
       }
     }
     broadcaster = new TxBroadcaster({
+      // Bid policy (TODO §4): the race meter tells whether a route's pools are contested.
+      bidContext: (pools, grossUsd) => race?.bidContext(pools, grossUsd, env.TIP_CONTESTED_WINDOW_MIN * 60_000) ?? {},
       chain: cfg,
       client,
       simulator,
@@ -188,7 +191,6 @@ async function startChain(key: ChainKey, env: EngineEnv, log: Logger, alerter: A
   // Every try passes through the monitor: outcome counts, ledger, timing medians, daily totals.
   const ledgerDir = env.LEDGER_DIR ?? (env.CB_STATE_DIR ? `${env.CB_STATE_DIR}/ledger` : undefined);
   let walletEth: number | undefined;
-  let race: RaceMeter | undefined;
   const stopExtra: (() => void)[] = [];
   if (revm) {
     const r = revm;
@@ -204,7 +206,13 @@ async function startChain(key: ChainKey, env: EngineEnv, log: Logger, alerter: A
     logger: clog,
     headLagMs: () => watcher.headLagMs(),
     onDayEnd: (d) => {
-      alerter.send(`daily:${key}:${d.day}`, 'info', formatDaily(key, mode, d, { walletEth, race: race?.summary() }), { force: true });
+      alerter.send(`daily:${key}:${d.day}`, 'info', formatDaily(key, mode, d, {
+          walletEth,
+          race: race?.summary(),
+          potPct: env.RUNNING_COSTS_POT_PCT,
+          // Weekly race board on Sundays (UTC), with the week's last daily summary.
+          weekly: new Date(`${d.day}T00:00:00Z`).getUTCDay() === 0 ? race?.weeklySummary() : undefined,
+        }), { force: true });
       race?.rollover();
     },
   });

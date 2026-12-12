@@ -25,6 +25,7 @@ import type { Signer } from '../signer/client.js';
 import type { Logger } from '../utils/logger.js';
 import { sleep } from '../utils/mutex.js';
 import { bumpFees, computeBid, type Bid } from './bidding.js';
+import { applyBidPolicy, policyActive, type BidPolicy } from './bidPolicy.js';
 import type { CircuitBreaker, OutcomeKind } from './circuitBreaker.js';
 import { classifyLandedRevert } from './revertCause.js';
 import { UNIFIED_EXECUTOR_ABI } from './executorAbi.js';
@@ -55,6 +56,8 @@ export interface BroadcasterConfig {
   useMeasuredGas?: boolean;
   /** Tip cap when the plan carries no on-chain price check. Default: maxPriorityFeePerGas (no extra cap). */
   uncheckedMaxPriorityFeePerGas?: bigint;
+  /** Per-trade tip adjustments (TODO §4); every part off unless set. Priority-fee chains only. */
+  bidPolicy?: BidPolicy;
   /**
    * Band for the automatic pre-swap price checks, in price bps (±). 0 disables automatic checks.
    * Wider = fewer trades aborted by unrelated small swaps, but more full-cost reverts when beaten.
@@ -85,6 +88,8 @@ export interface BroadcasterDeps {
   /** Returns a reason to halt live trading (kill switch), or null. */
   killSwitch?: () => string | null;
   gasTracker?: GasTracker;
+  /** Race-meter view for the bid policy: is a route's pool contested, what do rivals pay there. */
+  bidContext?: (pools: readonly string[], grossUsd: number) => { contested?: boolean; rivalCostPct?: number };
   /** Injectable for tests. */
   send?: (rawTx: Hex) => Promise<Hex>;
   clock?: () => number;
@@ -309,14 +314,26 @@ export class TxBroadcaster {
     const gasBurnt = cfg.useMeasuredGas ? this.gasTracker.estimate(routeKey, sim.gasUsed) : sim.gasUsed;
 
     const profitWei = tokenToNativeWei(sim.profit, token.decimals, tokenUsd, nativeUsd);
+    let shareBps = cfg.maxProfitShareBps;
+    let maxTip = cfg.maxPriorityFeePerGas;
+    if (chain.ordering !== 'fcfs-timeboost' && cfg.bidPolicy && policyActive(cfg.bidPolicy)) {
+      const grossUsd = toUsd(sim.profit, token.decimals, tokenUsd);
+      const pools = draft.hops.map((h) => h.pool.toLowerCase()).filter((p) => p !== ZERO);
+      const ctx = this.d.bidContext?.(pools, grossUsd) ?? {};
+      const pol = applyBidPolicy({ shareBps, maxTipWei: maxTip }, cfg.bidPolicy, { now: t0, grossUsd, ...ctx });
+      if (pol.skip) return this.skip(req, pol.skip);
+      if (pol.notes.length) this.d.logger.debug({ id: req.id, policy: pol.notes }, 'bid policy');
+      shareBps = pol.shareBps;
+      maxTip = pol.maxTipWei;
+    }
     const bid = computeBid({
       ordering: chain.ordering,
       profitWei,
       gasUsed: sim.gasUsed,
       baseFee,
       l1FeeWei,
-      maxProfitShareBps: cfg.maxProfitShareBps,
-      maxPriorityFeePerGas: cfg.maxPriorityFeePerGas,
+      maxProfitShareBps: shareBps,
+      maxPriorityFeePerGas: maxTip,
       minPriorityFeePerGas: cfg.minPriorityFeePerGas,
       maxFeePerGas: cfg.maxFeePerGas,
       gasBufferBps: cfg.gasBufferBps,

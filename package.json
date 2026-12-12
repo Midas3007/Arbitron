@@ -23,7 +23,8 @@
     "verify:aero-stable": "tsx scripts/verify-aero-stable.ts",
     "probe:region": "tsx src/tools/regionProbe.ts",
     "check:candidates": "tsx scripts/check-candidates.ts",
-    "owner:calls": "tsx scripts/owner-calls.ts"
+    "owner:calls": "tsx scripts/owner-calls.ts",
+    "measure:lending": "tsx scripts/measure-lending.ts"
   },
   "repository": {
     "type": "git",

@@ -219,7 +219,9 @@ describe('daily summary', () => {
       dryByRoute: {},
       bestWinUsd: 12,
       byRoute: { 'triangular:3-3-3': { wins: 3, netUsd: 20 } },
-    }, { walletEth: 0.05 });
+    }, { walletEth: 0.05, potPct: 10, weekly: 'Race board, week from 2026-12-07' });
+    expect(text).toContain('Running-costs pot: $2.40');
+    expect(text).toContain('Race board, week from');
     expect(text).toContain('4 won of 10 sent. Net $24.00');
     expect(text).toContain('5 stopped cheaply at the price check');
     expect(text).toContain('gap-gone 60');

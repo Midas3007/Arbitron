@@ -213,6 +213,11 @@ export class RaceMeter {
   private window: number[] = [];
   /** Pool id -> last rival fill time (ms): a pair is "contested" if a rival filled it recently. */
   private readonly lastRivalFill = new Map<string, number>();
+  /** Recent rival fills per pool address (lowercase): for the bid policy (TODO §4). */
+  private readonly rivalByPool = new Map<string, { at: number; bucket: GapBucket; costPct: number }[]>();
+  /** Operators over the current ISO week (Monday 00:00 UTC), for the weekly race board. */
+  private week = '';
+  private weekOps = new Map<string, { fills: number; grossUsd: number; costUsd: number; ours: boolean }>();
   private readonly clock: () => number;
   /** True once a chain-wide swap stream is attached (see attachSwapStream). */
   private allSwaps = false;
@@ -486,6 +491,21 @@ export class RaceMeter {
     }
     if (c) op.lastContract = c;
     if (!f.ours) for (const p of f.tracked) this.lastRivalFill.set(p, this.clock());
+    if (!f.ours && f.grossUsd > 0) {
+      const rec = { at: this.clock(), bucket: bucketOf(f.grossUsd), costPct: (f.costUsd / f.grossUsd) * 100 };
+      for (const a of f.trackedAddrs) {
+        const list = this.rivalByPool.get(a) ?? [];
+        list.push(rec);
+        if (list.length > 50) list.shift();
+        this.rivalByPool.set(a, list);
+      }
+    }
+    this.rollWeek();
+    const w = this.weekOps.get(key) ?? { fills: 0, grossUsd: 0, costUsd: 0, ours: f.ours };
+    w.fills++;
+    w.grossUsd += f.grossUsd;
+    w.costUsd += f.costUsd;
+    this.weekOps.set(key, w);
 
     let reason: MissReason | undefined;
     let detail: string | undefined;
@@ -552,6 +572,53 @@ export class RaceMeter {
   isContested(poolId: string, withinMs = 60 * 60_000): boolean {
     const t = this.lastRivalFill.get(poolId);
     return t !== undefined && this.clock() - t <= withinMs;
+  }
+
+  /**
+   * Bid-policy view of a route's pools (addresses): contested = a rival filled one of them within
+   * `contestedMs`; rivalCostPct = median rival cost as % of gross on them at this gap size over
+   * `lookbackMs`, or undefined with fewer than `minFills` fills.
+   */
+  bidContext(pools: readonly string[], grossUsd: number, contestedMs = 60 * 60_000, lookbackMs = 7 * 86_400_000, minFills = 3): { contested: boolean; rivalCostPct?: number } {
+    const now = this.clock();
+    const bucket = bucketOf(grossUsd);
+    let contested = false;
+    const costs: number[] = [];
+    for (const p of pools) {
+      for (const r of this.rivalByPool.get(p.toLowerCase()) ?? []) {
+        if (now - r.at <= contestedMs) contested = true;
+        if (now - r.at <= lookbackMs && r.bucket === bucket) costs.push(r.costPct);
+      }
+    }
+    costs.sort((a, b) => a - b);
+    const rivalCostPct = costs.length >= minFills ? costs[Math.floor(costs.length / 2)] : undefined;
+    return { contested, rivalCostPct };
+  }
+
+  private rollWeek(): void {
+    const d = new Date(this.clock());
+    const monday = new Date(Date.UTC(d.getUTCFullYear(), d.getUTCMonth(), d.getUTCDate() - ((d.getUTCDay() + 6) % 7)));
+    const w = monday.toISOString().slice(0, 10);
+    if (w !== this.week) {
+      this.week = w;
+      this.weekOps = new Map();
+    }
+  }
+
+  /** Weekly race board (field notes §6): the top operators since Monday 00:00 UTC. */
+  weeklySummary(top = 5): string | undefined {
+    this.rollWeek();
+    const total = [...this.weekOps.values()].reduce((s, o) => s + o.fills, 0);
+    if (!total) return undefined;
+    const rows = [...this.weekOps.entries()]
+      .sort((a, b) => b[1].fills - a[1].fills)
+      .slice(0, top)
+      .map(([k, o], i) => {
+        const who = o.ours ? 'us' : k.slice(0, 6) + '…' + k.slice(-4);
+        const cost = o.grossUsd > 0 ? ((o.costUsd / o.grossUsd) * 100).toFixed(1) : '0';
+        return `${i + 1}. ${who}: ${o.fills} fills (${((o.fills / total) * 100).toFixed(1)}%), gross $${o.grossUsd.toFixed(2)}, paid ${cost}% in gas+tips`;
+      });
+    return [`Race board, week from ${this.week} (${total} fills on our pools):`, ...rows].join('\n');
   }
 
   rollover(): void {
