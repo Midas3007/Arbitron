@@ -48,6 +48,11 @@ export const TOKENS = {
     { symbol: 'wstETH', address: addr('0x5979D7b546E38E414F7E9822514be443A4800529'), decimals: 18, class: 'lst', quirks: ['bridged'], maxTradeUsd: 100_000 },
     { symbol: 'weETH', address: addr('0x35751007a407ca6FEFfE80b3cB397736D2cf4dbe'), decimals: 18, class: 'lst', quirks: ['bridged'], maxTradeUsd: 50_000 },
     { symbol: 'ARB', address: addr('0x912CE59144191C1204E64559FE8253a0e49E6548'), decimals: 18, class: 'governance', quirks: [], maxTradeUsd: 50_000 },
+    // Added 13 Dec from the candidates (check:candidates PASS): Aave reserves with liquidations we couldn't take.
+    // Traded only once the executor allows them (owner setTokens); until then the startup gate leaves them out.
+    { symbol: 'LINK', address: addr('0xf97f4df75117a78c1A5a0DBb814Af92458539FB4'), decimals: 18, class: 'governance', quirks: ['bridged'], maxTradeUsd: 50_000 },
+    { symbol: 'GHO', address: addr('0x7dfF72693f6A4149b17e7C6314655f6A9F7c8B33'), decimals: 18, class: 'stable', quirks: ['bridged', 'upgradeable'], maxTradeUsd: 25_000, notes: 'Thin on Arbitrum: one ~$35k Uniswap V3 pool vs USDC.' },
+    { symbol: 'AAVE', address: addr('0xba5DdD1f9d7F570dc94a51479a000E3BCE967196'), decimals: 18, class: 'governance', quirks: ['bridged'], maxTradeUsd: 25_000 },
   ],
 
   // ------------------------------- templates -------------------------------

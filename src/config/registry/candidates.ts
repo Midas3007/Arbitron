@@ -22,9 +22,6 @@ export interface Candidate extends TokenInfo {
 
 export const CANDIDATE_TOKENS: Record<'arbitrum' | 'base', readonly Candidate[]> = {
   arbitrum: [
-    { symbol: 'LINK', address: addr('0xf97f4df75117a78c1A5a0DBb814Af92458539FB4'), decimals: 18, class: 'governance', quirks: ['bridged'], maxTradeUsd: 50_000, why: 'Aave reserve with liquidations; deep Uniswap pools' },
-    { symbol: 'GHO', address: addr('0x7dfF72693f6A4149b17e7C6314655f6A9F7c8B33'), decimals: 18, class: 'stable', quirks: ['bridged'], maxTradeUsd: 50_000, why: 'Aave stablecoin; debt in liquidations' },
-    { symbol: 'AAVE', address: addr('0xba5DdD1f9d7F570dc94a51479a000E3BCE967196'), decimals: 18, class: 'governance', quirks: ['bridged'], maxTradeUsd: 25_000, why: 'Aave reserve with liquidations; most-missed token in the 12 Dec arbitrage count' },
     { symbol: 'rETH', address: addr('0xEC70Dcb4A1EFa46b8F2D97C310C9c4790ba5ffA8'), decimals: 18, class: 'lst', quirks: ['bridged'], maxTradeUsd: 50_000, why: 'ETH look-alike that drifts from WETH' },
     { symbol: 'ezETH', address: addr('0x2416092f143378750bb29b79eD961ab195CcEea5'), decimals: 18, class: 'lst', quirks: ['bridged'], maxTradeUsd: 25_000, why: 'ETH look-alike (restaking)' },
     { symbol: 'rsETH', address: addr('0x4186BFC76E2E237523CBC30FD220FE055156b41F'), decimals: 18, class: 'lst', quirks: ['bridged'], maxTradeUsd: 25_000, why: 'ETH look-alike (restaking)' },
