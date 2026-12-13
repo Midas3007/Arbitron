@@ -76,6 +76,9 @@ contract UnifiedExecutor is Ownable2Step, IUnlockCallback {
     address public immutable aavePool;
     /// Morpho Blue singleton (flash loans at 0% fee, and liquidations). address(0) = not used.
     address public immutable morpho;
+    /// The wallet that deployed this contract. It may hand ownership over once, in one step (see
+    /// handOverFromDeployer); every later ownership change is two-step.
+    address private immutable _deployer;
 
     // --------------------------------------------------------------------- storage
 
@@ -172,6 +175,7 @@ contract UnifiedExecutor is Ownable2Step, IUnlockCallback {
         balancerV3Vault = balancerV3Vault_;
         aavePool = aavePool_;
         morpho = morpho_;
+        _deployer = msg.sender;
     }
 
     modifier onlyOperator() {
@@ -847,6 +851,15 @@ contract UnifiedExecutor is Ownable2Step, IUnlockCallback {
         }
         _venues[key] = VenueConfig(kind, feeBps, initCodeHash);
         emit VenueSet(key, kind, feeBps, initCodeHash);
+    }
+
+    /// @notice One-step handover from the deploying wallet to the owner wallet at the end of the deploy
+    ///         script, so the owner wallet has nothing to accept. Only callable while the deploying
+    ///         wallet is still the owner; after that, only the two-step transferOwnership works.
+    function handOverFromDeployer(address newOwner) external onlyOwner {
+        if (msg.sender != _deployer) revert OwnableUnauthorizedAccount(msg.sender);
+        if (newOwner == address(0) || newOwner == msg.sender) revert OwnableInvalidOwner(newOwner);
+        _transferOwnership(newOwner);
     }
 
     /// @notice Owner can pause/unpause; operators can only pause (incident response from the hot wallet).

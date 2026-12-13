@@ -11,7 +11,7 @@ import {AllowlistSeeder} from "./AllowlistSeeder.sol";
 ///   forge script contracts/script/Deploy.s.sol --rpc-url base --broadcast --ledger
 ///
 /// The broadcaster is the temporary owner while seeding. If OWNER_ADDRESS differs (cold wallet or
-/// multisig), ownership is handed over with Ownable2Step: OWNER_ADDRESS must call acceptOwnership().
+/// multisig), ownership is handed over in one step (handOverFromDeployer): nothing to accept.
 contract Deploy is Script, AllowlistSeeder {
     function run() external returns (UnifiedExecutor executor) {
         string memory chain = vm.envString("CHAIN");
@@ -26,11 +26,13 @@ contract Deploy is Script, AllowlistSeeder {
         executor.setOperator(operator, true);
         // Gas-wallet refill: below 0.002 ETH, top up to 0.004 ETH from WETH profit (override in wei).
         executor.setTopUp(uint128(vm.envOr("TOPUP_BELOW_WEI", uint256(0.002 ether))), uint128(vm.envOr("TOPUP_TO_WEI", uint256(0.004 ether))));
-        if (owner != broadcaster) executor.transferOwnership(owner);
+        // One-step handover: the owner wallet has nothing to accept. OWNER_ADDRESS must be a wallet
+        // you control: a typo here loses the contract (it holds no funds; redeploy if so).
+        if (owner != broadcaster) executor.handOverFromDeployer(owner);
         vm.stopBroadcast();
 
         console2.log("UnifiedExecutor:", address(executor));
-        console2.log("pending owner:  ", owner);
+        console2.log("owner:          ", executor.owner());
         console2.log("operator:       ", operator);
         console2.log("top-up below/to (wei):", executor.topUpBelow(), executor.topUpTo());
     }

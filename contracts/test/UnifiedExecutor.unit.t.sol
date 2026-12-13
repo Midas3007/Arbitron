@@ -117,6 +117,34 @@ contract UnifiedExecutorUnitTest is Test {
         assertEq(ex.owner(), newOwner);
     }
 
+    function test_handOverFromDeployer_oneStepOnce() public {
+        address cold = makeAddr("cold");
+        // Not to zero or to itself.
+        vm.expectRevert(abi.encodeWithSelector(Ownable.OwnableInvalidOwner.selector, address(0)));
+        ex.handOverFromDeployer(address(0));
+        vm.expectRevert(abi.encodeWithSelector(Ownable.OwnableInvalidOwner.selector, address(this)));
+        ex.handOverFromDeployer(address(this));
+        // A stranger can't.
+        vm.prank(attacker);
+        vm.expectRevert(abi.encodeWithSelector(Ownable.OwnableUnauthorizedAccount.selector, attacker));
+        ex.handOverFromDeployer(attacker);
+        // Pending two-step offers are cleared by the handover.
+        ex.transferOwnership(attacker);
+        ex.handOverFromDeployer(cold);
+        assertEq(ex.owner(), cold);
+        assertEq(ex.pendingOwner(), address(0));
+        // The new owner (not the deployer) can't use it: later transfers are two-step only.
+        vm.prank(cold);
+        vm.expectRevert(abi.encodeWithSelector(Ownable.OwnableUnauthorizedAccount.selector, cold));
+        ex.handOverFromDeployer(attacker);
+        // The old deployer has no rights left.
+        vm.expectRevert(abi.encodeWithSelector(Ownable.OwnableUnauthorizedAccount.selector, address(this)));
+        ex.handOverFromDeployer(attacker);
+        vm.prank(attacker);
+        vm.expectRevert(abi.encodeWithSelector(Ownable.OwnableUnauthorizedAccount.selector, attacker));
+        ex.acceptOwnership();
+    }
+
     function test_setVenue_rejectsInvalidKindOrFee() public {
         vm.expectRevert(abi.encodeWithSelector(UnifiedExecutor.UnknownVenue.selector, Venue.UNIV4));
         ex.setVenue(bad, Venue.UNIV4, 0, bytes32(0));

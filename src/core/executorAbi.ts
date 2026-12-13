@@ -211,6 +211,19 @@ export const UNIFIED_EXECUTOR_ABI = [
   },
   {
     "type": "function",
+    "name": "handOverFromDeployer",
+    "inputs": [
+      {
+        "name": "newOwner",
+        "type": "address",
+        "internalType": "address"
+      }
+    ],
+    "outputs": [],
+    "stateMutability": "nonpayable"
+  },
+  {
+    "type": "function",
     "name": "isOperator",
     "inputs": [
       {
