@@ -391,6 +391,9 @@ export class LiquidationWorker {
     this.stats.users = this.users.size;
     if (big) this.o.logger.info({ users: this.users.size, span: this.span }, 'Aave borrower index up to date');
     if (big || added) await this.save();
+    // A backfill (first run, or catching up after downtime) isn't marked for reading: read everyone
+    // now instead of waiting up to LIQ_SWEEP_MS for the safety-net sweep.
+    if ((firstRun || big) && added && this.running) void this.sweep(false).catch(() => undefined);
   }
 
   private async save(): Promise<void> {

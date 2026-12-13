@@ -553,6 +553,16 @@ describe('LiquidationWorker miner + sentry', () => {
       expect(read).toEqual([]); // unchanged prices: nobody
     });
 
+    it('after the first-run backfill, everyone found is read at once (not after the 30-min sweep)', async () => {
+      const client = fakeClient({ positions: { [ALICE.toLowerCase()]: { hf: 2n * E18, debtBase: 10n ** 8n } }, logs: [{ block: 10n, user: ALICE }], head: 1_000n });
+      const { w, priv } = makeWorker(client, [], { head: () => 1_000n });
+      await priv.loadReserves();
+      priv.running = true;
+      await priv.mine();
+      await new Promise((ok) => setTimeout(ok, 20));
+      expect(w.stats.active).toBe(1);
+    });
+
     it('worst-case bound maths', () => {
       const a = new Map([['x', 100n], ['y', 50n]]);
       expect(LiquidationWorker.maxMove(a, new Map([['x', 103n], ['y', 50n]]))).toBe(30_000n);
