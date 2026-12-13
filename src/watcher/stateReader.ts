@@ -247,7 +247,11 @@ export async function discoverPools(r: Reader, p: ChainProtocols, tokens: readon
  * Full state for each pool at `blockNumber`. `windowWords` bitmap words are loaded each side of
  * the current one. Pools whose reads fail map to null.
  */
-export async function fetchStates(r: Reader, p: ChainProtocols, pools: readonly PoolMeta[], blockNumber: bigint, windowWords = 1): Promise<Map<string, PoolState | null>> {
+/**
+ * headsOnly: price, liquidity and fees only (one round, no tick bitmap or tick reads); concentrated-
+ * liquidity states come back with an empty tick map. For cheap drift checks only: never store them.
+ */
+export async function fetchStates(r: Reader, p: ChainProtocols, pools: readonly PoolMeta[], blockNumber: bigint, windowWords = 1, headsOnly = false): Promise<Map<string, PoolState | null>> {
   const out = new Map<string, PoolState | null>();
   const sv = p.uniswapV4?.stateView;
 
@@ -330,6 +334,19 @@ export async function fetchStates(r: Reader, p: ChainProtocols, pools: readonly 
     for (let d = -span; d <= span; d++) words.push(w + d);
     cl.push({ m, sqrt, tick, liq: b.v as bigint, fee, fee1to0, protocolFee, words });
   });
+
+  if (headsOnly) {
+    for (const c of cl) {
+      const common = { sqrtPriceX96: c.sqrt, tick: c.tick, liquidity: c.liq, tickSpacing: c.m.tickSpacing!, ticks: new Map<number, bigint>(), wordLo: c.words[0]!, wordHi: c.words[c.words.length - 1]! };
+      out.set(
+        c.m.id,
+        c.m.kind === 'uniV4'
+          ? v4State({ ...common, protocolFee: c.protocolFee ?? 0, lpFee: c.fee })
+          : makeClState({ ...common, fee0to1: BigInt(c.fee), fee1to0: BigInt(c.fee1to0 ?? c.fee) }),
+      );
+    }
+    return out;
+  }
 
   // ---- round 2: bitmap words
   const bmCalls: Call[] = [];

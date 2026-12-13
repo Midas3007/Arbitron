@@ -81,6 +81,8 @@ export interface ChainWatcherOptions {
   logger: Logger;
   windowWords: number;
   reconcileMs: number;
+  /** Full re-read (ticks too) every this many ms; the reconcileMs checks in between read heads only. */
+  reconcileFullMs?: number;
   /** Back-fill at most this many blocks with eth_getLogs; beyond that, re-read everything. */
   maxBackfillBlocks?: bigint;
   /** Multicall chunking/retry overrides. */
@@ -480,23 +482,44 @@ export class ChainWatcher {
   }
 
   /** Re-reads every pool and counts disagreements with the event-applied state. */
-  async reconcile(): Promise<number> {
+  private reconciles = 0;
+
+  /**
+   * Drift check (13 Dec: the full re-read every 30 s was most of the bot's billed traffic, ~3.5 MB
+   * a time on Arbitrum). Every reconcileMs: each pool's price, liquidity and fees only; a pool that
+   * disagrees with our copy is re-read in full. Every reconcileFullMs: everything in full, ticks too.
+   */
+  async reconcile(full?: boolean): Promise<number> {
     if (this.stopped) return 0;
+    const every = Math.max(1, Math.round((this.o.reconcileFullMs ?? this.o.reconcileMs) / this.o.reconcileMs));
+    const doFull = full ?? this.reconciles % every === 0;
     const at = this.head?.number ?? (await this.o.client.getBlockNumber());
     const pools = [...this.pools.values()];
     let states: Map<string, PoolState | null>;
     try {
-      states = await fetchStates({ client: this.o.client, ...this.o.reader }, this.o.protocols, pools.map((p) => p.meta), at, this.o.windowWords);
+      states = await fetchStates({ client: this.o.client, ...this.o.reader }, this.o.protocols, pools.map((p) => p.meta), at, this.o.windowWords, !doFull);
     } catch (e) {
       this.o.logger.warn({ err: (e as Error).message.split('\n')[0] }, 'reconcile read failed');
       return 0;
     }
+    this.reconciles++;
     this.stats.reconciles++;
     const mismatched: string[] = [];
+    const reread: string[] = [];
     for (const p of pools) {
       // A pool carrying a feed tx ahead of its block is skipped; its own re-read follows.
       if (p.block > at || p.dirty || (p as SpecPool).pendingTx) continue;
       const fresh = states.get(p.meta.id) ?? null;
+      if (!doFull) {
+        if (sameHead(p.state, fresh)) {
+          p.block = at; // nothing moved: our copy (ticks included) is still the chain's
+          p.updatedAtMs = this.now();
+        } else {
+          if (p.block === at) mismatched.push(p.meta.id);
+          reread.push(p.meta.id);
+        }
+        continue;
+      }
       if (p.block === at && !sameState(p.state, fresh)) mismatched.push(p.meta.id);
       p.state = fresh;
       p.block = at;
@@ -505,6 +528,7 @@ export class ChainWatcher {
       p.dirty = fresh === null;
       this.changed.add(p.meta.id);
     }
+    if (reread.length) this.refetch(reread);
     if (mismatched.length) {
       this.stats.reconcileMismatches += mismatched.length;
       this.o.logger.warn({ at, pools: mismatched.slice(0, 10), count: mismatched.length }, 'reconcile: event-applied state disagreed with chain');
@@ -536,6 +560,14 @@ export class ChainWatcher {
 }
 
 /** Compares the parts of a state the swap math uses. */
+/** Same price, liquidity and fees (ticks not compared): what a heads-only read can check. */
+export function sameHead(a: PoolState | null, b: PoolState | null): boolean {
+  if (!a || !b) return a === b;
+  if (a.type === 'v2' && b.type === 'v2') return a.reserve0 === b.reserve0 && a.reserve1 === b.reserve1 && a.fee === b.fee;
+  if (a.type === 'cl' && b.type === 'cl') return a.sqrtPriceX96 === b.sqrtPriceX96 && a.liquidity === b.liquidity && a.tick === b.tick && a.fee0to1 === b.fee0to1 && a.fee1to0 === b.fee1to0;
+  return false;
+}
+
 export function sameState(a: PoolState | null, b: PoolState | null): boolean {
   if (!a || !b) return a === b;
   if (a.type === 'v2' && b.type === 'v2') return a.reserve0 === b.reserve0 && a.reserve1 === b.reserve1 && a.fee === b.fee;

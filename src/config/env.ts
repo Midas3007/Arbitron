@@ -201,8 +201,10 @@ const engineSchema = z.object({
   MAX_POOLS: z.coerce.number().int().min(2).max(1_000).default(150),
   /** Tick bitmap words loaded each side of the price (1 word = 256 tick spacings). */
   TICK_WINDOW_WORDS: z.coerce.number().int().min(1).max(4).default(2),
-  /** Full re-read of every pool, to catch any drift from event-applied state. */
+  /** Drift check: every pool's price/liquidity/fees; a pool that disagrees is re-read in full. */
   RECONCILE_MS: z.coerce.number().int().min(5_000).max(600_000).default(30_000),
+  /** Full re-read of every pool, ticks too (the heavy one: ~3.5 MB a time on Arbitrum). */
+  RECONCILE_FULL_MS: z.coerce.number().int().min(5_000).max(3_600_000).default(600_000),
   /** HTTP polling interval when a chain has no WebSocket URL. 0 = the chain's block time. */
   POLL_MS: z.coerce.number().int().min(0).max(60_000).default(0),
   FLASH_REFRESH_MS: z.coerce.number().int().min(5_000).max(3_600_000).default(60_000),

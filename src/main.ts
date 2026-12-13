@@ -103,6 +103,7 @@ async function startChain(key: ChainKey, env: EngineEnv, log: Logger, alerter: A
     logger: clog,
     windowWords: env.TICK_WINDOW_WORDS,
     reconcileMs: env.RECONCILE_MS,
+    reconcileFullMs: env.RECONCILE_FULL_MS,
     makeFeeds: (handlers) => {
       const feeds: Feed[] = rt.wsUrls.map(
         (url, i) => new WsFeed({ url, label: `ws${i}`, handlers, logger: clog, staleMs: Math.max(cfg.maxHeadAgeMs, 3_000) }),

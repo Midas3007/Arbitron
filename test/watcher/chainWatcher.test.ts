@@ -1,9 +1,13 @@
 import { describe, expect, it } from 'vitest';
-import { encodeAbiParameters, type Address, type Hex } from 'viem';
+import { decodeFunctionData, encodeAbiParameters, encodeFunctionResult, parseAbi, type Address, type Hex, type PublicClient } from 'viem';
+import { CHAINS } from '../../src/config/chains.js';
+import { getProtocols } from '../../src/config/registry/venues.js';
+import { nullLogger } from '../../src/utils/logger.js';
+import { V3_ABI } from '../../src/watcher/stateReader.js';
 import { hopData, VENUE } from '../../src/core/planCodec.js';
 import { Q96 } from '../../src/venues/math/v3math.js';
 import { makeClState, type Pool } from '../../src/venues/pools.js';
-import { sameState, TOPIC, trimSet } from '../../src/watcher/chainWatcher.js';
+import { ChainWatcher, sameHead, sameState, TOPIC, trimSet } from '../../src/watcher/chainWatcher.js';
 import type { RawLog } from '../../src/watcher/feeds.js';
 import { head, makeWatcher, tok, v2Pool } from '../engine/helpers.js';
 
@@ -139,5 +143,68 @@ describe('sameState', () => {
     expect(sameState(a, { ...a, liquidity: 1n } as typeof a)).toBe(false);
     expect(sameState(null, null)).toBe(true);
     expect(sameState(a, null)).toBe(false);
+  });
+});
+
+describe('reconcile: cheap drift checks, full re-read every reconcileFullMs (13 Dec)', () => {
+  const MC3_ABI = parseAbi([
+    'struct Call3 { address target; bool allowFailure; bytes callData; }',
+    'struct Result { bool success; bytes returnData; }',
+    'function aggregate3(Call3[] calls) payable returns (Result[] returnData)',
+  ]);
+  function setup() {
+    const p = v3Pool();
+    const st = { sqrt: Q96, liq: 10n ** 18n, fns: [] as string[] };
+    const client = {
+      chain: { contracts: { multicall3: { address: '0xcA11bde05977b3631167028862bE2a173976CA11' } } },
+      getBlockNumber: async () => 10n,
+      call: async ({ data }: { data: Hex }) => {
+        const { args } = decodeFunctionData({ abi: MC3_ABI, data });
+        const results = (args[0] as readonly { callData: Hex }[]).map((c) => {
+          const d = decodeFunctionData({ abi: V3_ABI, data: c.callData });
+          st.fns.push(d.functionName);
+          const r =
+            d.functionName === 'slot0' ? encodeFunctionResult({ abi: V3_ABI, functionName: 'slot0', result: [st.sqrt, 0] as never })
+            : d.functionName === 'liquidity' ? encodeFunctionResult({ abi: V3_ABI, functionName: 'liquidity', result: st.liq })
+            : d.functionName === 'fee' ? encodeFunctionResult({ abi: V3_ABI, functionName: 'fee', result: 500 })
+            : d.functionName === 'tickBitmap' ? encodeFunctionResult({ abi: V3_ABI, functionName: 'tickBitmap', result: 0n })
+            : encodeFunctionResult({ abi: V3_ABI, functionName: 'ticks', result: [0n, 0n] as never });
+          return { success: true, returnData: r };
+        });
+        return { data: encodeFunctionResult({ abi: MC3_ABI, functionName: 'aggregate3', result: results }) };
+      },
+    } as unknown as PublicClient;
+    const w = new ChainWatcher({ chain: CHAINS.base, client, protocols: getProtocols('base'), pools: [p], makeFeeds: () => [], logger: nullLogger, windowWords: 2, reconcileMs: 30_000, reconcileFullMs: 600_000 });
+    return { w, p, st };
+  }
+
+  it('first pass is full; later passes read heads only and leave a matching pool alone', async () => {
+    const { w, p, st } = setup();
+    await w.reconcile();
+    expect(st.fns).toContain('tickBitmap');
+    st.fns = [];
+    p.updatedAtMs = 0;
+    await w.reconcile();
+    expect(st.fns.sort()).toEqual(['fee', 'liquidity', 'slot0']);
+    expect(p.updatedAtMs).toBeGreaterThan(0); // still counted fresh
+    expect(w.stats.refetches).toBe(0);
+  });
+
+  it('a pool whose price disagrees is re-read in full', async () => {
+    const { w, st } = setup();
+    await w.reconcile();
+    st.sqrt = Q96 + 1n;
+    st.fns = [];
+    await w.reconcile();
+    await new Promise((ok) => setTimeout(ok, 10));
+    expect(w.stats.refetches).toBe(1);
+    expect(st.fns).toContain('tickBitmap');
+  });
+
+  it('sameHead ignores ticks', () => {
+    const a = v3Pool().state;
+    const b = v3Pool().state;
+    (b as unknown as { ticks: Map<number, bigint> }).ticks = new Map([[10, 5n]]);
+    expect(sameHead(a, b)).toBe(true);
   });
 });
