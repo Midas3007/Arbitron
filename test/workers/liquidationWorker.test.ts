@@ -45,7 +45,7 @@ interface FakeEMode {
   legacy?: { reserveCategory: Record<string, number>; priceSource?: Address };
 }
 
-function fakeClient(o: { positions: Record<string, Position>; logs?: { block: bigint; user: Address }[]; maxSpan?: bigint; head?: bigint; zeroPrice?: Address; emode?: FakeEMode }): PublicClient & { spans: bigint[] } {
+function fakeClient(o: { positions: Record<string, Position>; logs?: { block: bigint; user: Address }[]; maxSpan?: bigint; head?: bigint; zeroPrice?: Address; emode?: FakeEMode }): PublicClient & { spans: bigint[]; prices: Record<string, bigint> } {
   const prices: Record<string, bigint> = { [WETH.toLowerCase()]: 2_000n * 10n ** 8n, [USDC.toLowerCase()]: 10n ** 8n, [cbBTC.toLowerCase()]: 60_000n * 10n ** 8n };
   const reserves: Record<string, { decimals: bigint; bonus: bigint; fee: bigint }> = {
     [WETH.toLowerCase()]: { decimals: 18n, bonus: 10_500n, fee: 1_000n },
@@ -56,6 +56,7 @@ function fakeClient(o: { positions: Record<string, Position>; logs?: { block: bi
   const pos = (u: string) => o.positions[u.toLowerCase()] ?? { hf: 2n ** 255n, debtBase: 0n };
   const client = {
     spans,
+    prices,
     chain: { contracts: { multicall3: { address: MC3 } } },
     getBlockNumber: async () => o.head ?? 1_000n,
     readContract: async ({ functionName, args }: { functionName: string; args?: readonly unknown[] }) => {
@@ -110,7 +111,7 @@ function fakeClient(o: { positions: Record<string, Position>; logs?: { block: bi
       return (o.logs ?? []).filter((l) => l.block >= from && l.block <= to).map((l) => ({ topics: ['0x01', pad('0x02'), pad(l.user)] }));
     },
   };
-  return client as unknown as PublicClient & { spans: bigint[] };
+  return client as unknown as PublicClient & { spans: bigint[]; prices: Record<string, bigint> };
 }
 
 const flash = { maxAvailable: () => 10n ** 30n, choose: () => ({ flashSource: 1, flashNative: false }) } as unknown as FlashBook;
@@ -439,5 +440,124 @@ describe('LiquidationWorker miner + sentry', () => {
     expect(calls).toBe(2);
     expect(w.stats.priceTriggers).toBe(4);
     expect(LiquidationWorker.priceUpdateFilter().topics[0]).toEqual(['0x0559884fd3a460db3073b7fc896cc77986f16e378210ded43186175bf646fc5f']);
+  });
+
+  describe('event- and price-driven checks (13 Dec)', () => {
+    const BOB2 = '0x0000000000000000000000000000000000000b0b' as Address;
+    function setup(extraLogs: { block: bigint; user: Address }[] = []) {
+      const positions: Record<string, Position> = {
+        [ALICE.toLowerCase()]: { hf: 102n * 10n ** 16n, debtBase: 10_000n * 10n ** 8n }, // 1.02
+        [BOB2.toLowerCase()]: { hf: 150n * 10n ** 16n, debtBase: 10_000n * 10n ** 8n }, // 1.50
+      };
+      let head = 1_000n;
+      const client = fakeClient({ positions, logs: extraLogs, head });
+      const inner = client.call.bind(client);
+      const read: string[] = [];
+      (client as unknown as { call: typeof inner }).call = async (a) => {
+        const { args } = decodeFunctionData({ abi: MC3_ABI, data: a.data! });
+        for (const c of args[0] as readonly { callData: Hex }[]) read.push(((decodeFunctionData({ abi: ACCOUNT_ABI, data: c.callData }).args as readonly [Address])[0]).toLowerCase());
+        return inner(a);
+      };
+      const made = makeWorker(client, [], { seedUsers: [ALICE, BOB2], head: () => head });
+      return { ...made, client, read, positions, setHead: (h: bigint) => (head = h) };
+    }
+
+    it('unchanged prices: a price update reads the oracle but no borrower', async () => {
+      const { w, priv, read } = setup();
+      await priv.loadReserves();
+      await priv.sweep(false);
+      read.length = 0;
+      priv.running = true;
+      w.onPriceUpdate();
+      await new Promise((ok) => setTimeout(ok, 20));
+      expect(read).toEqual([]);
+      expect(w.statusFields()).toMatchObject({ liquidations: { checks: 1 } });
+    });
+
+    it('a 3% price move re-reads only borrowers it could push under 1 (1.02 yes, 1.50 no)', async () => {
+      const { w, priv, read, client } = setup();
+      await priv.loadReserves();
+      await priv.sweep(false);
+      read.length = 0;
+      priv.running = true;
+      client.prices[WETH.toLowerCase()] = (client.prices[WETH.toLowerCase()]! * 97n) / 100n;
+      w.onPriceUpdate();
+      await new Promise((ok) => setTimeout(ok, 20));
+      expect(read).toEqual([ALICE.toLowerCase()]);
+      // Read again at the new prices: the next update with no further move reads nobody.
+      read.length = 0;
+      w.onPriceUpdate();
+      await new Promise((ok) => setTimeout(ok, 20));
+      expect(read).toEqual([]);
+    });
+
+    it('moves add up across checks until the borrower is re-read', async () => {
+      const { w, priv, read, client } = setup();
+      await priv.loadReserves();
+      await priv.sweep(false);
+      read.length = 0;
+      priv.running = true;
+      const k = USDC.toLowerCase();
+      // 0.4% then another 0.4%: under the 1.02 borrower's margin the first time, over it in total.
+      client.prices[k] = (client.prices[k]! * 1004n) / 1000n;
+      w.onPriceUpdate();
+      await new Promise((ok) => setTimeout(ok, 20));
+      expect(read).toEqual([]);
+      client.prices[k] = (client.prices[k]! * 1004n) / 1000n;
+      w.onPriceUpdate();
+      await new Promise((ok) => setTimeout(ok, 20));
+      expect(read).toEqual([]); // 1.02 x (1-0.008)/(1+0.008) = 1.0038, still above 1.002
+      client.prices[k] = (client.prices[k]! * 1004n) / 1000n;
+      w.onPriceUpdate();
+      await new Promise((ok) => setTimeout(ok, 20));
+      expect(read).toEqual([ALICE.toLowerCase()]); // 1.02 x 0.988/1.012 = 0.9958
+    });
+
+    it('a borrower that acts (pool event) is read at the next check', async () => {
+      const { w, priv, read, client, setHead } = setup();
+      await priv.loadReserves();
+      priv.running = true;
+      await priv.mine(); // first-run backfill: not marked
+      await priv.sweep(false);
+      read.length = 0;
+      (client as unknown as { request: unknown }).request = async ({ params }: { params: [{ fromBlock: Hex }] }) =>
+        BigInt(params[0].fromBlock) <= 1_005n ? [{ topics: ['0x01', pad('0x02'), pad(BOB2)] }] : [];
+      setHead(1_005n);
+      await priv.mine();
+      w.onPriceUpdate();
+      await new Promise((ok) => setTimeout(ok, 20));
+      expect(read).toEqual([BOB2.toLowerCase()]);
+    });
+
+    it('a check during a full sweep does not make the next check re-read everyone', async () => {
+      const { w, priv, read, client } = setup();
+      await priv.loadReserves();
+      await priv.sweep(false);
+      priv.running = true;
+      // Slow the next full sweep's batch down, and run a check while it is in flight.
+      const inner = (client as unknown as { call: (a: unknown) => Promise<unknown> }).call;
+      let slow = true;
+      (client as unknown as { call: unknown }).call = async (a: unknown) => {
+        if (slow) await new Promise((ok) => setTimeout(ok, 30));
+        return inner(a);
+      };
+      const full = priv.sweep(false);
+      await new Promise((ok) => setTimeout(ok, 5));
+      w.onPriceUpdate();
+      await full;
+      await new Promise((ok) => setTimeout(ok, 50));
+      slow = false;
+      read.length = 0;
+      w.onPriceUpdate();
+      await new Promise((ok) => setTimeout(ok, 20));
+      expect(read).toEqual([]); // unchanged prices: nobody
+    });
+
+    it('worst-case bound maths', () => {
+      const a = new Map([['x', 100n], ['y', 50n]]);
+      expect(LiquidationWorker.maxMove(a, new Map([['x', 103n], ['y', 50n]]))).toBe(30_000n);
+      expect(LiquidationWorker.maxMove(a, new Map([['x', 100n], ['y', 0n]]))).toBe(1_000_000n);
+      expect(LiquidationWorker.worstCaseHf(E18, 30_000n)).toBe((E18 * 970_000n) / 1_030_000n);
+    });
   });
 });

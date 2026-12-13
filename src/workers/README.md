@@ -9,12 +9,26 @@ On by default (`STRATEGY_LIQUIDATION=true`; set it to `false` to turn liquidatio
 in `$CB_STATE_DIR/aave-borrowers-<chain>.json`, so restarts are quick. If a node refuses the block span, it halves the
 span until accepted.
 
-**Sentry.** Reads every borrower's health factor from the pool (`getUserAccountData`, batched, at most 2 requests in
-flight so it never crowds out trading reads). Everyone is re-read every `LIQ_SWEEP_MS`; borrowers under `LIQ_HOT_HF`
-every `LIQ_HOT_SWEEP_MS`, **and immediately whenever a Chainlink price feed updates** (one chain-wide WebSocket
-subscription to `AnswerUpdated`). Borrowers with no debt are dropped until they borrow again. A borrower is never
-tried twice at once, and one with no profitable plan (usually dust) is re-priced every 15 s, or sooner if their health
-factor falls another 1%.
+**Sentry.** Reads borrowers' health factors from the pool (`getUserAccountData`, batched, at most 2 requests in
+flight so it never crowds out trading reads), but only when they can have changed (13 Dec; this cut the bot's RPC
+traffic, which Railway bills as egress, by roughly 90%):
+- a borrower that acted (Borrow, Supply, Repay, Withdraw, LiquidationCall; from the index scan every ~2 s) is read at
+  the next check;
+- on every Chainlink price update (one chain-wide WebSocket subscription to `AnswerUpdated`) and every 15 s, the
+  worker reads the Aave oracle's prices for all reserves (one call). A borrower read at prices P0 with health factor
+  h has at least h x (1 - m) / (1 + m) now, where m is the largest relative move of any reserve's price since P0. Only
+  borrowers whose bound is under 1.002 are re-read. A borrower at 1.02 is re-read once prices have moved ~0.9%.
+- everyone is re-read every `LIQ_SWEEP_MS` (default 30 min) as a safety net for what the bound can't see (aToken
+  transfers, governance changes, interest).
+
+Borrowers with no debt are dropped until they borrow again. A borrower is never tried twice at once, and one with no
+profitable plan (usually dust or bad debt) is re-priced after 15 s, then 30 s, 1 min ... up to 10 min, or at once
+if their health factor falls another 1%.
+
+**Morpho** works the same way, but exactly: a position (borrow shares, collateral) only changes with an event
+(Borrow, Repay, SupplyCollateral, WithdrawCollateral, Liquidate), so it is read once and after such events; health is
+recomputed locally from the market totals and oracle price, read for markets with a position within 10% of the line on
+every check (price update, every 5 s) and for all markets every 60 s.
 
 **Plan.** For a health factor under 1, the worker picks the most profitable of the borrower's top 2 debts x top 2
 collaterals:
@@ -39,8 +53,8 @@ address, liquidated (50% close factor), and the owner receives $1,047.13 against
 balance left in the executor. `E2E_TARGET_HF=0.93 npm run e2e:liquidation` tests the full (100%) path:
 the whole debt is repaid, nothing left behind.
 
-**Known limits.** After a price update the health factors are re-read from the pool (one batched call), not
-recomputed locally, so the reaction is about one block plus one round trip. Without a WebSocket URL it falls back to
+**Known limits.** After a price update the near-line health factors are re-read from the pool (one oracle call, then
+one batched call), not recomputed locally, so the reaction is about one block plus two round trips. Without a WebSocket URL it falls back to
 the `LIQ_HOT_SWEEP_MS` (1 s) timer. Fast specialised liquidators will win many of the contested ones;
 this catches the rest. The borrower index only covers what the node's log history allows (about 10 days on free
 nodes) unless `LIQ_LOGS_RPC_URL` points at a deeper one.

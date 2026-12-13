@@ -3,9 +3,18 @@
  *
  * Miner: finds every address that ever borrowed (the pool's Borrow events, back to a start block,
  *   cached on disk so restarts only scan new blocks) and keeps the ones with debt.
- * Sentry: reads each borrower's health factor from the pool (getUserAccountData). Borrowers close
- *   to the edge (HF < HOT_HF) are re-read every hotSweepMs; everyone else every sweepMs. When a
- *   health factor drops below 1, it builds a liquidation plan and hands it to the broadcaster.
+ * Sentry: reads each borrower's health factor from the pool (getUserAccountData), but only when it
+ *   can have changed (13 Dec, to cut RPC traffic ~90%):
+ *   - the borrower acted (Borrow / Supply / Repay / Withdraw / LiquidationCall, from the index
+ *     scan every ~2 s): re-read at the next check;
+ *   - prices moved: each check reads the Aave oracle's prices for every reserve (one call). A
+ *     borrower read when prices were P0, with health factor h, has at least h x (1-m)/(1+m) now,
+ *     where m is the largest relative price change of any reserve since P0 (collateral can fall by
+ *     at most m and debt rise by at most m). Only borrowers whose bound is under 1.002 are re-read.
+ *   Checks run on every Chainlink price update, every 15 s, and every hotSweepMs while borrowers
+ *   are waiting to be read. A full sweep of everyone every sweepMs is the safety net for what the
+ *   bound can't see (aToken transfers, governance changes to thresholds, interest).
+ *   When a health factor drops below 1, it builds a liquidation plan and hands it to the broadcaster.
  *
  * The plan (contract strategy LIQUIDATION):
  *   flash-borrow the debt token (free sources only: v4 / Balancer) -> liquidationCall(collateral,
@@ -64,8 +73,15 @@ const USER_EVENTS = [
   parseAbiItem('event Supply(address indexed reserve, address user, address indexed onBehalfOf, uint256 amount, uint16 indexed referralCode)'),
   parseAbiItem('event Repay(address indexed reserve, address indexed user, address indexed repayer, uint256 amount, bool useATokens)'),
   parseAbiItem('event Withdraw(address indexed reserve, address indexed user, address indexed to, uint256 amount)'),
+  // The liquidated borrower is topic 3 here.
+  parseAbiItem('event LiquidationCall(address indexed collateralAsset, address indexed debtAsset, address indexed user, uint256 debtToCover, uint256 liquidatedCollateralAmount, address liquidator, bool receiveAToken)'),
 ];
 const USER_TOPICS = USER_EVENTS.map((e) => encodeEventTopics({ abi: [e], eventName: e.name } as never)[0]!) as Hex[];
+const LIQUIDATION_CALL_TOPIC = USER_TOPICS[4]!;
+/** Re-read a borrower when its worst-case health factor (see header) is under this. */
+const BOUND_LINE = 1_002_000n; // 1.002, in millionths
+/** A price check runs at least this often even without Chainlink updates (non-Chainlink adapters). */
+const DRIFT_CHECK_MS = 15_000;
 
 const WAD = 10n ** 18n;
 /** Chainlink AnswerUpdated(int256 indexed current, uint256 indexed roundId, uint256 updatedAt). */
@@ -163,7 +179,7 @@ export interface LiquidationOpportunity {
 }
 
 export class LiquidationWorker {
-  readonly stats = { users: 0, active: 0, hot: 0, liquidatable: 0, sweeps: 0, hotSweeps: 0, lastHfMin: Infinity, scannedTo: 0n, noRoute: 0, noFlash: 0, belowMin: 0, dust: 0, submitted: 0, errors: 0, priceTriggers: 0, eModeBuilt: 0, eModeSkipped: 0 };
+  readonly stats = { users: 0, active: 0, hot: 0, liquidatable: 0, sweeps: 0, hotSweeps: 0, lastHfMin: Infinity, scannedTo: 0n, checks: 0, reads: 0, noRoute: 0, noFlash: 0, belowMin: 0, dust: 0, submitted: 0, errors: 0, priceTriggers: 0, eModeBuilt: 0, eModeSkipped: 0 };
   private users = new Set<string>();
   /** user -> last health factor (1e18 = 1.0); users with no debt are dropped after a full sweep. */
   private readonly hf = new Map<string, bigint>();
@@ -179,9 +195,20 @@ export class LiquidationWorker {
   private readonly pending = new Set<string>();
   /** HF at the last try: a further drop of 1% clears the back-off. */
   private readonly retryHf = new Map<string, bigint>();
+  /** Tries in a row with no profitable plan: the back-off doubles each time (dust and bad debt). */
+  private readonly noPlan = new Map<string, number>();
   private readonly tok: Map<string, TokenInfo>;
   private readonly clock: () => number;
   private running = false;
+  /** Borrowers that acted (pool events) or are new: read at the next check. */
+  private readonly dirty = new Set<string>();
+  /** Oracle prices (reserve -> price) at each read; users point at the snapshot they were read with. */
+  private readonly snapshots = new Map<number, Map<string, bigint>>();
+  private readonly userSnap = new Map<string, number>();
+  private snapSeq = 0;
+  /** Snapshots whose reads are still in flight: never pruned (a parallel check must not drop them). */
+  private readonly inFlight = new Set<number>();
+  private lastCheck = 0;
 
   constructor(private readonly o: LiquidationWorkerOptions) {
     this.clock = o.clock ?? Date.now;
@@ -220,7 +247,12 @@ export class LiquidationWorker {
       this.timers.push(t);
     };
     loop(this.o.cfg.sweepMs, () => this.sweep(false));
-    loop(this.o.cfg.hotSweepMs, () => this.hotSweep());
+    // Cheap tick: a check only when someone is waiting to be read, a borrower is liquidatable
+    // (retries), or the drift interval passed. Price updates call check() directly.
+    loop(this.o.cfg.hotSweepMs, async () => {
+      const due = this.clock() - this.lastCheck >= DRIFT_CHECK_MS;
+      if (due || this.dirty.size || this.readyToRetry()) await this.hotSweep();
+    });
     loop(Math.max(this.o.cfg.hotSweepMs, 2_000), () => this.mine());
     await this.sweep(false).catch(() => undefined);
   }
@@ -324,6 +356,7 @@ export class LiquidationWorker {
     if (start > head) return;
     const lc = this.o.logsClient ?? this.o.client;
     const big = head - start > this.span * 4n;
+    const firstRun = this.lastBlock === undefined;
     if (big) this.o.logger.info({ from: start, to: head, calls: Number((head - start) / this.span) + 1 }, 'indexing Aave borrowers (first run; cached afterwards)');
     let added = 0;
     let from = start;
@@ -343,10 +376,13 @@ export class LiquidationWorker {
         throw e;
       }
       for (const l of logs) {
-        if (!l.topics[2]) continue;
-        const u = `0x${l.topics[2].slice(26)}`.toLowerCase();
+        const t = l.topics[0]?.toLowerCase() === LIQUIDATION_CALL_TOPIC ? l.topics[3] : l.topics[2];
+        if (!t) continue;
+        const u = `0x${t.slice(26)}`.toLowerCase();
         if (!this.users.has(u)) added++;
         this.users.add(u);
+        // Borrowers that acted are read at the next check; the first-run backfill is read by the full sweep.
+        if (!firstRun) this.dirty.add(u);
       }
       this.lastBlock = to;
       this.stats.scannedTo = to;
@@ -395,9 +431,9 @@ export class LiquidationWorker {
       try {
         do {
           this.hotAgain = false;
-          await this.sweep(true).catch((e) => {
+          await this.check().catch((e) => {
             this.stats.errors++;
-            this.o.logger.debug({ err: (e as Error).message.split('\n')[0] }, 'liquidation hot sweep failed');
+            this.o.logger.debug({ err: (e as Error).message.split('\n')[0] }, 'liquidation check failed');
           });
         } while (this.hotAgain && this.running);
       } finally {
@@ -412,12 +448,109 @@ export class LiquidationWorker {
     return { topics: [[ANSWER_UPDATED]] };
   }
 
+  private async readPrices(): Promise<Map<string, bigint> | undefined> {
+    if (!this.reserveList.length) return undefined;
+    try {
+      const v = (await this.o.client.readContract({ address: this.o.aave.oracle, abi: ORACLE_ABI, functionName: 'getAssetsPrices', args: [this.reserveList] })) as readonly bigint[];
+      return new Map(this.reserveList.map((a, i) => [a.toLowerCase(), v[i] ?? 0n]));
+    } catch {
+      return undefined;
+    }
+  }
+
+  /** Largest relative price change between two snapshots, in millionths (any zero price = unknown). */
+  static maxMove(a: Map<string, bigint>, b: Map<string, bigint>): bigint {
+    let m = 0n;
+    for (const [k, p0] of a) {
+      const p1 = b.get(k);
+      if (p1 === undefined) continue;
+      if (p0 <= 0n || p1 <= 0n) return 1_000_000n;
+      const d = p1 > p0 ? p1 - p0 : p0 - p1;
+      const r = (d * 1_000_000n + p0 - 1n) / p0; // rounded up
+      if (r > m) m = r;
+    }
+    return m;
+  }
+
+  /** Worst-case health factor now (1e18 = 1.0) of a borrower read with `h` when prices moved by m (millionths). */
+  static worstCaseHf(h: bigint, m: bigint): bigint {
+    if (m >= 1_000_000n) return 0n;
+    return (h * (1_000_000n - m)) / (1_000_000n + m);
+  }
+
+  /**
+   * One price check: read the oracle, then read only the borrowers that may have moved: those that
+   * acted, new ones, the liquidatable ones (retries), and those whose worst-case HF is under 1.002.
+   */
+  private async check(): Promise<void> {
+    this.lastCheck = this.clock();
+    const now = await this.readPrices();
+    if (!now) return this.sweep(true); // no oracle: the old way (re-read the near-edge borrowers)
+    const id = ++this.snapSeq;
+    this.snapshots.set(id, now);
+    const moves = new Map<number, bigint>();
+    for (const [sid, snap] of this.snapshots) moves.set(sid, sid === id ? 0n : LiquidationWorker.maxMove(snap, now));
+    const line = BOUND_LINE * 10n ** 12n;
+    const list = new Set<string>();
+    for (const u of this.dirty) if (this.users.has(u)) list.add(u);
+    const t = this.clock();
+    for (const [u, h] of this.hf) {
+      // Underwater but backing off (no plan, usually dust) or in flight: not re-read until due.
+      if (h < WAD && (this.pending.has(u) || t < (this.retryAt.get(u) ?? 0))) continue;
+      const sid = this.userSnap.get(u);
+      const m = sid === undefined ? 1_000_000n : (moves.get(sid) ?? 1_000_000n);
+      if (h < WAD || LiquidationWorker.worstCaseHf(h, m) < line) list.add(u);
+    }
+    this.dirty.clear();
+    this.stats.checks++;
+    this.inFlight.add(id);
+    try {
+      if (list.size) await this.readUsers([...list], true, id);
+    } finally {
+      this.inFlight.delete(id);
+    }
+    this.pruneSnapshots(id);
+  }
+
+  /** An underwater borrower whose back-off has run out. */
+  private readyToRetry(): boolean {
+    const t = this.clock();
+    for (const [u, h] of this.hf) if (h < WAD && !this.pending.has(u) && t >= (this.retryAt.get(u) ?? 0)) return true;
+    return false;
+  }
+
+  private pruneSnapshots(keep: number): void {
+    const used = new Set(this.userSnap.values());
+    for (const sid of this.snapshots.keys()) if (sid !== keep && !used.has(sid) && !this.inFlight.has(sid)) this.snapshots.delete(sid);
+  }
+
   private async sweep(hotOnly: boolean): Promise<void> {
     const hotLine = BigInt(Math.floor(this.o.cfg.hotHf * 1e6)) * 10n ** 12n;
     const list = hotOnly ? [...this.hf.entries()].filter(([, h]) => h < hotLine).map(([u]) => u) : [...this.users];
     if (!list.length) return;
+    // Prices first: the snapshot a borrower is stamped with must not be newer than its read.
+    const prices = await this.readPrices();
+    let sid: number | undefined;
+    if (prices) {
+      sid = ++this.snapSeq;
+      this.snapshots.set(sid, prices);
+    }
+    if (!hotOnly) for (const u of list) this.dirty.delete(u);
+    if (sid !== undefined) this.inFlight.add(sid);
+    try {
+      await this.readUsers(list, hotOnly, sid);
+    } finally {
+      if (sid !== undefined) this.inFlight.delete(sid);
+    }
+    if (sid !== undefined) this.pruneSnapshots(sid);
+  }
+
+  /** Reads `list`'s health factors, records them (with the price snapshot `sid`) and acts on the underwater ones. */
+  private async readUsers(list: string[], hotOnly: boolean, sid: number | undefined): Promise<void> {
+    const hotLine = BigInt(Math.floor(this.o.cfg.hotHf * 1e6)) * 10n ** 12n;
     if (hotOnly) this.stats.hotSweeps++;
     else this.stats.sweeps++;
+    this.stats.reads += list.length;
     // Throttled Multicall3 (2 requests in flight): a full sweep must not crowd out trading reads.
     const raw = await multi(
       { client: this.o.client, chunkSize: 400, concurrency: 2, retries: 2 },
@@ -433,12 +566,18 @@ export class LiquidationWorker {
       const h = r.result![5]!;
       if (debtBase === 0n) {
         this.hf.delete(u);
+        this.userSnap.delete(u);
         if (!hotOnly) this.users.delete(u); // no debt: dropped until it borrows again (Borrow event)
         return;
       }
       this.hf.set(u, h);
+      if (sid === undefined) this.userSnap.delete(u);
+      else this.userSnap.set(u, sid);
       const prev = this.retryHf.get(u);
-      if (prev !== undefined && h * 100n < prev * 99n) this.retryAt.delete(u);
+      if (prev !== undefined && h * 100n < prev * 99n) {
+        this.retryAt.delete(u);
+        this.noPlan.delete(u); // its position changed: start the back-off again
+      }
       const f = Number(h) / 1e18;
       if (f < min) min = f;
       if (h < WAD) under.push({ user: u, hf: h, debtBase });
@@ -467,8 +606,13 @@ export class LiquidationWorker {
         });
         if (!opp) this.pending.delete(u.user);
         // At most one try per user per ~10 blocks; a borrower with no profitable plan (usually dust)
-        // is re-priced every 15 s, or sooner if their health factor falls further.
-        this.retryAt.set(u.user, this.clock() + (opp ? 2_000 : 15_000));
+        // is re-priced after a growing back-off, or sooner if their health factor falls further.
+        // No plan: 15 s, then 30 s, 1 min ... up to 10 min (positions that stay underwater are
+        // mostly dust or bad debt nobody can liquidate at a profit).
+        const n = opp ? 0 : (this.noPlan.get(u.user) ?? 0);
+        if (opp) this.noPlan.delete(u.user);
+        else this.noPlan.set(u.user, n + 1);
+        this.retryAt.set(u.user, this.clock() + (opp ? 2_000 : Math.min(600_000, 15_000 * 2 ** n)));
         this.retryHf.set(u.user, u.hf);
         if (opp) this.submit(opp);
       }),
@@ -666,6 +810,8 @@ export class LiquidationWorker {
         liquidatable: this.stats.liquidatable,
         minHf: Number.isFinite(this.stats.lastHfMin) ? Math.round(this.stats.lastHfMin * 1e4) / 1e4 : undefined,
         indexedTo: this.stats.scannedTo,
+        checks: this.stats.checks,
+        reads: this.stats.reads,
         submitted: this.stats.submitted,
         priceTriggers: this.stats.priceTriggers,
         eMode: { priced: this.stats.eModeBuilt, skipped: this.stats.eModeSkipped },

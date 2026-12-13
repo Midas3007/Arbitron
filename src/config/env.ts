@@ -153,10 +153,16 @@ const engineSchema = z.object({
   HEARTBEAT_MS: z.coerce.number().int().min(10_000).max(3_600_000).default(60_000),
   /** Same alert at most once per this many ms. */
   ALERT_COOLDOWN_MS: z.coerce.number().int().min(60_000).max(86_400_000).default(1_800_000),
-  /** Liquidations (STRATEGY_LIQUIDATION=true): borrowers under this HF are re-read every LIQ_HOT_SWEEP_MS. */
+  /** Liquidations: the "hot" count in /status (borrowers under this HF). */
   LIQ_HOT_HF: z.coerce.number().min(1).max(2).default(1.05),
+  /**
+   * How often the liquidation workers look for work (borrowers that acted, a due price check). A
+   * tick with nothing to do sends nothing. Borrowers are re-read only after their own events or a
+   * price move that could push them under 1 (13 Dec), not on this timer.
+   */
   LIQ_HOT_SWEEP_MS: z.coerce.number().int().min(200).max(60_000).default(1_000),
-  LIQ_SWEEP_MS: z.coerce.number().int().min(10_000).max(3_600_000).default(60_000),
+  /** Full re-read of every borrower: only a safety net now (was every 60 s before 13 Dec). */
+  LIQ_SWEEP_MS: z.coerce.number().int().min(10_000).max(3_600_000).default(1_800_000),
   /** First-run borrower index depth (free nodes keep ~10 days of logs). */
   LIQ_LOOKBACK_BLOCKS: z.coerce.number().int().min(1_000).max(500_000_000).default(4_000_000),
   LIQ_LOG_SPAN: z.coerce.number().int().min(100).max(10_000_000).default(50_000),
