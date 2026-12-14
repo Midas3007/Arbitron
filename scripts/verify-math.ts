@@ -25,6 +25,7 @@ const QSLIP = parseAbi(['function quoteExactInputSingle((address tokenIn,address
 const QV4 = parseAbi(['function quoteExactInputSingle(((address currency0,address currency1,uint24 fee,int24 tickSpacing,address hooks) poolKey,bool zeroForOne,uint128 exactAmount,bytes hookData)) returns (uint256 amountOut,uint256 gasEstimate)']);
 const AERO = parseAbi(['function getAmountOut(uint256,address) view returns (uint256)']);
 const V2R = parseAbi(['function getAmountsOut(uint256,address[]) view returns (uint256[])']);
+const QALG = parseAbi(['function quoteExactInputSingle(address tokenIn,address tokenOut,uint256 amountIn,uint160 limitSqrtPrice) returns (uint256 amountOut,uint16 fee)']);
 
 const symbols = (process.env.VERIFY_TOKENS ?? 'WETH,USDC,cbBTC,USDT,USDT0,WBTC,wstETH,ARB,AERO').split(',');
 const tokens = TOKENS[chain].filter((t) => symbols.includes(t.symbol));
@@ -45,6 +46,9 @@ async function quote(pool: Pool, zf1: boolean, amt: bigint): Promise<bigint | nu
     switch (m.kind) {
       case 'uniV3':
       case 'pancakeV3': {
+        // Same kind, other factory (SushiSwap, Ramses...): Uniswap's quoter would price a different pool.
+        const fac = m.kind === 'uniV3' ? P.uniswapV3!.factory : P.pancakeV3!.factory;
+        if (m.venueKey.toLowerCase() !== fac.toLowerCase() && m.kind === 'uniV3') return undefined;
         const q = m.kind === 'uniV3' ? P.uniswapV3!.quoterV2 : P.pancakeV3!.quoterV2;
         const r = await client.simulateContract({ address: q, abi: QV2, functionName: 'quoteExactInputSingle', args: [{ tokenIn: tin, tokenOut: tout, amountIn: amt, fee: m.feeTier, sqrtPriceLimitX96: 0n }], blockNumber: block });
         return r.result[0];
@@ -58,9 +62,14 @@ async function quote(pool: Pool, zf1: boolean, amt: bigint): Promise<bigint | nu
         const r = await client.simulateContract({ address: P.uniswapV4!.quoter, abi: QV4, functionName: 'quoteExactInputSingle', args: [{ poolKey: m.v4!.key, zeroForOne: zf1, exactAmount: amt, hookData: '0x' }], blockNumber: block });
         return r.result[0];
       }
+      case 'algebra': {
+        const r = await client.simulateContract({ address: P.camelotV3!.quoter, abi: QALG, functionName: 'quoteExactInputSingle', args: [tin, tout, amt, 0n], blockNumber: block });
+        return r.result[0];
+      }
       case 'aeroV2':
         return await client.readContract({ address: m.address, abi: AERO, functionName: 'getAmountOut', args: [amt, tin], blockNumber: block });
       case 'uniV2': {
+        if (m.venueKey.toLowerCase() !== P.uniswapV2!.factory.toLowerCase()) return undefined; // SushiSwap V2 etc.
         const r = await client.readContract({ address: P.uniswapV2!.router, abi: V2R, functionName: 'getAmountsOut', args: [amt, [tin, tout]], blockNumber: block });
         return r[1]!;
       }

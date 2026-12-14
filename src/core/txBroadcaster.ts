@@ -477,9 +477,13 @@ export class TxBroadcaster {
     const balance = c.balance();
     if (baseFee === undefined || number === undefined || balance === undefined) return undefined;
     const bps = this.checkBandBps(req);
+    // Only routes the contract can guard end to end: every pool price-checked (slot0 pools only).
+    // A Camelot / V2 / Curve / V4 leg has no on-chain check, so its trade is simulated first.
+    if (bps <= 0 || !plan.hops.every((h) => V3_LIKE.has(h.venue))) return undefined;
+    const pools = [...new Set(plan.hops.map((h) => h.pool))];
+    if (pools.length > MAX_PRICE_CHECKS) return undefined;
     const checks: PriceCheck[] = [];
-    if (bps > 0) {
-      const pools = [...new Set(plan.hops.filter((h) => V3_LIKE.has(h.venue)).map((h) => h.pool))].slice(0, MAX_PRICE_CHECKS);
+    {
       for (const pool of pools) {
         const sqrtP = sqrtAfterFeed.get(pool.toLowerCase()) ?? c.sqrt(pool);
         if (sqrtP === undefined) return undefined; // every V3 pool must be checked on the fast path

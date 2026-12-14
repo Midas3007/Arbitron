@@ -5,7 +5,7 @@ import { CircuitBreaker } from '../../src/core/circuitBreaker.js';
 import { UNIFIED_EXECUTOR_ABI } from '../../src/core/executorAbi.js';
 import { GasTracker } from '../../src/core/gasTracker.js';
 import { NonceManager } from '../../src/core/nonceManager.js';
-import { STRATEGY } from '../../src/core/planCodec.js';
+import { STRATEGY, VENUE } from '../../src/core/planCodec.js';
 import { StaticPriceSource } from '../../src/core/prices.js';
 import { TxBroadcaster, type BroadcasterConfig } from '../../src/core/txBroadcaster.js';
 import type { SimResult, Simulator } from '../../src/sim/simulator.js';
@@ -339,7 +339,7 @@ describe('TxBroadcaster', () => {
 
     it('stops for the day once misses have cost the budget, then uses the simulated path', async () => {
       let sims = 0;
-      const { b, stop } = harness({ includeOnSend: 0, revertedWith: gapGone }, { feedFastSend: { maxRevertUsdPerDay: 0.01 } }, undefined, {
+      const { b, stop } = harness({ includeOnSend: 0, revertedWith: gapGone }, { priceCheckToleranceBps: 10, feedFastSend: { maxRevertUsdPerDay: 0.01 } }, undefined, {
         simulator: { simulate: async () => (sims++, { ok: true, profit: 10_000_000n, gasUsed: 450_000n }) },
         cached,
         pendingFor: () => ({ tx, sqrtByPool: new Map() }),
@@ -368,12 +368,16 @@ describe('TxBroadcaster', () => {
         harness({ includeOnSend: 0 }, fast, undefined, { simulator, cached: { ...cached, sqrt: () => undefined }, pendingFor: pend }),
         harness({ includeOnSend: 0 }, fast, undefined, { simulator, cached }),
         harness({ includeOnSend: 0 }, fast, undefined, { simulator, cached, pendingFor: pend }),
+        harness({ includeOnSend: 0 }, fast, undefined, { simulator, cached, pendingFor: pend }),
       ];
+      // 5th: a Camelot (Algebra) leg, which the contract can't price-check.
+      const algebraReq = { ...feedReq, plan: { ...feedReq.plan, hops: feedReq.plan.hops.map((h, i) => (i === 1 ? { ...h, venue: VENUE.ALGEBRA, pool: `0x${'77'.repeat(20)}` as const } : h)) } };
+      const reqs = [feedReq, feedReq, feedReq, req, algebraReq]; // 4th: no engine estimate
       const outs = [];
-      for (const [i, r] of runs.entries()) outs.push(await r.b.submit(i === 3 ? req : feedReq)); // last: no engine estimate
+      for (const [i, r] of runs.entries()) outs.push(await r.b.submit(reqs[i]!));
       runs.forEach((r) => r.stop());
-      expect(outs.map((o) => (o.status === 'included' ? o.assessment.fast : o.status))).toEqual([false, false, false, false]);
-      expect(sims).toBe(4);
+      expect(outs.map((o) => (o.status === 'included' ? o.assessment.fast : o.status))).toEqual([false, false, false, false, false]);
+      expect(sims).toBe(5);
     });
   });
 
