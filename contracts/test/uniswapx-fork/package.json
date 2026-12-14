@@ -1,0 +1,7 @@
+{
+  "name": "uniswapx-fork-test",
+  "private": true,
+  "description": "Fork test for UniswapXFiller: orders built and signed with Uniswap's SDK, filled on an anvil fork of Arbitrum",
+  "scripts": { "test": "tsx forktest.ts" },
+  "dependencies": { "@uniswap/uniswapx-sdk": "4.0.1", "ethers": "^5.7.2", "tsx": "^4.0.0", "viem": "^2.0.0" }
+}
