@@ -233,6 +233,8 @@ export interface ChainRuntimeEnv {
   executor?: `0x${string}`;
   /** Public address of the execution wallet (no key). */
   executionWallet?: `0x${string}`;
+  /** <CHAIN>_TOKENS: watch only these registry symbols on this chain (empty = all). */
+  tokens?: string[];
 }
 
 export function assertNoSignerSecrets(env: NodeJS.ProcessEnv = process.env): void {
@@ -282,6 +284,7 @@ export function loadEngineEnv(env: NodeJS.ProcessEnv = process.env): EngineEnv {
       privateTxUrl: parsed.priv,
       executor: parsed.executor as `0x${string}` | undefined,
       executionWallet: parsed.wallet as `0x${string}` | undefined,
+      tokens: (env[`${upper}_TOKENS`] ?? '').split(',').map((x) => x.trim()).filter(Boolean),
     };
     if (parsed.executor && isRetiredExecutor(key, parsed.executor as `0x${string}`)) {
       throw new Error(`${upper}_EXECUTOR_ADDRESS ${parsed.executor} is a retired executor (src/config/registry/retired.ts)`);

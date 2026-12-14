@@ -34,6 +34,9 @@ export const TOKENS = {
     { symbol: 'wstETH', address: addr('0xc1CBa3fCea344f92D9239c08C0568f6F2F0ee452'), decimals: 18, class: 'lst', quirks: ['bridged'], maxTradeUsd: 100_000 },
     { symbol: 'weETH', address: addr('0x04C0599Ae5A44757c0af6F9eC3b93da8976c150A'), decimals: 18, class: 'lst', quirks: ['bridged'], maxTradeUsd: 50_000 },
     { symbol: 'AERO', address: addr('0x940181a94A35A4569E4529A3CDfB74e38FD98631'), decimals: 18, class: 'governance', quirks: [], maxTradeUsd: 25_000 },
+    { symbol: 'cNGN', address: addr('0x46C85152bFe9f96829aA94755D9f915F9B10EF5F'), decimals: 6, class: 'stable', quirks: ['blocklist', 'pausable', 'upgradeable'], maxTradeUsd: 5_000 },
+    { symbol: 'ZARP', address: addr('0xb755506531786C8aC63B756BaB1ac387bACB0C04'), decimals: 18, class: 'stable', quirks: ['blocklist', 'pausable', 'upgradeable'], maxTradeUsd: 5_000 },
+    { symbol: 'EURC', address: addr('0x60a3E35Cc302bFA44Cb288Bc5a4F316Fdb1adb42'), decimals: 6, class: 'stable', quirks: ['blocklist', 'pausable', 'upgradeable'], maxTradeUsd: 50_000 },
   ],
 
   arbitrum: [
@@ -57,6 +60,7 @@ export const TOKENS = {
     { symbol: 'GMX', address: addr('0xfc5A1A6EB076a2C7aD06eD22C90d7E710E35ad0a'), decimals: 18, class: 'governance', quirks: [], maxTradeUsd: 15_000 },
     { symbol: 'PENDLE', address: addr('0x0c880f6761F1af8d9Aa9C466984b80DAb9a8c9e8'), decimals: 18, class: 'governance', quirks: ['bridged'], maxTradeUsd: 15_000 },
     { symbol: 'UNI', address: addr('0xFa7F8980b0f1E64A2062791cc3b0871572f1F7f0'), decimals: 18, class: 'governance', quirks: ['bridged'], maxTradeUsd: 15_000 },
+    { symbol: 'MXNB', address: addr('0xF197FFC28c23E0309B5559e7a166f2c6164C80aA'), decimals: 6, class: 'stable', quirks: ['blocklist', 'pausable', 'upgradeable'], maxTradeUsd: 5_000 },
   ],
 
   // ------------------------------- templates -------------------------------

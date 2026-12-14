@@ -22,6 +22,7 @@ export interface Candidate extends TokenInfo {
 
 export const CANDIDATE_TOKENS: Record<'arbitrum' | 'base', readonly Candidate[]> = {
   arbitrum: [
+    { symbol: 'EURe', address: addr('0x0c06cCF38114ddfc35e07427B9424adcca9F44F8'), decimals: 18, class: 'stable', quirks: ['blocklist', 'upgradeable'], maxTradeUsd: 5_000, why: 'Euro (Monerium): EURe/USDC 0.05% Uniswap pool' },
     { symbol: 'ezETH', address: addr('0x2416092f143378750bb29b79eD961ab195CcEea5'), decimals: 18, class: 'lst', quirks: ['bridged'], maxTradeUsd: 25_000, why: 'ETH look-alike (restaking)' },
     { symbol: 'rsETH', address: addr('0x4186BFC76E2E237523CBC30FD220FE055156b41F'), decimals: 18, class: 'lst', quirks: ['bridged'], maxTradeUsd: 25_000, why: 'ETH look-alike (restaking)' },
     { symbol: 'tBTC', address: addr('0x6c84a8f1c29108F47a79964b5Fe888D4f4D0dE40'), decimals: 18, class: 'major', quirks: ['bridged'], maxTradeUsd: 25_000, why: 'BTC look-alike vs WBTC' },
@@ -29,7 +30,6 @@ export const CANDIDATE_TOKENS: Record<'arbitrum' | 'base', readonly Candidate[]>
     { symbol: 'GRAIL', address: addr('0x3d9907F9a368ad0a51Be60f7Da3b97cf940982D8'), decimals: 18, class: 'governance', quirks: [], maxTradeUsd: 10_000, why: "Camelot's token; deepest on Camelot pools; used by rival bots" },
   ],
   base: [
-    { symbol: 'EURC', address: addr('0x60a3E35Cc302bFA44Cb288Bc5a4F316Fdb1adb42'), decimals: 6, class: 'stable', quirks: ['blocklist', 'pausable', 'upgradeable'], maxTradeUsd: 50_000, why: 'Euro stablecoin vs USDC: a real FX price, so gaps open' },
     { symbol: 'LBTC', address: addr('0xecAc9C5F704e954931349Da37F60E39f515c11c1'), decimals: 8, class: 'major', quirks: ['upgradeable'], maxTradeUsd: 25_000, why: 'BTC look-alike vs cbBTC' },
     { symbol: 'tBTC', address: addr('0x236aa50979D5f3De3Bd1Eeb40E81137F22ab794b'), decimals: 18, class: 'major', quirks: ['bridged'], maxTradeUsd: 25_000, why: 'BTC look-alike vs cbBTC' },
     { symbol: 'wrsETH', address: addr('0xEDfa23602D0EC14714057867A78d01e94176BEA0'), decimals: 18, class: 'lst', quirks: ['bridged'], maxTradeUsd: 25_000, why: 'ETH look-alike (restaking)' },

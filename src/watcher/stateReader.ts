@@ -65,6 +65,7 @@ export const STATE_VIEW_ABI = parseAbi([
 export const V4_TIERS: readonly [number, number][] = [
   [100, 1],
   [500, 10],
+  [1500, 30], // e.g. Base cNGN/USDC
   [3000, 60],
   [10000, 200],
 ];

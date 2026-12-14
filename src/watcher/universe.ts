@@ -115,6 +115,8 @@ export interface UniverseOptions {
   client: PublicClient;
   protocols: ChainProtocols;
   tokens: readonly TokenInfo[];
+  /** Discover pools only among these (default: tokens). `tokens` are still all priced. */
+  poolTokens?: readonly TokenInfo[];
   weth: Address;
   oracle?: Address;
   minDepthUsd: number;
@@ -152,7 +154,7 @@ export async function buildUniverse(o: UniverseOptions): Promise<Universe> {
   const dc = o.discoveryClient ?? o.client;
   const dr = o.discoveryClient ? {} : o.reader;
   const t0 = Date.now();
-  const metas = await discoverPools({ client: dc, ...dr }, o.protocols, o.tokens.map((t) => t.address), o.weth);
+  const metas = await discoverPools({ client: dc, ...dr }, o.protocols, (o.poolTokens ?? o.tokens).map((t) => t.address), o.weth);
   o.logger.debug({ discovered: metas.length, ms: Date.now() - t0 }, 'pools discovered');
   const states = await fetchStates({ client: dc, ...dr }, o.protocols, metas, o.discoveryClient ? (o.discoveryBlock ?? block) : block, o.windowWords);
   const now = Date.now();

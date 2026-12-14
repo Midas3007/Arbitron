@@ -138,10 +138,13 @@ export const PROTOCOLS = {
       factories: [
         addr('0x5e7BB104d84c7CB9B682AaC2F3d509f5F406809A'), // original CL factory (router/quoter below bind to this one)
         addr('0xaDe65c38CD4849aDBA595a4323a8C7DdfE89716a'), // second CL factory
+        // Aero (Aerodrome + Velodrome, Oct 2026) CL factory: same getPool(t0, t1, tickSpacing) and
+        // pool interface, own voter 0x3824...4078. Hosts EURC/USDC, ZARP/USDC, CADC/USDC (read on chain 14 Dec).
+        addr('0x9CB220581b91b0C83223012FE69688b92aD07a76'),
       ],
       swapRouter: addr('0xBE6D8f0d05cC4be24d5167a3eF062215bE6D18a5'),
       quoter: addr('0x254cF9E1E6e233aa1AC962CB9B05b2cfeAaE15b0'),
-      tickSpacings: [1, 50, 100, 200, 2000],
+      tickSpacings: [1, 10, 50, 100, 200, 2000],
     },
     balancerV2: { vault: CANONICAL.balancerV2Vault },
     balancerV3: { vault: CANONICAL.balancerV3Vault },

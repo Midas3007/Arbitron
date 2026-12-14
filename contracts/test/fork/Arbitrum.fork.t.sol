@@ -119,6 +119,25 @@ contract ArbitrumForkTest is ForkFixture {
         assertEq(IERC20(USDT0).balanceOf(address(ex)), 0, "intermediate USDT0 left");
     }
 
+    /// 4-hop loop (14 Dec): v4 flash USDC -> WETH (UniV3, WETH cheap) -> USDT0 (UniV3) -> USDC.e (Curve 2pool) -> USDC (UniV3)
+    function test_fourHop_v4Flash_uniV3_uniV3_curve_uniV3() public {
+        _dislocateV3(uniWethUsdc, WETH, USDC, 150); // WETH cheap on UniV3 WETH/USDC
+        address uniWethUsdt0 = IV3FactoryView(uniV3Factory).getPool(WETH, USDT0, 500);
+        require(uniWethUsdt0 != address(0), "no WETH/USDT0 0.05% pool");
+        Hop[] memory h = new Hop[](4);
+        h[0] = _hopV3(Venue.UNIV3, uniV3Factory, uniWethUsdc, USDC, WETH, 500);
+        h[1] = _hopV3(Venue.UNIV3, uniV3Factory, uniWethUsdt0, WETH, USDT0, 500);
+        h[2] = _hopCurve(curve2pool, USDT0, USDCe, 1, 0);
+        h[3] = _hopV3(Venue.UNIV3, uniV3Factory, uniUsdcUsdce, USDCe, USDC, 100);
+        uint256[] memory sizes = _sizes(1e6, [uint256(500), 1_000, 2_500, 5_000, 10_000, 25_000]);
+        (uint256 profit, uint256 size, uint256 gasUsed) =
+            _executeBest(Strategy.TRIANGULAR, _plan(FlashSource.UNIV4, USDC, h), sizes);
+        _log("arb 4-hop v4-flash USDC->WETH->USDT0->USDC.e(Curve)->USDC", profit, size, gasUsed, 6);
+        assertEq(IERC20(WETH).balanceOf(address(ex)), 0, "intermediate WETH left");
+        assertEq(IERC20(USDT0).balanceOf(address(ex)), 0, "intermediate USDT0 left");
+        assertEq(IERC20(USDCe).balanceOf(address(ex)), 0, "intermediate USDC.e left");
+    }
+
     // ================================================================== ERC-4626 (Fluid)
 
     /// USDC -> fUSDC -> USDC -> WETH (UniV3, cheap) -> USDC (PancakeV3)

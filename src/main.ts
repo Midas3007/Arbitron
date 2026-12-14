@@ -80,7 +80,14 @@ async function startChain(key: ChainKey, env: EngineEnv, log: Logger, alerter: A
   const protocols = gate.protocols;
   // Morpho flash loans need an executor built with Morpho support (12 Dec contract change).
   const waterfall = FLASH_LOAN_WATERFALL[key].filter((s) => s.kind !== 'morphoBlue' || gate.morpho);
-  const tokens: readonly TokenInfo[] = gate.tokens;
+  // <CHAIN>_TOKENS narrows a chain to a few tokens (e.g. Base FX only), which keeps its data use small.
+  const only = rt.tokens?.length ? new Set(rt.tokens.map((x) => x.toLowerCase())) : null;
+  if (only) {
+    const unknown = rt.tokens!.filter((x) => !TOKENS[key].some((t) => t.symbol.toLowerCase() === x.toLowerCase()));
+    if (unknown.length) clog.warn({ unknown }, `${key.toUpperCase()}_TOKENS lists symbols not in the registry; ignored`);
+  }
+  const tokens: readonly TokenInfo[] = only ? gate.tokens.filter((t) => only.has(t.symbol.toLowerCase())) : gate.tokens;
+  if (only) clog.info({ tokens: tokens.map((t) => t.symbol) }, 'token list narrowed by env');
   // 4-hop loops only if the deployed executor accepts them (older ones reject anything but 3 hops).
   const fourHop = env.STRATEGY_4HOP && (await executorAcceptsFourHop(client, rt.executor, rt.executionWallet, tokens));
   if (env.STRATEGY_4HOP && !fourHop) clog.warn('4-hop loops off: the executor does not accept them (redeploy needed)');
@@ -88,7 +95,11 @@ async function startChain(key: ChainKey, env: EngineEnv, log: Logger, alerter: A
   const universe = await buildUniverse({
     client,
     protocols,
-    tokens,
+    // A narrowed chain still prices the wrapped native token (gas costs), without watching its pools.
+    tokens: only && !tokens.some((t) => t.address.toLowerCase() === cfg.wrappedNative.toLowerCase())
+      ? [...tokens, ...gate.tokens.filter((t) => t.address.toLowerCase() === cfg.wrappedNative.toLowerCase())]
+      : tokens,
+    poolTokens: tokens,
     weth: cfg.wrappedNative,
     oracle: protocols.aaveV3?.oracle,
     minDepthUsd: env.MIN_POOL_DEPTH_USD,
