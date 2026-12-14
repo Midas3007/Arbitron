@@ -22,13 +22,9 @@ export interface Candidate extends TokenInfo {
 
 export const CANDIDATE_TOKENS: Record<'arbitrum' | 'base', readonly Candidate[]> = {
   arbitrum: [
-    { symbol: 'rETH', address: addr('0xEC70Dcb4A1EFa46b8F2D97C310C9c4790ba5ffA8'), decimals: 18, class: 'lst', quirks: ['bridged'], maxTradeUsd: 50_000, why: 'ETH look-alike that drifts from WETH' },
     { symbol: 'ezETH', address: addr('0x2416092f143378750bb29b79eD961ab195CcEea5'), decimals: 18, class: 'lst', quirks: ['bridged'], maxTradeUsd: 25_000, why: 'ETH look-alike (restaking)' },
     { symbol: 'rsETH', address: addr('0x4186BFC76E2E237523CBC30FD220FE055156b41F'), decimals: 18, class: 'lst', quirks: ['bridged'], maxTradeUsd: 25_000, why: 'ETH look-alike (restaking)' },
     { symbol: 'tBTC', address: addr('0x6c84a8f1c29108F47a79964b5Fe888D4f4D0dE40'), decimals: 18, class: 'major', quirks: ['bridged'], maxTradeUsd: 25_000, why: 'BTC look-alike vs WBTC' },
-    { symbol: 'GMX', address: addr('0xfc5A1A6EB076a2C7aD06eD22C90d7E710E35ad0a'), decimals: 18, class: 'governance', quirks: [], maxTradeUsd: 15_000, why: 'Active native token; used by rival bots in the 12 Dec count' },
-    { symbol: 'PENDLE', address: addr('0x0c880f6761F1af8d9Aa9C466984b80DAb9a8c9e8'), decimals: 18, class: 'governance', quirks: ['bridged'], maxTradeUsd: 15_000, why: 'Used by rival bots in the 12 Dec count' },
-    { symbol: 'UNI', address: addr('0xFa7F8980b0f1E64A2062791cc3b0871572f1F7f0'), decimals: 18, class: 'governance', quirks: ['bridged'], maxTradeUsd: 15_000, why: 'Used by rival bots in the 12 Dec count' },
     { symbol: 'LDO', address: addr('0x13Ad51ed4F1B7e9Dc168d8a00cB3f4dDD85EfA60'), decimals: 18, class: 'governance', quirks: ['bridged'], maxTradeUsd: 15_000, why: 'Used by rival bots in the 12 Dec count' },
     { symbol: 'GRAIL', address: addr('0x3d9907F9a368ad0a51Be60f7Da3b97cf940982D8'), decimals: 18, class: 'governance', quirks: [], maxTradeUsd: 10_000, why: "Camelot's token; deepest on Camelot pools; used by rival bots" },
   ],

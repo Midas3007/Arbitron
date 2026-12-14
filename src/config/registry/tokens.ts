@@ -53,6 +53,10 @@ export const TOKENS = {
     { symbol: 'LINK', address: addr('0xf97f4df75117a78c1A5a0DBb814Af92458539FB4'), decimals: 18, class: 'governance', quirks: ['bridged'], maxTradeUsd: 50_000 },
     { symbol: 'GHO', address: addr('0x7dfF72693f6A4149b17e7C6314655f6A9F7c8B33'), decimals: 18, class: 'stable', quirks: ['bridged', 'upgradeable'], maxTradeUsd: 25_000, notes: 'Thin on Arbitrum: one ~$35k Uniswap V3 pool vs USDC.' },
     { symbol: 'AAVE', address: addr('0xba5DdD1f9d7F570dc94a51479a000E3BCE967196'), decimals: 18, class: 'governance', quirks: ['bridged'], maxTradeUsd: 25_000 },
+    { symbol: 'rETH', address: addr('0xEC70Dcb4A1EFa46b8F2D97C310C9c4790ba5ffA8'), decimals: 18, class: 'lst', quirks: ['bridged'], maxTradeUsd: 50_000 },
+    { symbol: 'GMX', address: addr('0xfc5A1A6EB076a2C7aD06eD22C90d7E710E35ad0a'), decimals: 18, class: 'governance', quirks: [], maxTradeUsd: 15_000 },
+    { symbol: 'PENDLE', address: addr('0x0c880f6761F1af8d9Aa9C466984b80DAb9a8c9e8'), decimals: 18, class: 'governance', quirks: ['bridged'], maxTradeUsd: 15_000 },
+    { symbol: 'UNI', address: addr('0xFa7F8980b0f1E64A2062791cc3b0871572f1F7f0'), decimals: 18, class: 'governance', quirks: ['bridged'], maxTradeUsd: 15_000 },
   ],
 
   // ------------------------------- templates -------------------------------
