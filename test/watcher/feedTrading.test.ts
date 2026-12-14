@@ -66,11 +66,13 @@ describe('feed trading: speculative pool state', () => {
     // Garbage bytes are counted, not thrown.
     await s.onFlagged({ seq: 2, hash: `0x${'ee'.repeat(32)}`, raw: new Uint8Array([1, 2, 3]) });
     expect(s.stats.undecodable).toBe(1);
-    expect(s.summaryLine(3)).toMatch(/^Feed trading: 1 swaps simulated .* 1 moved our pools, 0 failed, 0 skipped while busy; 3 tries priced behind a feed swap$/);
+    expect(s.summaryLine({ behindFeed: 3, fastSent: 2, fastWon: 1, fastReverted: 1, fastRevertUsdToday: 0.02 }, 0.5)).toMatch(
+      /^Feed trading: 1 swaps simulated .* 1 moved our pools; not usable: 0 swaps that revert, 0 RPC errors, 0 skipped while busy; 3 tries priced behind a feed swap; fast sends 2 \(1 won, 1 missed, \$0\.02 of \$0\.50 miss budget used today\)$/,
+    );
   });
 
   it('status says plainly when every simulation fails (RPC without eth_simulateV1)', async () => {
-    const s = new FeedSpeculator({ client: {} as never, logger: nullLogger, watcher: { applySpeculative: () => [] }, simulate: async () => ({ ok: false, logs: [] }) });
+    const s = new FeedSpeculator({ client: {} as never, logger: nullLogger, watcher: { applySpeculative: () => [] }, simulate: async () => { throw new Error('method not found'); } });
     expect(s.summaryLine()).toBe('Feed trading: on, no flagged swaps yet');
     const { privateKeyToAccount } = await import('viem/accounts');
     const raw = await privateKeyToAccount(`0x${'11'.repeat(32)}`).signTransaction({ chainId: 42161, type: 'eip1559', to: `0x${'cc'.repeat(20)}`, data: '0x', nonce: 0, gas: 21_000n, maxFeePerGas: 1n, maxPriorityFeePerGas: 0n });

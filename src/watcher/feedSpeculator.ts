@@ -40,7 +40,7 @@ const pct = (xs: number[], q: number) => {
 };
 
 export class FeedSpeculator {
-  readonly stats = { flagged: 0, simulated: 0, simFailed: 0, noPoolLogs: 0, applied: 0, dropped: 0, undecodable: 0 };
+  readonly stats = { flagged: 0, simulated: 0, simFailed: 0, swapReverts: 0, rpcErrors: 0, noPoolLogs: 0, applied: 0, dropped: 0, undecodable: 0 };
   private inFlight = 0;
   private simMs: number[] = [];
   private readonly clock: () => number;
@@ -73,7 +73,9 @@ export class FeedSpeculator {
       this.simMs.push(this.clock() - t0);
       if (this.simMs.length > 2_000) this.simMs = this.simMs.slice(-2_000);
       if (!sim.ok) {
+        // The feed tx itself reverts (slippage, a rival bot's failed try): nothing to trade behind.
         this.stats.simFailed++;
+        this.stats.swapReverts++;
         return;
       }
       this.stats.simulated++;
@@ -82,7 +84,11 @@ export class FeedSpeculator {
       else this.stats.noPoolLogs++;
     } catch (e) {
       this.stats.simFailed++;
-      this.o.logger.debug({ err: (e as Error).message.split('\n')[0] }, 'feed tx simulation failed');
+      this.stats.rpcErrors++;
+      const err = (e as Error).message.split('\n')[0];
+      // The first few at info so the cause shows in the Railway log; the rest at debug.
+      if (this.stats.rpcErrors <= 5) this.o.logger.info({ err }, 'feed tx simulation: RPC error');
+      else this.o.logger.debug({ err }, 'feed tx simulation: RPC error');
     } finally {
       this.inFlight--;
     }
@@ -98,12 +104,16 @@ export class FeedSpeculator {
   };
 
   /** One line for Telegram /status. `behindFeed`: tries the broadcaster priced after a feed swap. */
-  summaryLine(behindFeed?: number): string {
+  summaryLine(b?: { behindFeed: number; fastSent: number; fastWon: number; fastReverted: number; fastRevertUsdToday: number }, fastCapUsd?: number): string {
     const s = this.stats;
     if (!s.flagged) return 'Feed trading: on, no flagged swaps yet';
-    if (!s.simulated && s.simFailed) return `Feed trading: NOT WORKING, all ${s.simFailed} simulations failed (does the Arbitrum RPC support eth_simulateV1?)`;
-    const tail = behindFeed === undefined ? '' : `; ${behindFeed} tries priced behind a feed swap`;
-    return `Feed trading: ${s.simulated} swaps simulated ahead of their block in ${pct(this.simMs, 0.5) ?? '?'} ms median (p90 ${pct(this.simMs, 0.9) ?? '?'} ms), ${s.applied} moved our pools, ${s.simFailed} failed, ${s.dropped} skipped while busy${tail}`;
+    if (!s.simulated && s.rpcErrors && !s.swapReverts) return `Feed trading: NOT WORKING, all ${s.rpcErrors} simulations hit RPC errors (does the Arbitrum RPC support eth_simulateV1?)`;
+    let tail = '';
+    if (b) {
+      tail = `; ${b.behindFeed} tries priced behind a feed swap`;
+      if (fastCapUsd !== undefined) tail += `; fast sends ${b.fastSent} (${b.fastWon} won, ${b.fastReverted} missed, $${b.fastRevertUsdToday.toFixed(2)} of $${fastCapUsd.toFixed(2)} miss budget used today)`;
+    }
+    return `Feed trading: ${s.simulated} swaps simulated ahead of their block in ${pct(this.simMs, 0.5) ?? '?'} ms median (p90 ${pct(this.simMs, 0.9) ?? '?'} ms), ${s.applied} moved our pools; not usable: ${s.swapReverts} swaps that revert, ${s.rpcErrors} RPC errors, ${s.dropped} skipped while busy${tail}`;
   }
 
   statusFields(): Record<string, unknown> {

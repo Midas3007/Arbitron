@@ -42,7 +42,7 @@ import { LiquidationWorker } from './workers/liquidationWorker.js';
 import { ChainWatcher } from './watcher/chainWatcher.js';
 import { PollFeed, WsFeed, type Feed } from './watcher/feeds.js';
 import { buildUniverse, derivePoolPrices, refreshOraclePrices } from './watcher/universe.js';
-import { parseAbi, zeroAddress } from 'viem';
+import { parseAbi, zeroAddress, type Address } from 'viem';
 
 const OWNERSHIP_ABI = parseAbi(['function owner() view returns (address)', 'function pendingOwner() view returns (address)', 'function isOperator(address) view returns (bool)']);
 
@@ -136,6 +136,7 @@ async function startChain(key: ChainKey, env: EngineEnv, log: Logger, alerter: A
   let submitter: Submitter;
   let mode: 'watch-only' | 'dry-run' | 'live';
   let broadcaster: TxBroadcaster | undefined;
+  let walletWei: bigint | undefined; // gas wallet balance, refreshed every minute (fast feed path)
   let revm: RevmSidecarSimulator | undefined;
   let breaker: CircuitBreaker | undefined;
   let race: RaceMeter | undefined;
@@ -188,6 +189,16 @@ async function startChain(key: ChainKey, env: EngineEnv, log: Logger, alerter: A
       bidContext: (pools, grossUsd) => race?.bidContext(pools, grossUsd, env.TIP_CONTESTED_WINDOW_MIN * 60_000) ?? {},
       // Feed trading (TODO §6): routes priced after a pending feed tx are simulated after it.
       pendingFor: key === 'arbitrum' && env.ARBITRUM_FEED_TRADING ? (pools) => watcher.pendingFor(pools) : undefined,
+      // Fast feed path (FEED_FAST_SEND): inputs read from memory instead of the RPC.
+      cached: {
+        baseFee: () => (watcher.head && watcher.headAgeMs() <= cfg.maxHeadAgeMs ? watcher.head.baseFeePerGas : undefined),
+        blockNumber: () => watcher.head?.number,
+        balance: () => walletWei,
+        sqrt: (pool) => {
+          const p = watcher.poolByAddress(pool as Address);
+          return p && watcher.isFresh(p) && p.state?.type === 'cl' ? p.state.sqrtPriceX96 : undefined;
+        },
+      },
       chain: cfg,
       client,
       simulator,
@@ -419,7 +430,8 @@ async function startChain(key: ChainKey, env: EngineEnv, log: Logger, alerter: A
   if (rt.executionWallet) {
     const wallet = rt.executionWallet;
     const checkWallet = async () => {
-      walletEth = Number(await client.getBalance({ address: wallet })) / 1e18;
+      walletWei = await client.getBalance({ address: wallet });
+      walletEth = Number(walletWei) / 1e18;
       if (walletEth < env.LOW_GAS_BALANCE_ETH) {
         alerter.send(`lowgas:${key}`, 'warn', `${key} gas wallet low: ${walletEth.toFixed(4)} ETH (alert below ${env.LOW_GAS_BALANCE_ETH}). Top it up.`);
       } else alerter.clear(`lowgas:${key}`);
@@ -495,7 +507,7 @@ async function startChain(key: ChainKey, env: EngineEnv, log: Logger, alerter: A
         `Gas wallet: ${walletEth === undefined ? 'unknown' : walletEth.toFixed(4) + ' ETH'}`,
         liqLine(liq),
         ...(seqFeed ? [seqFeed.summaryLine()] : []),
-        ...(feedSpec ? [feedSpec.summaryLine(broadcaster?.stats.behindFeed)] : []),
+        ...(feedSpec ? [feedSpec.summaryLine(broadcaster?.stats, env.FEED_FAST_SEND ? env.FEED_FAST_MAX_REVERT_USD_PER_DAY : undefined)] : []),
         halt ? `Circuit breaker: HALTED (${halt})` : 'Circuit breaker: ok',
         breakerCounts(breaker),
       ].join('\n');

@@ -63,6 +63,13 @@ export interface BroadcasterConfig {
    * Wider = fewer trades aborted by unrelated small swaps, but more full-cost reverts when beaten.
    */
   priceCheckToleranceBps?: number;
+  /**
+   * Feed trades (a route priced after a sequencer-feed tx) skip the simulation and send on the
+   * engine's own price, with every input read from memory: no RPC round trip before signing.
+   * The on-chain price checks and profit floor still guard the trade; a miss costs only gas.
+   * Off for the rest of the UTC day once reverted fast trades have cost `maxRevertUsdPerDay`.
+   */
+  feedFastSend?: { maxRevertUsdPerDay: number };
 }
 
 export interface BroadcasterDeps {
@@ -95,6 +102,8 @@ export interface BroadcasterDeps {
   pendingFor?: (pools: readonly string[]) => { tx: { hash: Hex; from: Address; to: Address | null; data: Hex; value: bigint; gas: bigint }; sqrtByPool: Map<string, bigint> } | 'conflict' | undefined;
   /** Race-meter view for the bid policy: is a route's pool contested, what do rivals pay there. */
   bidContext?: (pools: readonly string[], grossUsd: number) => { contested?: boolean; rivalCostPct?: number };
+  /** In-memory reads for the fast feed path (feedFastSend). undefined = not known: take the normal path. */
+  cached?: { baseFee(): bigint | undefined; blockNumber(): bigint | undefined; balance(): bigint | undefined; sqrt(pool: string): bigint | undefined };
   /** Injectable for tests. */
   send?: (rawTx: Hex) => Promise<Hex>;
   clock?: () => number;
@@ -116,6 +125,8 @@ export interface ExecutionRequest {
   amountUsd?: number;
   /** Block whose state the opportunity was priced on. */
   block?: bigint;
+  /** The engine's gas estimate for the route (units); used when the fast feed path skips the simulation. */
+  expectedGas?: bigint;
 }
 
 /** Field notes §4: where the milliseconds go, per trade. */
@@ -148,6 +159,8 @@ export interface Assessment {
   routeKey: string;
   /** True if the final plan carries at least one on-chain price check. */
   checked: boolean;
+  /** Sent on the fast feed path: priced from memory, not simulated. */
+  fast?: boolean;
   timing: Timing;
 }
 
@@ -192,10 +205,12 @@ export function sendErrorMessages(e: unknown): string[] {
 }
 
 export class TxBroadcaster {
-  readonly stats = { behindFeed: 0, submitted: 0, skipped: 0, dryRun: 0, dryRunNetUsd: 0, included: 0, reverted: 0, realizedNetUsd: 0 };
+  readonly stats = { behindFeed: 0, fastSent: 0, fastWon: 0, fastReverted: 0, fastRevertUsdToday: 0, submitted: 0, skipped: 0, dryRun: 0, dryRunNetUsd: 0, included: 0, reverted: 0, realizedNetUsd: 0 };
   private readonly clock: () => number;
   private readonly inFlightPools = new Set<string>();
   private readonly gasTracker: GasTracker;
+  private fastDay = '';
+  private fastOffLogged = false;
 
   constructor(private readonly d: BroadcasterDeps) {
     this.clock = d.clock ?? Date.now;
@@ -265,6 +280,7 @@ export class TxBroadcaster {
     if (!release) return this.skip(req, 'no in-flight slot free');
     for (const p of pools) this.inFlightPools.add(p);
     try {
+      if (a.fast) this.stats.fastSent++;
       return await this.sendAndTrack(req, token, a);
     } finally {
       for (const p of pools) this.inFlightPools.delete(p);
@@ -285,14 +301,24 @@ export class TxBroadcaster {
     if (pend) this.stats.behindFeed++;
     if (pend) this.d.logger.debug({ id: req.id, after: pend.tx.hash }, 'pricing after a sequencer-feed transaction');
 
-    const [sim, block, tokenUsd, nativeUsd, balance, autoChecks] = await Promise.all([
-      simulator.simulate({ from: this.d.wallet, to: this.d.executor, data: draftData, preceding: pend?.tx }),
-      client.getBlock({ blockTag: 'latest' }),
-      prices.usd(token.address),
-      prices.usd(chain.wrappedNative),
-      client.getBalance({ address: this.d.wallet }),
-      req.plan.checks.length > 0 ? Promise.resolve(req.plan.checks) : this.autoPriceChecks(req.plan, pend?.sqrtByPool),
-    ]);
+    const fast = pend ? this.fastInputs(req, draft, pend.sqrtByPool) : undefined;
+    const [sim, block, tokenUsd, nativeUsd, balance, autoChecks] = fast
+      ? await Promise.all([
+          Promise.resolve(fast.sim),
+          Promise.resolve(fast.block),
+          prices.usd(token.address),
+          prices.usd(chain.wrappedNative),
+          Promise.resolve(fast.balance),
+          Promise.resolve(fast.checks),
+        ])
+      : await Promise.all([
+          simulator.simulate({ from: this.d.wallet, to: this.d.executor, data: draftData, preceding: pend?.tx }),
+          client.getBlock({ blockTag: 'latest' }),
+          prices.usd(token.address),
+          prices.usd(chain.wrappedNative),
+          client.getBalance({ address: this.d.wallet }),
+          req.plan.checks.length > 0 ? Promise.resolve(req.plan.checks) : this.autoPriceChecks(req.plan, pend?.sqrtByPool),
+        ]);
     if (!sim.ok) return this.skip(req, `simulation reverted: ${sim.error}`);
     if (req.expectedProfit !== undefined && req.expectedProfit > 0n) {
       // Engine model vs the real execution. Non-zero drift means the watcher's state was behind
@@ -395,12 +421,67 @@ export class TxBroadcaster {
       data: encodeExecute(req.strategyId, plan),
       routeKey,
       checked,
+      fast: fast !== undefined,
       timing: {
         dataAgeMs: req.dataAgeMs,
         pickToSubmitMs: req.pickedAt !== undefined ? t0 - req.pickedAt : undefined,
         assessMs: this.clock() - t0,
         blockAtSend: block.number ?? undefined,
       },
+    };
+  }
+
+  /** UTC day key; resets the fast path's revert budget at midnight UTC. */
+  private fastBudgetLeft(): boolean {
+    const day = new Date(this.clock()).toISOString().slice(0, 10);
+    if (day !== this.fastDay) {
+      this.fastDay = day;
+      this.stats.fastRevertUsdToday = 0;
+      this.fastOffLogged = false;
+    }
+    return this.stats.fastRevertUsdToday < (this.d.cfg.feedFastSend?.maxRevertUsdPerDay ?? 0);
+  }
+
+  /**
+   * Inputs for a feed trade with no RPC round trip: the engine's own profit and gas, the head's
+   * base fee, the last known wallet balance, and price checks from the pools' in-memory prices
+   * (after the feed tx). undefined = something is missing or the day's budget is spent: take the
+   * normal, simulated path.
+   */
+  private fastInputs(req: ExecutionRequest, plan: Plan, sqrtAfterFeed: Map<string, bigint>) {
+    const c = this.d.cached;
+    if (!this.d.cfg.feedFastSend || !c || this.d.cfg.dryRun) return undefined;
+    if (!req.expectedProfit || req.expectedProfit <= 0n || !req.expectedGas) return undefined;
+    if (!this.fastBudgetLeft()) {
+      if (!this.fastOffLogged) {
+        this.fastOffLogged = true;
+        this.d.logger.warn({ spentUsd: this.stats.fastRevertUsdToday.toFixed(4) }, 'fast feed trades off for the rest of the UTC day: revert budget spent');
+      }
+      return undefined;
+    }
+    const baseFee = c.baseFee();
+    const number = c.blockNumber();
+    const balance = c.balance();
+    if (baseFee === undefined || number === undefined || balance === undefined) return undefined;
+    const bps = this.d.cfg.priceCheckToleranceBps ?? 0;
+    const checks: PriceCheck[] = [];
+    if (bps > 0) {
+      const pools = [...new Set(plan.hops.filter((h) => V3_LIKE.has(h.venue)).map((h) => h.pool))].slice(0, MAX_PRICE_CHECKS);
+      for (const pool of pools) {
+        const sqrtP = sqrtAfterFeed.get(pool.toLowerCase()) ?? c.sqrt(pool);
+        if (sqrtP === undefined) return undefined; // every V3 pool must be checked on the fast path
+        const { min, max } = sqrtBand(sqrtP, bps);
+        checks.push({ pool, minSqrtPriceX96: min, maxSqrtPriceX96: max });
+      }
+    }
+    const routeKey = GasTracker.routeKey(plan.flashSource, plan.hops.map((h) => h.venue));
+    // Unsimulated: pad the gas by half. It only raises the profit floor and the gas limit.
+    const gasUsed = (this.gasTracker.estimate(routeKey, req.expectedGas) * 3n) / 2n;
+    return {
+      sim: { ok: true as const, profit: req.expectedProfit, gasUsed },
+      block: { baseFeePerGas: baseFee, number },
+      balance,
+      checks: checks as readonly PriceCheck[],
     };
   }
 
@@ -636,6 +717,13 @@ export class TxBroadcaster {
       revertWhy = c.why;
     }
     this.d.breaker.record({ kind, gasCostUsd, profitUsd });
+    if (a.fast && !isCancel) {
+      if (reverted) {
+        this.fastBudgetLeft(); // roll the day over first
+        this.stats.fastReverted++;
+        this.stats.fastRevertUsdToday += gasCostUsd;
+      } else this.stats.fastWon++;
+    }
     if (!reverted && !isCancel) this.gasTracker.record(a.routeKey, receipt.gasUsed);
     this.stats.included++;
     if (reverted) this.stats.reverted++;

@@ -294,6 +294,72 @@ describe('TxBroadcaster', () => {
     expect(out2.status).toBe('skipped');
   });
 
+  describe('fast feed path (FEED_FAST_SEND)', () => {
+    const q = 79_228_162_514_264_337_593_543_950_336n;
+    const tx = { hash: `0x${'ab'.repeat(32)}` as Hex, from: ANVIL_ADDR, to: POOL, data: '0x' as Hex, value: 0n, gas: 100_000n };
+    const feedReq = { ...req, expectedProfit: 10_000_000n, expectedGas: 400_000n };
+    const cached = { baseFee: () => 5_000_000n, blockNumber: () => 7n, balance: () => 10n ** 18n, sqrt: () => q };
+    const noSim: Simulator = { simulate: async () => { throw new Error('the fast path must not simulate'); } };
+    const gapGone = new RawContractError({ data: encodeErrorResult({ abi: UNIFIED_EXECUTOR_ABI, errorName: 'GapGone', args: [POOL, 1n, 2n, 3n] }) });
+
+    it('sends a feed trade without simulating, with price checks from memory', async () => {
+      const { b, sent, stop } = harness({ includeOnSend: 0 }, { priceCheckToleranceBps: 10, feedFastSend: { maxRevertUsdPerDay: 0.5 } }, undefined, {
+        simulator: noSim,
+        cached,
+        pendingFor: () => ({ tx, sqrtByPool: new Map([[POOL.toLowerCase(), q * 2n]]) }),
+      });
+      const out = await b.submit(feedReq);
+      stop();
+      if (out.status !== 'included') throw new Error(out.status);
+      expect(out.assessment.fast).toBe(true);
+      expect(out.assessment.checked).toBe(true);
+      const c = out.assessment.plan.checks.find((x) => x.pool === POOL)!;
+      expect(c.minSqrtPriceX96 < q * 2n && c.maxSqrtPriceX96 > q * 2n).toBe(true); // price after the feed tx
+      expect(out.assessment.gasUsed).toBe(600_000n); // unsimulated: engine gas + 50%
+      expect(sent).toHaveLength(1);
+      expect(b.stats).toMatchObject({ fastSent: 1, fastWon: 1, fastReverted: 0 });
+    });
+
+    it('stops for the day once misses have cost the budget, then uses the simulated path', async () => {
+      let sims = 0;
+      const { b, stop } = harness({ includeOnSend: 0, revertedWith: gapGone }, { feedFastSend: { maxRevertUsdPerDay: 0.01 } }, undefined, {
+        simulator: { simulate: async () => (sims++, { ok: true, profit: 10_000_000n, gasUsed: 450_000n }) },
+        cached,
+        pendingFor: () => ({ tx, sqrtByPool: new Map() }),
+      });
+      const first = await b.submit(feedReq);
+      if (first.status !== 'included') throw new Error(first.status);
+      expect(first.assessment.fast).toBe(true);
+      expect(first.outcome).toBe('lost-race'); // a miss is a lost race, not a fault
+      expect(b.stats.fastRevertUsdToday).toBeGreaterThan(0.01); // ~ $0.011 of gas
+      // The harness mines only the first send, so the second ends 'stuck'; what matters is how it was priced.
+      const second = await b.submit({ ...feedReq, id: 'opp-2' });
+      stop();
+      if (!('assessment' in second)) throw new Error(second.status);
+      expect(second.assessment.fast).toBe(false);
+      expect(sims).toBeGreaterThanOrEqual(1); // simulated (and re-simulated on gas bumps)
+      expect(b.stats.fastSent).toBe(1);
+    });
+
+    it('takes the simulated path when anything is missing from memory, or with no feed tx', async () => {
+      let sims = 0;
+      const simulator: Simulator = { simulate: async () => (sims++, { ok: true, profit: 10_000_000n, gasUsed: 450_000n }) };
+      const fast = { feedFastSend: { maxRevertUsdPerDay: 0.5 }, priceCheckToleranceBps: 10 };
+      const pend = () => ({ tx, sqrtByPool: new Map() });
+      const runs = [
+        harness({ includeOnSend: 0 }, fast, undefined, { simulator, cached: { ...cached, balance: () => undefined }, pendingFor: pend }),
+        harness({ includeOnSend: 0 }, fast, undefined, { simulator, cached: { ...cached, sqrt: () => undefined }, pendingFor: pend }),
+        harness({ includeOnSend: 0 }, fast, undefined, { simulator, cached }),
+        harness({ includeOnSend: 0 }, fast, undefined, { simulator, cached, pendingFor: pend }),
+      ];
+      const outs = [];
+      for (const [i, r] of runs.entries()) outs.push(await r.b.submit(i === 3 ? req : feedReq)); // last: no engine estimate
+      runs.forEach((r) => r.stop());
+      expect(outs.map((o) => (o.status === 'included' ? o.assessment.fast : o.status))).toEqual([false, false, false, false]);
+      expect(sims).toBe(4);
+    });
+  });
+
   it('bid policy: skips where rivals pay too much; contested share sets the tip', async () => {
     const policy = { contestedWindowMs: 3_600_000, rivalSkipCostPct: 60, contestedShareBps: 2_000 };
     const { b, stop } = harness({}, { dryRun: true, bidPolicy: policy }, undefined, { bidContext: () => ({ contested: true, rivalCostPct: 80 }) });

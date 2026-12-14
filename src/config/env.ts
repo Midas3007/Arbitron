@@ -188,6 +188,14 @@ const engineSchema = z.object({
    * eth_simulateV1. Off by default: the feed is then only measured.
    */
   ARBITRUM_FEED_TRADING: bool.default(false),
+  /**
+   * Feed trades skip the second check (the simulation of our trade after the feed swap) and send
+   * on the engine's own price, saving one RPC round trip. The contract's price checks and profit
+   * floor still refuse any losing trade; a miss costs only gas. Stops for the rest of the UTC day
+   * once reverted fast trades have cost FEED_FAST_MAX_REVERT_USD_PER_DAY in gas.
+   */
+  FEED_FAST_SEND: bool.default(true),
+  FEED_FAST_MAX_REVERT_USD_PER_DAY: z.coerce.number().min(0).max(100).default(0.5),
   /** Receipt reads per minute for the race meter (it never competes with trading beyond this). */
   RACE_MAX_RECEIPTS_PER_MIN: z.coerce.number().int().min(1).max(3_000).default(120),
   /** Rival fills at or above this gross USD get a missed-gap record. */

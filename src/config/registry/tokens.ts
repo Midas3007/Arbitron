@@ -61,6 +61,11 @@ export const TOKENS = {
     { symbol: 'PENDLE', address: addr('0x0c880f6761F1af8d9Aa9C466984b80DAb9a8c9e8'), decimals: 18, class: 'governance', quirks: ['bridged'], maxTradeUsd: 15_000 },
     { symbol: 'UNI', address: addr('0xFa7F8980b0f1E64A2062791cc3b0871572f1F7f0'), decimals: 18, class: 'governance', quirks: ['bridged'], maxTradeUsd: 15_000 },
     { symbol: 'MXNB', address: addr('0xF197FFC28c23E0309B5559e7a166f2c6164C80aA'), decimals: 6, class: 'stable', quirks: ['blocklist', 'pausable', 'upgradeable'], maxTradeUsd: 5_000 },
+    // BTC look-alikes and EVA, 5 pools each on supported venues (CoinGecko onchain + a dry-run
+    // universe, 14 Dec 2026); transfers checked on chain (plain, no fee). $5,000 cap each.
+    { symbol: 'cbBTC', address: addr('0xcbB7C0000aB88B473b1f5aFd9ef808440eed33Bf'), decimals: 8, class: 'major', quirks: ['upgradeable', 'blocklist'], maxTradeUsd: 5_000, notes: 'BTC look-alike: 11 cbBTC/WBTC pools (Uniswap V3 $1.2M, V4, Pancake)' },
+    { symbol: 'EVA', address: addr('0x45D9831d8751B2325f3DBf48db748723726e1C8c'), decimals: 18, class: 'governance', quirks: [], maxTradeUsd: 5_000, notes: 'EVA/WBTC on Uniswap V3 ($2.9M, $103k), Pancake V3 ($775k), V4' },
+    { symbol: 'tBTC', address: addr('0x6c84a8f1c29108F47a79964b5Fe888D4f4D0dE40'), decimals: 18, class: 'major', quirks: ['bridged'], maxTradeUsd: 5_000, notes: 'BTC look-alike vs WBTC' },
   ],
 
   // ------------------------------- templates -------------------------------

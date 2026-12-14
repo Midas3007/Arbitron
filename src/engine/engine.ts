@@ -61,6 +61,8 @@ export interface Opportunity {
   dataAgeMs: number;
   /** Exact predicted profit in flash-token units at the state we hold. */
   expectedProfit: bigint;
+  /** Gas estimate for the route (units), from ENGINE_GAS_BASE / ENGINE_GAS_PER_HOP. */
+  gas: bigint;
 }
 
 export interface EngineStats {
@@ -210,6 +212,7 @@ export class Engine {
       pickedAt,
       dataAgeMs: opp.dataAgeMs,
       expectedProfit: opp.expectedProfit,
+      expectedGas: opp.gas,
       block: opp.block,
       route: opp.cycle.legs.map((l) => `${this.sym(l.tokenIn)}-[${l.pool.meta.kind}]->${this.sym(l.tokenOut)}`).join(' '),
       amountUsd: opp.amountUsd,
@@ -316,7 +319,7 @@ export class Engine {
     for (const l of c.legs) newest = Math.max(newest, l.pool.updatedAtMs);
     this.stats.opportunities++;
     if (viaAave) this.stats.viaAave++;
-    return { cycle: c, plan, amountUsd, profitUsd, gasUsd, netUsd, block: head.number, dataAgeMs: this.now() - newest, expectedProfit: r.profit };
+    return { cycle: c, plan, amountUsd, profitUsd, gasUsd, netUsd, block: head.number, dataAgeMs: this.now() - newest, expectedProfit: r.profit, gas: BigInt(gas) };
   }
 }
 
