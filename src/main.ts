@@ -310,7 +310,7 @@ async function startChain(key: ChainKey, env: EngineEnv, log: Logger, alerter: A
   let feedSpec: FeedSpeculator | undefined;
   if (key === 'arbitrum' && env.ARBITRUM_SEQUENCER_FEED_URL) {
     const strip = (a: string) => a.toLowerCase().slice(2);
-    if (env.ARBITRUM_FEED_TRADING) feedSpec = new FeedSpeculator({ client, watcher, logger: clog.child({ part: 'feed-trading' }) });
+    if (env.ARBITRUM_FEED_TRADING) feedSpec = new FeedSpeculator({ client, watcher, maxInFlight: env.FEED_MAX_IN_FLIGHT, logger: clog.child({ part: 'feed-trading' }) });
     const spec = feedSpec;
     const m = new SequencerFeedMeter({
       onFlagged: spec ? (t) => void spec.onFlagged(t) : undefined,

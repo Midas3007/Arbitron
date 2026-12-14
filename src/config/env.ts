@@ -195,6 +195,8 @@ const engineSchema = z.object({
    * once reverted fast trades have cost FEED_FAST_MAX_REVERT_USD_PER_DAY in gas.
    */
   FEED_FAST_SEND: bool.default(true),
+  /** Feed swaps replayed at once; more are skipped while busy (14 Dec: ~1/3 skipped at 4). */
+  FEED_MAX_IN_FLIGHT: z.coerce.number().int().min(1).max(64).default(12),
   FEED_FAST_MAX_REVERT_USD_PER_DAY: z.coerce.number().min(0).max(100).default(0.5),
   /** Receipt reads per minute for the race meter (it never competes with trading beyond this). */
   RACE_MAX_RECEIPTS_PER_MIN: z.coerce.number().int().min(1).max(3_000).default(120),

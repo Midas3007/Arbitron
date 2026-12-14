@@ -317,7 +317,7 @@ export class TxBroadcaster {
           prices.usd(token.address),
           prices.usd(chain.wrappedNative),
           client.getBalance({ address: this.d.wallet }),
-          req.plan.checks.length > 0 ? Promise.resolve(req.plan.checks) : this.autoPriceChecks(req.plan, pend?.sqrtByPool),
+          req.plan.checks.length > 0 ? Promise.resolve(req.plan.checks) : this.autoPriceChecks(req.plan, this.checkBandBps(req), pend?.sqrtByPool),
         ]);
     if (!sim.ok) return this.skip(req, `simulation reverted: ${sim.error}`);
     if (req.expectedProfit !== undefined && req.expectedProfit > 0n) {
@@ -431,6 +431,19 @@ export class TxBroadcaster {
     };
   }
 
+  /**
+   * Price-check band for one trade: PRICE_CHECK_TOLERANCE_BPS, narrowed to half the trade's own
+   * expected margin (profit / loan) when that is smaller. A wide band let thin-gap trades (Base
+   * EURC loops, ~2-5 bps) run the whole route and revert at repayment (~700k gas) instead of at
+   * the price check (~50k gas). Floor 0.5 bps, so a tiny tick never aborts by rounding.
+   */
+  private checkBandBps(req: ExecutionRequest): number {
+    const tol = this.d.cfg.priceCheckToleranceBps ?? 0;
+    if (tol <= 0 || !req.expectedProfit || req.expectedProfit <= 0n || req.plan.flashAmount <= 0n) return tol;
+    const marginBps = Number((req.expectedProfit * 1_000_000n) / req.plan.flashAmount) / 100;
+    return Math.max(0.5, Math.min(tol, marginBps / 2));
+  }
+
   /** UTC day key; resets the fast path's revert budget at midnight UTC. */
   private fastBudgetLeft(): boolean {
     const day = new Date(this.clock()).toISOString().slice(0, 10);
@@ -463,7 +476,7 @@ export class TxBroadcaster {
     const number = c.blockNumber();
     const balance = c.balance();
     if (baseFee === undefined || number === undefined || balance === undefined) return undefined;
-    const bps = this.d.cfg.priceCheckToleranceBps ?? 0;
+    const bps = this.checkBandBps(req);
     const checks: PriceCheck[] = [];
     if (bps > 0) {
       const pools = [...new Set(plan.hops.filter((h) => V3_LIKE.has(h.venue)).map((h) => h.pool))].slice(0, MAX_PRICE_CHECKS);
@@ -490,8 +503,7 @@ export class TxBroadcaster {
    * If any pool has moved more than the tolerance by the time the tx executes, it reverts with
    * GapGone for ~40k gas instead of burning the whole route (~480k on Base).
    */
-  private async autoPriceChecks(plan: Plan, sqrtAfterFeed?: Map<string, bigint>): Promise<readonly PriceCheck[]> {
-    const bps = this.d.cfg.priceCheckToleranceBps ?? 0;
+  private async autoPriceChecks(plan: Plan, bps: number, sqrtAfterFeed?: Map<string, bigint>): Promise<readonly PriceCheck[]> {
     if (bps <= 0) return [];
     const pools = [...new Set(plan.hops.filter((h) => V3_LIKE.has(h.venue)).map((h) => h.pool))].slice(0, MAX_PRICE_CHECKS);
     const out: PriceCheck[] = [];

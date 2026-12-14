@@ -14,8 +14,13 @@ import { BaseError, ContractFunctionRevertedError, decodeErrorResult, toFunction
 import { UNIFIED_EXECUTOR_ABI } from './executorAbi.js';
 import type { OutcomeKind } from './circuitBreaker.js';
 
-/** Executor errors that mean "the price moved before we got there". */
-export const RACE_ERRORS = new Set(['GapGone', 'InsufficientProfit', 'InsufficientOutput', 'PartialFill', 'Expired']);
+/**
+ * Executor errors that mean "the price moved before we got there". RepaymentShortfall: the loop came
+ * back a little short of the flash loan, the same thing one step earlier than InsufficientProfit
+ * (14 Dec: all 4 Base misses, ~0.02% short on EURC loops). Every unsimulated send is capped by its
+ * own daily budget, and simulated ones would have failed simulation if the math were wrong.
+ */
+export const RACE_ERRORS = new Set(['GapGone', 'InsufficientProfit', 'InsufficientOutput', 'PartialFill', 'Expired', 'RepaymentShortfall']);
 
 /** Aave v3 custom errors (v3.2+) and legacy string codes meaning another bot liquidated first. */
 const AAVE_RACE_SELECTORS = new Set(
@@ -38,7 +43,7 @@ export function classifyRevertData(data: Hex | undefined, message = ''): 'lost-r
       /* not one of ours */
     }
   }
-  const named = /\b(GapGone|InsufficientProfit|InsufficientOutput|PartialFill|Expired|HealthFactorNotBelowThreshold)\b/.exec(message);
+  const named = /\b(GapGone|InsufficientProfit|InsufficientOutput|PartialFill|Expired|RepaymentShortfall|HealthFactorNotBelowThreshold)\b/.exec(message);
   return named ? 'lost-race' : 'fault';
 }
 

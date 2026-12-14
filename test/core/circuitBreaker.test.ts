@@ -127,11 +127,13 @@ describe('classifyRevertData', () => {
     expect(classifyRevertData(enc('GapGone', ['0x0000000000000000000000000000000000000001', 1n, 2n, 3n]))).toBe('lost-race');
     expect(classifyRevertData(enc('InsufficientProfit', [1n, 1n, 5n]))).toBe('lost-race');
     expect(classifyRevertData(enc('Expired', []))).toBe('lost-race');
+    // 14 Dec Base misses: the loop came back ~0.02% short of the loan (USDC 1,212.08 owed, 1,211.88 back).
+    expect(classifyRevertData('0x82e51763000000000000000000000000833589fcd6edb6e08f4c7c32d4f71b54bda0291300000000000000000000000000000000000000000000000000000000483ee2d100000000000000000000000000000000000000000000000000000000483bca88')).toBe('lost-race');
   });
 
   it('other executor errors are faults', () => {
     expect(classifyRevertData(enc('UnauthorizedCallback', []))).toBe('fault');
-    expect(classifyRevertData(enc('RepaymentShortfall', ['0x0000000000000000000000000000000000000001', 2n, 1n]))).toBe('fault');
+    expect(classifyRevertData(enc('VenueNotAllowed', ['0x0000000000000000000000000000000000000001']))).toBe('fault');
   });
 
   it("Aave's 'already liquidated' answers are lost races", () => {

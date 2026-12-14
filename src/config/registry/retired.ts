@@ -10,8 +10,9 @@ import type { Address } from 'viem';
 import type { ChainKey } from '../types.js';
 
 export const RETIRED_EXECUTORS: Record<ChainKey, readonly Address[]> = {
-  base: [],
-  arbitrum: [],
+  // 0xE0e6…1Ade (deployed 11 Dec) and 0x27e6…844c (13 Dec): replaced by 0x7276…2DE3 on 14 Dec.
+  base: ['0xE0e6B244958AE4829b35C9f6f5Fa3B5f1F200Ade', '0x27e6F69C66AEC1295F4Cbcc2A0d841b5C1f6844c'],
+  arbitrum: ['0xE0e6B244958AE4829b35C9f6f5Fa3B5f1F200Ade', '0x27e6F69C66AEC1295F4Cbcc2A0d841b5C1f6844c'],
   polygon: [],
   optimism: [],
   avalanche: [],

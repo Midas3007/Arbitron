@@ -261,6 +261,23 @@ describe('TxBroadcaster', () => {
     dry.stop();
   });
 
+  it('narrows the price-check band to half the trade\'s own margin when that is smaller', async () => {
+    const q = 79_228_162_514_264_337_593_543_950_336n;
+    const band = async (expectedProfit?: bigint) => {
+      const { b, stop } = harness({}, { dryRun: true, priceCheckToleranceBps: 10 });
+      const out = await b.submit({ ...req, expectedProfit });
+      stop();
+      if (out.status !== 'dry-run') throw new Error(out.status);
+      const c = out.assessment.plan.checks.find((x) => x.pool === POOL)!;
+      return Number(((c.maxSqrtPriceX96 - q) * 1_000_000n) / q) * 2; // ppm of price ≈ 2 x ppm of sqrt
+    };
+    const flash = req.plan.flashAmount;
+    expect(await band(undefined)).toBeCloseTo(1_000, -1); // no estimate: the full ±10 bps
+    expect(await band((flash * 4n) / 10_000n)).toBeCloseTo(200, -1); // 4 bps margin -> ±2 bps
+    expect(await band((flash * 100n) / 10_000n)).toBeCloseTo(1_000, -1); // 100 bps margin -> capped at ±10 bps
+    expect(await band(1n)).toBeCloseTo(50, -1); // tiny margin -> floor ±0.5 bps
+  });
+
   it('adds pre-swap price checks for V3-style hop pools when a tolerance is set', async () => {
     const { b, stop } = harness({}, { dryRun: true, priceCheckToleranceBps: 10 });
     const out = await b.submit(req);
