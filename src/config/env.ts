@@ -54,6 +54,8 @@ const engineSchema = z.object({
   // --- strategy toggles ---
   STRATEGY_CROSS_DEX: bool.default(true),
   STRATEGY_TRIANGULAR: bool.default(true),
+  /** 4-hop loops (A->B->C->D->A). Used only if the deployed executor accepts them (checked at startup). */
+  STRATEGY_4HOP: bool.default(true),
   STRATEGY_LIQUIDATION: bool.default(true),
   STRATEGY_ERC4626: bool.default(true),
   STRATEGY_V4_HOOK_SNIPE: bool.default(false),

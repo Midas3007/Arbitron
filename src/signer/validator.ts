@@ -274,9 +274,9 @@ export function validateTx(
       if (hops.length !== 2 || !isAddressEqual(hops[0]!.tokenIn, plan.flashToken)) reject('cross-dex shape');
       break;
     case STRATEGY.TRIANGULAR: {
-      if (hops.length !== 3 || !isAddressEqual(hops[0]!.tokenIn, plan.flashToken)) reject('triangular shape');
+      if (hops.length < 3 || hops.length > 4 || !isAddressEqual(hops[0]!.tokenIn, plan.flashToken)) reject('triangular shape');
       const ins = new Set(hops.map((h) => lc(h.tokenIn)));
-      if (ins.size !== 3) reject('triangular legs must use 3 distinct tokens');
+      if (ins.size !== hops.length) reject('loop legs must use distinct tokens');
       break;
     }
     case STRATEGY.ERC4626:

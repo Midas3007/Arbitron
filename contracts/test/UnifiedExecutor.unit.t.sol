@@ -272,6 +272,32 @@ contract UnifiedExecutorUnitTest is Test {
         degenerate[2] = _hop(Venue.UNIV3, A, A);
         _expectExec(Strategy.TRIANGULAR, _plan(FlashSource.UNIV4, A, degenerate), abi.encodeWithSelector(UnifiedExecutor.BadStrategy.selector));
 
+        // TRIANGULAR: four distinct assets is fine; a repeated asset in a 4-hop loop is not; 5 hops is too many.
+        address D = makeAddr("tokenD");
+        Hop[] memory four = new Hop[](4);
+        four[0] = _hop(Venue.UNIV3, A, B);
+        four[1] = _hop(Venue.UNIV3, B, C);
+        four[2] = _hop(Venue.UNIV3, C, D);
+        four[3] = _hop(Venue.UNIV3, D, A);
+        Plan memory ok4 = _plan(FlashSource.UNIV4, A, four);
+        vm.prank(operator);
+        try ex.execute(Strategy.TRIANGULAR, abi.encode(ok4)) {} catch (bytes memory err) {
+            assertTrue(keccak256(err) != keccak256(abi.encodeWithSelector(UnifiedExecutor.BadStrategy.selector)), "4-hop rejected by shape");
+        }
+        Hop[] memory rep = new Hop[](4);
+        rep[0] = _hop(Venue.UNIV3, A, B);
+        rep[1] = _hop(Venue.UNIV3, B, C);
+        rep[2] = _hop(Venue.UNIV3, C, B);
+        rep[3] = _hop(Venue.UNIV3, B, A);
+        _expectExec(Strategy.TRIANGULAR, _plan(FlashSource.UNIV4, A, rep), abi.encodeWithSelector(UnifiedExecutor.BadStrategy.selector));
+        Hop[] memory five = new Hop[](5);
+        five[0] = _hop(Venue.UNIV3, A, B);
+        five[1] = _hop(Venue.UNIV3, B, C);
+        five[2] = _hop(Venue.UNIV3, C, D);
+        five[3] = _hop(Venue.UNIV3, D, makeAddr("tokenE"));
+        five[4] = _hop(Venue.UNIV3, makeAddr("tokenE"), A);
+        _expectExec(Strategy.TRIANGULAR, _plan(FlashSource.UNIV4, A, five), abi.encodeWithSelector(UnifiedExecutor.BadStrategy.selector));
+
         // ERC4626 needs a vault leg.
         _expectExec(Strategy.ERC4626, _plan(FlashSource.UNIV4, A, _loop2()), abi.encodeWithSelector(UnifiedExecutor.BadStrategy.selector));
 

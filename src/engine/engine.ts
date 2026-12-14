@@ -27,6 +27,8 @@ export interface EngineConfig {
   maxTradeUsd: number;
   crossDex: boolean;
   triangular: boolean;
+  /** Also enumerate 4-hop loops (needs an executor that accepts them). */
+  fourHop?: boolean;
   maxCycles: number;
   deadlineSec: number;
   /** Rough gas for screening (the broadcaster uses measured gas): base + per hop. */
@@ -100,7 +102,7 @@ export class Engine {
   constructor(private readonly o: EngineOptions) {
     this.tok = new Map(o.tokens.map((t) => [t.address.toLowerCase(), t]));
     const starts = o.tokens.filter((t) => t.hub).map((t) => t.address);
-    this.index = enumerateCycles([...o.watcher.pools.values()], starts, { crossDex: o.cfg.crossDex, triangular: o.cfg.triangular, maxCycles: o.cfg.maxCycles });
+    this.index = enumerateCycles([...o.watcher.pools.values()], starts, { crossDex: o.cfg.crossDex, triangular: o.cfg.triangular, maxCycles: o.cfg.maxCycles, fourHop: o.cfg.fourHop });
     o.logger.info({ cycles: this.index.cycles.length, pools: o.watcher.pools.size, starts: starts.length }, 'route index built');
   }
 

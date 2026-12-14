@@ -714,11 +714,13 @@ contract UnifiedExecutor is Ownable2Step, IUnlockCallback {
         if (strategyId == Strategy.CROSS_DEX) {
             if (n != 2 || hops[0].tokenIn != plan.flashToken) revert BadStrategy();
         } else if (strategyId == Strategy.TRIANGULAR) {
-            if (n != 3 || hops[0].tokenIn != plan.flashToken) revert BadStrategy();
-            address a = hops[0].tokenIn;
-            address b = hops[1].tokenIn;
-            address c = hops[2].tokenIn;
-            if (a == b || b == c || a == c) revert BadStrategy();
+            // 3- or 4-hop loop through distinct tokens (each token entered once).
+            if (n < 3 || n > 4 || hops[0].tokenIn != plan.flashToken) revert BadStrategy();
+            for (uint256 i; i < n; ++i) {
+                for (uint256 j = i + 1; j < n; ++j) {
+                    if (hops[i].tokenIn == hops[j].tokenIn) revert BadStrategy();
+                }
+            }
         } else if (strategyId == Strategy.ERC4626) {
             if (n < 2 || n > 4 || !has4626 || hops[0].tokenIn != plan.flashToken) revert BadStrategy();
         } else if (strategyId == Strategy.LIQUIDATION) {

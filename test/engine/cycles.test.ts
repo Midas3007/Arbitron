@@ -24,4 +24,26 @@ describe('enumerateCycles', () => {
     expect(cycles.every((c) => c.strategyId === STRATEGY.CROSS_DEX)).toBe(true);
     expect(new Set(cycles.map((c) => c.start.toLowerCase()))).toEqual(new Set([WETH.toLowerCase(), USDC.toLowerCase()]));
   });
+
+  it('4-hop loops only when switched on, through four distinct tokens and pools, after shorter loops', () => {
+    const quad = [
+      v2Pool(tok('WETH'), tok('USDC'), 2_000, 100),
+      v2Pool(tok('USDC'), tok('cbBTC'), 1 / 66_000, 10),
+      v2Pool(tok('cbBTC'), tok('AERO'), 200_000, 10),
+      v2Pool(tok('AERO'), tok('WETH'), 0.0002, 100),
+    ];
+    const off = enumerateCycles(quad, [WETH], { crossDex: true, triangular: true, maxCycles: 1_000 });
+    expect(off.cycles.some((c) => c.legs.length === 4)).toBe(false);
+    const on = enumerateCycles(quad, [WETH], { crossDex: true, triangular: true, maxCycles: 1_000, fourHop: true });
+    const four = on.cycles.filter((c) => c.legs.length === 4);
+    expect(four).toHaveLength(2); // both directions
+    for (const c of four) {
+      expect(c.strategyId).toBe(STRATEGY.TRIANGULAR);
+      expect(new Set(c.legs.map((l) => l.tokenIn.toLowerCase())).size).toBe(4);
+      expect(new Set(c.legs.map((l) => l.pool.meta.id)).size).toBe(4);
+      expect(c.legs[3]!.tokenOut.toLowerCase()).toBe(WETH.toLowerCase());
+    }
+    const firstFour = on.cycles.findIndex((c) => c.legs.length === 4);
+    expect(on.cycles.slice(firstFour).every((c) => c.legs.length === 4)).toBe(true);
+  });
 });

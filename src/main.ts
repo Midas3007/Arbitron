@@ -18,7 +18,7 @@ import { FLASH_LOAN_WATERFALL, getProtocols } from './config/registry/venues.js'
 import type { ChainKey, TokenInfo } from './config/types.js';
 import { broadcasterConfigFromEnv } from './core/broadcasterConfig.js';
 import { CircuitBreaker } from './core/circuitBreaker.js';
-import { applyExecutorGate } from './config/executorGate.js';
+import { applyExecutorGate, executorAcceptsFourHop } from './config/executorGate.js';
 import { FeedSpeculator } from './watcher/feedSpeculator.js';
 import { SequencerFeedMeter } from './watcher/sequencerFeed.js';
 import { MorphoWorker } from './workers/morphoWorker.js';
@@ -81,6 +81,9 @@ async function startChain(key: ChainKey, env: EngineEnv, log: Logger, alerter: A
   // Morpho flash loans need an executor built with Morpho support (12 Dec contract change).
   const waterfall = FLASH_LOAN_WATERFALL[key].filter((s) => s.kind !== 'morphoBlue' || gate.morpho);
   const tokens: readonly TokenInfo[] = gate.tokens;
+  // 4-hop loops only if the deployed executor accepts them (older ones reject anything but 3 hops).
+  const fourHop = env.STRATEGY_4HOP && (await executorAcceptsFourHop(client, rt.executor, rt.executionWallet, tokens));
+  if (env.STRATEGY_4HOP && !fourHop) clog.warn('4-hop loops off: the executor does not accept them (redeploy needed)');
 
   const universe = await buildUniverse({
     client,
@@ -234,6 +237,7 @@ async function startChain(key: ChainKey, env: EngineEnv, log: Logger, alerter: A
       maxTradeUsd: env.MAX_TRADE_USD,
       crossDex: env.STRATEGY_CROSS_DEX,
       triangular: env.STRATEGY_TRIANGULAR,
+      fourHop,
       maxCycles: env.MAX_CYCLES,
       deadlineSec: env.TX_DEADLINE_SEC,
       gasBase: env.ENGINE_GAS_BASE,

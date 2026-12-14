@@ -36,7 +36,7 @@ const lc = (a: string) => a.toLowerCase();
 export function enumerateCycles(
   pools: readonly Pool[],
   startTokens: readonly Address[],
-  opts: { crossDex: boolean; triangular: boolean; maxCycles: number },
+  opts: { crossDex: boolean; triangular: boolean; maxCycles: number; fourHop?: boolean },
 ): CycleIndex {
   const edges = new Map<string, Leg[]>();
   for (const p of pools) {
@@ -73,6 +73,28 @@ export function enumerateCycles(
           for (const c of edges.get(y) ?? []) {
             if (lc(c.tokenOut) !== lc(h) || c.pool === a.pool || c.pool === b.pool) continue;
             add(STRATEGY.TRIANGULAR, [a, b, c]);
+          }
+        }
+      }
+    }
+  }
+  // 4-hop loops (h -> x -> y -> z -> h, four distinct tokens and pools) last, so the cap trims them first.
+  // Needs an executor that accepts 4-hop TRIANGULAR plans.
+  if (opts.fourHop) {
+    for (const h of startTokens) {
+      for (const a of edges.get(lc(h)) ?? []) {
+        const x = lc(a.tokenOut);
+        if (x === lc(h)) continue;
+        for (const b of edges.get(x) ?? []) {
+          const y = lc(b.tokenOut);
+          if (b.pool === a.pool || y === lc(h) || y === x) continue;
+          for (const c of edges.get(y) ?? []) {
+            const z = lc(c.tokenOut);
+            if (c.pool === a.pool || c.pool === b.pool || z === lc(h) || z === x || z === y) continue;
+            for (const d of edges.get(z) ?? []) {
+              if (lc(d.tokenOut) !== lc(h) || d.pool === a.pool || d.pool === b.pool || d.pool === c.pool) continue;
+              add(STRATEGY.TRIANGULAR, [a, b, c, d]);
+            }
           }
         }
       }

@@ -8,7 +8,8 @@
  *
  * Only a definite "not allowed" answer drops anything: if the read fails, nothing changes.
  */
-import { parseAbi, type Address, type PublicClient } from 'viem';
+import { parseAbi, toFunctionSelector, zeroAddress, type Address, type PublicClient } from 'viem';
+import { encodeExecute, FLASH_SOURCE, STRATEGY, VENUE } from '../core/planCodec.js';
 import type { ChainProtocols, TokenInfo } from './types.js';
 
 const GATE_ABI = parseAbi([
@@ -65,4 +66,49 @@ export async function applyExecutorGate(client: PublicClient, executor: Address 
   const m = res[tokens.length + venueKeys.length];
   const morpho = m?.status === 'success' && !!protocols.morphoBlue && String(m.result).toLowerCase() === protocols.morphoBlue.address.toLowerCase();
   return { tokens: keptTokens, protocols: p, droppedTokens, droppedVenues, morpho };
+}
+
+/**
+ * Does the deployed executor accept 4-hop TRIANGULAR plans? Executors before the 14 Dec change
+ * reject any loop that isn't exactly 3 hops with BadStrategy(); on those, 4-hop routes would only
+ * burn simulations. The probe is an eth_call of execute() from the execution wallet with a dummy
+ * 4-hop plan: an old executor reverts with BadStrategy() in validation; a new one passes validation
+ * and fails later for another reason (nothing is sent either way). Any other failure to ask (RPC
+ * down, no wallet) counts as "no", so 4-hop stays off until the next restart.
+ */
+export async function executorAcceptsFourHop(client: PublicClient, executor: Address | undefined, from: Address | undefined, tokens: readonly TokenInfo[]): Promise<boolean> {
+  if (!executor || !from || tokens.length < 4) return false;
+  const [a, b, c, d] = tokens.map((t) => t.address) as [Address, Address, Address, Address];
+  const hop = (tokenIn: Address, tokenOut: Address) => ({ venue: VENUE.UNIV3, venueKey: zeroAddress, pool: zeroAddress, tokenIn, tokenOut, minOut: 0n, data: '0x' as const });
+  const data = encodeExecute(STRATEGY.TRIANGULAR, {
+    flashSource: FLASH_SOURCE.NONE,
+    flashNative: false,
+    flashToken: a,
+    flashAmount: 1n,
+    minProfit: 1n,
+    deadline: BigInt(Math.floor(Date.now() / 1000) + 600),
+    hops: [hop(a, b), hop(b, c), hop(c, d), hop(d, a)],
+    extra: '0x',
+    checks: [],
+  });
+  const badStrategy = toFunctionSelector('BadStrategy()').toLowerCase();
+  try {
+    await client.call({ account: from, to: executor, data });
+    return true; // can't really succeed, but it wasn't a shape rejection
+  } catch (e) {
+    const raw = revertData(e);
+    if (raw === undefined) return false; // couldn't ask: treat as no
+    return !raw.toLowerCase().startsWith(badStrategy);
+  }
+}
+
+function revertData(e: unknown): string | undefined {
+  let cur: unknown = e;
+  for (let i = 0; i < 8 && cur && typeof cur === 'object'; i++) {
+    const o = cur as { data?: unknown; cause?: unknown };
+    if (typeof o.data === 'string' && o.data.startsWith('0x')) return o.data;
+    if (o.data && typeof o.data === 'object' && typeof (o.data as { data?: unknown }).data === 'string') return (o.data as { data: string }).data;
+    cur = o.cause;
+  }
+  return undefined;
 }
