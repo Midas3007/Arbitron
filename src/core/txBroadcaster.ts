@@ -192,7 +192,7 @@ export function sendErrorMessages(e: unknown): string[] {
 }
 
 export class TxBroadcaster {
-  readonly stats = { submitted: 0, skipped: 0, dryRun: 0, dryRunNetUsd: 0, included: 0, reverted: 0, realizedNetUsd: 0 };
+  readonly stats = { behindFeed: 0, submitted: 0, skipped: 0, dryRun: 0, dryRunNetUsd: 0, included: 0, reverted: 0, realizedNetUsd: 0 };
   private readonly clock: () => number;
   private readonly inFlightPools = new Set<string>();
   private readonly gasTracker: GasTracker;
@@ -282,6 +282,7 @@ export class TxBroadcaster {
     const routePools = draft.hops.map((h) => h.pool.toLowerCase()).filter((p) => p !== ZERO);
     const pend = this.d.pendingFor?.(routePools);
     if (pend === 'conflict') return this.skip(req, 'two different feed transactions pending on this route');
+    if (pend) this.stats.behindFeed++;
     if (pend) this.d.logger.debug({ id: req.id, after: pend.tx.hash }, 'pricing after a sequencer-feed transaction');
 
     const [sim, block, tokenUsd, nativeUsd, balance, autoChecks] = await Promise.all([

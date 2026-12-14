@@ -495,6 +495,7 @@ async function startChain(key: ChainKey, env: EngineEnv, log: Logger, alerter: A
         `Gas wallet: ${walletEth === undefined ? 'unknown' : walletEth.toFixed(4) + ' ETH'}`,
         liqLine(liq),
         ...(seqFeed ? [seqFeed.summaryLine()] : []),
+        ...(feedSpec ? [feedSpec.summaryLine(broadcaster?.stats.behindFeed)] : []),
         halt ? `Circuit breaker: HALTED (${halt})` : 'Circuit breaker: ok',
         breakerCounts(breaker),
       ].join('\n');

@@ -97,6 +97,15 @@ export class FeedSpeculator {
     return { ok: true, logs: (c.logs ?? []).map((l) => ({ address: l.address, topics: l.topics as Hex[], data: l.data })) };
   };
 
+  /** One line for Telegram /status. `behindFeed`: tries the broadcaster priced after a feed swap. */
+  summaryLine(behindFeed?: number): string {
+    const s = this.stats;
+    if (!s.flagged) return 'Feed trading: on, no flagged swaps yet';
+    if (!s.simulated && s.simFailed) return `Feed trading: NOT WORKING, all ${s.simFailed} simulations failed (does the Arbitrum RPC support eth_simulateV1?)`;
+    const tail = behindFeed === undefined ? '' : `; ${behindFeed} tries priced behind a feed swap`;
+    return `Feed trading: ${s.simulated} swaps simulated ahead of their block in ${pct(this.simMs, 0.5) ?? '?'} ms median (p90 ${pct(this.simMs, 0.9) ?? '?'} ms), ${s.applied} moved our pools, ${s.simFailed} failed, ${s.dropped} skipped while busy${tail}`;
+  }
+
   statusFields(): Record<string, unknown> {
     return { feedTrading: { ...this.stats, simMsMedian: pct(this.simMs, 0.5), simMsP90: pct(this.simMs, 0.9) } };
   }

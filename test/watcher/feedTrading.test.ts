@@ -66,5 +66,15 @@ describe('feed trading: speculative pool state', () => {
     // Garbage bytes are counted, not thrown.
     await s.onFlagged({ seq: 2, hash: `0x${'ee'.repeat(32)}`, raw: new Uint8Array([1, 2, 3]) });
     expect(s.stats.undecodable).toBe(1);
+    expect(s.summaryLine(3)).toMatch(/^Feed trading: 1 swaps simulated .* 1 moved our pools, 0 failed, 0 skipped while busy; 3 tries priced behind a feed swap$/);
+  });
+
+  it('status says plainly when every simulation fails (RPC without eth_simulateV1)', async () => {
+    const s = new FeedSpeculator({ client: {} as never, logger: nullLogger, watcher: { applySpeculative: () => [] }, simulate: async () => ({ ok: false, logs: [] }) });
+    expect(s.summaryLine()).toBe('Feed trading: on, no flagged swaps yet');
+    const { privateKeyToAccount } = await import('viem/accounts');
+    const raw = await privateKeyToAccount(`0x${'11'.repeat(32)}`).signTransaction({ chainId: 42161, type: 'eip1559', to: `0x${'cc'.repeat(20)}`, data: '0x', nonce: 0, gas: 21_000n, maxFeePerGas: 1n, maxPriorityFeePerGas: 0n });
+    await s.onFlagged({ seq: 1, hash: `0x${'dd'.repeat(32)}`, raw: Buffer.from(raw.slice(2), 'hex') });
+    expect(s.summaryLine()).toContain('NOT WORKING');
   });
 });
