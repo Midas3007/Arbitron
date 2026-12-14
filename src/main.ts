@@ -245,6 +245,9 @@ async function startChain(key: ChainKey, env: EngineEnv, log: Logger, alerter: A
       race?.rollover();
     },
   });
+  // A restart (every deploy) would zero /today: re-read today's sent trades from the ledger.
+  const restored = await monitor.restoreFromLedger().catch(() => 0);
+  if (restored) clog.info({ rows: restored }, "today's trades restored from the ledger");
 
   const engine = new Engine({
     chain: cfg,

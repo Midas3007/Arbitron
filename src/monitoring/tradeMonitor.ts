@@ -137,6 +137,46 @@ export class TradeMonitor implements Submitter {
     this.today = emptyDay(this.dayOf(this.clock()));
   }
 
+  /**
+   * Re-reads today's trades for this chain from the ledger after a restart, so /today and the
+   * daily summary count the whole UTC day. Only what the ledger holds comes back: sent trades and
+   * dry runs, not the "tries not sent" counts. Returns the number of rows restored.
+   */
+  async restoreFromLedger(): Promise<number> {
+    if (!this.o.ledger) return 0;
+    const rows = (await this.o.ledger.readDay(new Date(this.clock()))).filter((r) => r.chain === this.o.chain && r.time?.slice(0, 10) === this.today.day);
+    const t = this.today;
+    const num = (v: string | undefined) => (v === undefined || v === '' ? 0 : Number(v) || 0);
+    for (const r of rows) {
+      if (r.status === 'included') {
+        t.sent++;
+        const gross = num(r.grossUsd);
+        const net = num(r.netUsd);
+        t.grossUsd += gross;
+        t.costUsd += gross - net;
+        t.tipUsd += num(r.tipUsd);
+        t.netUsd += net;
+        const rc = r.revert as keyof DayTotals['reverts'] | '';
+        if (rc && rc in t.reverts) t.reverts[rc]++;
+        else {
+          t.wins++;
+          if (net > t.bestWinUsd) t.bestWinUsd = net;
+        }
+      } else if (r.status === 'stuck') t.stuck++;
+      else if (r.status === 'send-failed') t.sendFailed++;
+      else if (r.status === 'dry-run') {
+        t.dryRuns++;
+        t.dryRunNetUsd += num(r.netUsd);
+      } else continue;
+      t.tries++;
+      if (r.status === 'included' || r.status === 'dry-run') {
+        this.recent.push({ at: Date.parse(r.time!), status: r.status, route: r.route ?? '', sizeUsd: r.amountUsd ? num(r.amountUsd) : undefined, netUsd: num(r.netUsd), tx: r.tx || undefined, revert: r.revert || undefined });
+        if (this.recent.length > 20) this.recent.shift();
+      }
+    }
+    return rows.length;
+  }
+
   private dayOf(ms: number): string {
     return new Date(ms).toISOString().slice(0, 10);
   }

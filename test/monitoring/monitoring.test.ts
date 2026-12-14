@@ -260,3 +260,25 @@ describe('daily summary', () => {
     expect(formatDaily('base', 'dry-run', m.today)).toContain('Would execute: none found');
   });
 });
+
+describe('TradeMonitor.restoreFromLedger', () => {
+  it("re-reads today's sent trades for its own chain after a restart", async () => {
+    const { mkdtemp } = await import('node:fs/promises');
+    const { tmpdir } = await import('node:os');
+    const { join } = await import('node:path');
+    const { TradeLedger, parseLedgerCsv, toCsvLine } = await import('../../src/monitoring/ledger.js');
+    const dir = await mkdtemp(join(tmpdir(), 'ledger-'));
+    const now = Date.parse('2026-12-14T20:00:00Z');
+    const ledger = new TradeLedger(dir);
+    await ledger.record({ chain: 'arbitrum', status: 'included', route: 'WETH-[pancakeV3]->WBTC, back', tx: '0xaa', grossUsd: 0, netUsd: -0.004, revert: 'beaten-at-check', amountUsd: 78 }, new Date(now - 3_600_000));
+    await ledger.record({ chain: 'arbitrum', status: 'included', route: 'r2', tx: '0xbb', grossUsd: 1.5, netUsd: 1.2, tipUsd: 0.1 }, new Date(now - 1_800_000));
+    await ledger.record({ chain: 'base', status: 'included', route: 'r3', tx: '0xcc', grossUsd: 0, netUsd: -0.03, revert: 'reverted-after-swap' }, new Date(now - 900_000));
+    expect(parseLedgerCsv('a,b\n"x,""y""",2\n')).toEqual([{ a: 'x,"y"', b: '2' }]);
+    const m = new TradeMonitor({ chain: 'arbitrum', inner: { submit: async () => ({ status: 'skipped', reason: 'x' }) }, client: {} as never, ledger, logger: nullLogger, clock: () => now });
+    expect(await m.restoreFromLedger()).toBe(2);
+    expect(m.today).toMatchObject({ sent: 2, wins: 1, bestWinUsd: 1.2, reverts: { 'beaten-at-check': 1 } });
+    expect(m.today.netUsd).toBeCloseTo(1.196, 6);
+    expect(m.today.costUsd).toBeCloseTo(0.304, 6);
+    void toCsvLine;
+  });
+});

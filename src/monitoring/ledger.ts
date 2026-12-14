@@ -6,6 +6,7 @@
 import { scrubUrls } from '../utils/logger.js';
 import { appendCsv } from './csv.js';
 import { join } from 'node:path';
+import { readFile } from 'node:fs/promises';
 
 export const LEDGER_COLUMNS = [
   'time',
@@ -54,6 +55,32 @@ export function toCsvLine(row: LedgerRow): string {
   return LEDGER_COLUMNS.map((c) => cell(row[c])).join(',') + '\n';
 }
 
+/** Parses the ledger's own CSV (quoted cells with "" escapes). */
+export function parseLedgerCsv(text: string): Record<string, string>[] {
+  const rows: string[][] = [];
+  let row: string[] = [];
+  let cur = '';
+  let q = false;
+  for (let i = 0; i < text.length; i++) {
+    const ch = text[i]!;
+    if (q) {
+      if (ch === '"' && text[i + 1] === '"') (cur += '"'), i++;
+      else if (ch === '"') q = false;
+      else cur += ch;
+    } else if (ch === '"') q = true;
+    else if (ch === ',') row.push(cur), (cur = '');
+    else if (ch === '\n') {
+      row.push(cur);
+      rows.push(row);
+      (row = []), (cur = '');
+    } else cur += ch;
+  }
+  if (cur || row.length) row.push(cur), rows.push(row);
+  const [head, ...body] = rows;
+  if (!head) return [];
+  return body.filter((r) => r.length === head.length).map((r) => Object.fromEntries(head.map((h, i) => [h, r[i]!])));
+}
+
 export class TradeLedger {
   private chain: Promise<void> = Promise.resolve();
   constructor(
@@ -63,6 +90,15 @@ export class TradeLedger {
 
   fileFor(date: Date): string {
     return join(this.dir, `trades-${date.toISOString().slice(0, 10)}.csv`);
+  }
+
+  /** One UTC day's rows; [] if the file doesn't exist (e.g. no persistent disk). Never throws. */
+  async readDay(date: Date): Promise<Record<string, string>[]> {
+    try {
+      return parseLedgerCsv(await readFile(this.fileFor(date), 'utf8'));
+    } catch {
+      return [];
+    }
   }
 
   /** Appends in order; never throws into the trading path. */
