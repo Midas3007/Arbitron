@@ -188,6 +188,91 @@ export function nextTickWithinWord(s: ConcentratedState, tick: number, lte: bool
   return { next: highest, initialized: false };
 }
 
+export interface SwapStateResult {
+  amountOut: bigint;
+  sqrtPriceX96: bigint;
+  tick: number;
+  liquidity: bigint;
+}
+
+/**
+ * The pool's swap loop for exact input, returning both the output amount and the exact post-swap
+ * price/tick/liquidity state (used for zero-RPC local prediction of sequencer-feed swaps).
+ * Returns null if the swap would walk past the loaded tick words or hit the price limit with input left over.
+ */
+export function swapExactInWithState(
+  s: ConcentratedState,
+  zeroForOne: boolean,
+  amountIn: bigint,
+  fee: bigint = s.fee,
+  sqrtPriceLimitX96?: bigint,
+): SwapStateResult | null {
+  if (amountIn <= 0n) return { amountOut: 0n, sqrtPriceX96: s.sqrtPriceX96, tick: s.tick, liquidity: s.liquidity };
+  let remaining = amountIn;
+  let out = 0n;
+  let sqrtP = s.sqrtPriceX96;
+  let tick = s.tick;
+  let liquidity = s.liquidity;
+  const hardLimit = zeroForOne ? MIN_SQRT_RATIO + 1n : MAX_SQRT_RATIO - 1n;
+  const limit =
+    sqrtPriceLimitX96 && sqrtPriceLimitX96 > 0n
+      ? zeroForOne
+        ? sqrtPriceLimitX96 > hardLimit
+          ? sqrtPriceLimitX96
+          : hardLimit
+        : sqrtPriceLimitX96 < hardLimit
+          ? sqrtPriceLimitX96
+          : hardLimit
+      : hardLimit;
+  if (zeroForOne ? limit >= sqrtP : limit <= sqrtP) return null;
+  for (let guard = 0; remaining > 0n; guard++) {
+    if (sqrtP === limit || guard > 10_000) return null;
+    const nt = nextTickWithinWord(s, tick, zeroForOne);
+    if (!nt) return null;
+    const tickNext = Math.min(Math.max(nt.next, MIN_TICK), MAX_TICK);
+    const sqrtNextTick = getSqrtRatioAtTick(tickNext);
+    const target = zeroForOne ? (sqrtNextTick < limit ? limit : sqrtNextTick) : sqrtNextTick > limit ? limit : sqrtNextTick;
+    const step = computeSwapStep(sqrtP, target, liquidity, remaining, fee);
+    sqrtP = step.sqrtNext;
+    remaining -= step.amountIn + step.feeAmount;
+    out += step.amountOut;
+    if (sqrtP === sqrtNextTick) {
+      if (nt.initialized) {
+        const net = s.ticks.get(tickNext) ?? 0n;
+        liquidity += zeroForOne ? -net : net;
+        if (liquidity < 0n) return null;
+      }
+      tick = zeroForOne ? tickNext - 1 : tickNext;
+    } else if (remaining > 0n) {
+      return null; // stopped at the price limit with input left over
+    } else {
+      // Price stopped inside [tickNext, current]: keep tick consistent when sqrtP stayed within current tick range.
+      tick = tickAtSqrtPriceApprox(sqrtP, tick);
+    }
+  }
+  return { amountOut: out, sqrtPriceX96: sqrtP, tick, liquidity };
+}
+
+/** Exact tick for `sqrtP` using local search from `hint` (usually 0-2 steps, falls back to binary search). */
+function tickAtSqrtPriceApprox(sqrtP: bigint, hint: number): number {
+  let lo = MIN_TICK;
+  let hi = MAX_TICK;
+  // Fast check: still in the same tick?
+  if (hint >= MIN_TICK && hint < MAX_TICK) {
+    const a = getSqrtRatioAtTick(hint);
+    const b = getSqrtRatioAtTick(hint + 1);
+    if (sqrtP >= a && sqrtP < b) return hint;
+    if (sqrtP >= b) lo = hint + 1;
+    else hi = hint - 1;
+  }
+  while (lo < hi) {
+    const mid = (lo + hi + 1) >> 1;
+    if (getSqrtRatioAtTick(mid) <= sqrtP) lo = mid;
+    else hi = mid - 1;
+  }
+  return lo;
+}
+
 /**
  * The pool's swap loop for exact input. Returns null if the swap would walk past the loaded
  * tick words (we don't know the liquidity there) or past the price limits (partial fill: the

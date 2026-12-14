@@ -56,6 +56,14 @@ export class NonceManager {
     this.next = undefined;
   }
 
+  /** Pre-loads the pending nonce so the first live trade does not stall on eth_getTransactionCount. */
+  async warm(): Promise<number> {
+    return this.mutex.runExclusive(async () => {
+      if (this.next === undefined) this.next = await this.load();
+      return this.next;
+    });
+  }
+
   private async load(): Promise<number> {
     // `pending` so a tx we sent but that isn't mined yet is accounted for.
     return (this.source as NonceSource).getTransactionCount({ address: this.address, blockTag: 'pending' });

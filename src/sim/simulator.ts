@@ -12,6 +12,8 @@ import {
   ContractFunctionRevertedError,
   decodeFunctionData,
   decodeFunctionResult,
+  recoverTransactionAddress,
+  zeroAddress,
   type Address,
   type Hex,
   type PublicClient,
@@ -28,7 +30,7 @@ export interface SimRequest {
    * A transaction that will land just before ours (a sequencer-feed tx not yet in a block, TODO §6).
    * When set, both run in one eth_simulateV1 block: first it, then ours.
    */
-  preceding?: { from: Address; to: Address | null; data: Hex; value: bigint; gas: bigint };
+  preceding?: { from: Address; to: Address | null; data: Hex; value: bigint; gas: bigint; raw?: Hex };
 }
 
 export type SimResult =
@@ -73,12 +75,16 @@ export class EthCallSimulator implements Simulator {
   /** Ours after `pre` in one simulated block. The node must support eth_simulateV1. */
   private async simulateAfter(req: SimRequest, pre: NonNullable<SimRequest['preceding']>): Promise<SimResult> {
     try {
+      const from =
+        pre.from === zeroAddress && pre.raw
+          ? await recoverTransactionAddress({ serializedTransaction: pre.raw as never })
+          : pre.from;
       const [blk] = await simulateBlocks(this.client, {
         blockTag: req.blockTag ?? 'latest',
         blocks: [
           {
             calls: [
-              { account: pre.from, to: pre.to, data: pre.data, value: pre.value, gas: pre.gas },
+              { account: from, to: pre.to, data: pre.data, value: pre.value, gas: pre.gas },
               { account: req.from, to: req.to, data: req.data },
             ],
           },

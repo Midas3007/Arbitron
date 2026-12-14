@@ -36,6 +36,8 @@ export interface PendingTx {
   value: bigint;
   gas: bigint;
   seenAt: number;
+  /** Serialized raw tx for lazy sender recovery if eth_simulateV1 fallback is ever needed. */
+  raw?: Hex;
 }
 
 type SpecPool = Pool & { lastLogIndex: number; pendingTx?: PendingTx };
@@ -374,7 +376,7 @@ export class ChainWatcher {
       applied.push(p.meta.id);
     }
     if (applied.length) {
-      this.scheduleFlush();
+      this.scheduleFlush(true);
       setTimeout(() => {
         const stale = applied.filter((id) => (this.pools.get(id) as SpecPool | undefined)?.pendingTx?.hash === tx.hash);
         if (stale.length) this.refetch(stale);
@@ -384,20 +386,68 @@ export class ChainWatcher {
   }
 
   /**
-   * The feed transaction a route has to be simulated after, from its pool addresses: undefined
-   * when none of them carries one, 'conflict' when they carry different ones.
+   * Applies locally predicted post-swap pool states from a sequencer-feed tx with zero RPC calls.
+   * Same conflict/freshness/TTL invariants as applySpeculative().
+   */
+  applySpeculativeStates(updates: ReadonlyMap<string, PoolState>, tx: PendingTx, ttlMs = 3_000): string[] {
+    const applied: string[] = [];
+    for (const [id, next] of updates) {
+      const p = this.pools.get(id) as SpecPool | undefined;
+      if (!p || !this.isFresh(p)) continue;
+      if (p.pendingTx && p.pendingTx.hash !== tx.hash) {
+        this.stats.speculativeConflicts++;
+        p.dirty = true;
+        this.refetch([p.meta.id]);
+        continue;
+      }
+      if (next.type === 'cl' && this.nearWindowEdge(next)) {
+        this.stats.speculativeConflicts++;
+        p.dirty = true;
+        this.refetch([p.meta.id]);
+        continue;
+      }
+      p.state = next;
+      p.pendingTx = tx;
+      p.updatedAtMs = this.now();
+      this.stats.speculative++;
+      this.changed.add(p.meta.id);
+      applied.push(p.meta.id);
+    }
+    if (applied.length) {
+      this.scheduleFlush(true);
+      setTimeout(() => {
+        const stale = applied.filter((id) => (this.pools.get(id) as SpecPool | undefined)?.pendingTx?.hash === tx.hash);
+        if (stale.length) this.refetch(stale);
+      }, ttlMs).unref?.();
+    }
+    return applied;
+  }
+
+  /**
+   * The feed transaction a route has to be simulated after, from its pool addresses (or V4 ids):
+   * undefined when none of them carries one, 'conflict' when they carry different ones.
    */
   pendingFor(poolAddrs: readonly string[]): { tx: PendingTx; sqrtByPool: Map<string, bigint> } | 'conflict' | undefined {
     let tx: PendingTx | undefined;
     const sqrtByPool = new Map<string, bigint>();
     for (const a of poolAddrs) {
-      const p = this.byAddr.get(a.toLowerCase()) as SpecPool | undefined;
+      const k = a.toLowerCase();
+      const p = (this.byAddr.get(k) ?? this.pools.get(k)) as SpecPool | undefined;
       if (!p?.pendingTx) continue;
       if (tx && tx.hash !== p.pendingTx.hash) return 'conflict';
       tx = p.pendingTx;
-      if (p.state?.type === 'cl') sqrtByPool.set(a.toLowerCase(), p.state.sqrtPriceX96);
+      if (p.state?.type === 'cl') sqrtByPool.set(k, p.state.sqrtPriceX96);
     }
     return tx ? { tx, sqrtByPool } : undefined;
+  }
+
+  /** Pending feed tx hash carried by any of `poolIds`, if any (used to avoid dedup collisions on speculative updates). */
+  pendingHash(poolIds: readonly string[]): Hex | undefined {
+    for (const id of poolIds) {
+      const p = this.pools.get(id) as SpecPool | undefined;
+      if (p?.pendingTx) return p.pendingTx.hash;
+    }
+    return undefined;
   }
 
   private withSwap(s: ClState, sqrt: bigint, liq: bigint, tickWord: bigint): ClState {
@@ -537,10 +587,10 @@ export class ChainWatcher {
     return mismatched.length;
   }
 
-  private scheduleFlush(): void {
+  private scheduleFlush(urgent = false): void {
     if (this.flushPending) return;
     this.flushPending = true;
-    setImmediate(() => {
+    const run = () => {
       this.flushPending = false;
       const changed = this.changed;
       this.changed = new Set();
@@ -551,11 +601,14 @@ export class ChainWatcher {
           this.o.logger.error({ err: (e as Error).message }, 'watcher listener threw');
         }
       }
-    });
+    };
+    if (urgent) queueMicrotask(run);
+    else setImmediate(run);
   }
 
   poolByAddress(a: Address): Pool | undefined {
-    return this.byAddr.get(a.toLowerCase());
+    const k = a.toLowerCase();
+    return this.byAddr.get(k) ?? this.pools.get(k);
   }
 }
 

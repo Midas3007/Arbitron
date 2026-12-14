@@ -20,11 +20,13 @@ import { broadcasterConfigFromEnv } from './core/broadcasterConfig.js';
 import { CircuitBreaker } from './core/circuitBreaker.js';
 import { applyExecutorGate, executorAcceptsFourHop } from './config/executorGate.js';
 import { FeedSpeculator } from './watcher/feedSpeculator.js';
+import { LocalSwapDecoder } from './watcher/localSwapDecoder.js';
 import { SequencerFeedMeter } from './watcher/sequencerFeed.js';
 import { MorphoWorker } from './workers/morphoWorker.js';
+import { OpL1FeeCache } from './core/gas.js';
 import { makeKillSwitch } from './core/killSwitch.js';
 import { NonceManager } from './core/nonceManager.js';
-import { makePublicClient } from './core/rpc.js';
+import { makeBackgroundClient, makePublicClient, mergeTxUrls } from './core/rpc.js';
 import { TxBroadcaster, type ExecutionRequest } from './core/txBroadcaster.js';
 import { Engine, type Submitter } from './engine/engine.js';
 import { FlashBook } from './engine/flash.js';
@@ -70,10 +72,14 @@ async function startChain(key: ChainKey, env: EngineEnv, log: Logger, alerter: A
   const cfg = CHAINS[key];
   const rt = env.chains[key]!;
   const clog = log.child({ chain: key });
-  const client = makePublicClient(key, rt.httpUrls, 5_000);
+  // Split free RPC traffic: hotClient ranks endpoints by latency for trading/sim/nonces;
+  // bgClient rotates secondary RPCs first so reconcile, race meter & liquidations don't throttle trading.
+  const client = makePublicClient(key, rt.httpUrls, 3_500, { rank: true });
+  const bgClient = makeBackgroundClient(key, rt.httpUrls, 8_000);
+  const secondaryWs = rt.wsUrls.length > 0 ? rt.wsUrls[rt.wsUrls.length - 1] : undefined;
   // Only what the deployed executor allows: registry additions wait for the owner's setTokens /
   // setVenue call, then go live on the next restart.
-  const gate = await applyExecutorGate(client, rt.executor, TOKENS[key], getProtocols(key));
+  const gate = await applyExecutorGate(bgClient, rt.executor, TOKENS[key], getProtocols(key));
   if (gate.droppedTokens.length || gate.droppedVenues.length) {
     clog.warn({ tokens: gate.droppedTokens, venues: gate.droppedVenues }, 'not allowed on the executor yet (owner setTokens / setVenue); left out until then');
   }
@@ -111,7 +117,7 @@ async function startChain(key: ChainKey, env: EngineEnv, log: Logger, alerter: A
 
   const watcher = new ChainWatcher({
     chain: cfg,
-    client,
+    client: bgClient,
     protocols,
     pools: universe.pools,
     logger: clog,
@@ -123,15 +129,18 @@ async function startChain(key: ChainKey, env: EngineEnv, log: Logger, alerter: A
         (url, i) => new WsFeed({ url, label: `ws${i}`, handlers, logger: clog, staleMs: Math.max(cfg.maxHeadAgeMs, 3_000) }),
       );
       if (feeds.length === 0) {
-        feeds.push(new PollFeed({ client, label: 'http-poll', handlers, logger: clog, intervalMs: env.POLL_MS || cfg.blockTimeMs }));
+        feeds.push(new PollFeed({ client: bgClient, label: 'http-poll', handlers, logger: clog, intervalMs: env.POLL_MS || cfg.blockTimeMs }));
       }
       return feeds;
     },
   });
 
-  const hubs = tokens.filter((t) => t.hub).map((t) => t.address);
-  const flash = new FlashBook(client, waterfall, hubs, cfg.wrappedNative, clog, env.AAVE_FLASH_FALLBACK);
+  // Track flash liquidity for ALL allowlisted tokens (single Multicall3) so non-hub 2-hop gaps
+  // (e.g. WBTC/cbBTC, WBTC/EVA, wstETH/weETH, DAI/USDC.e) can borrow and execute too.
+  const flash = new FlashBook(bgClient, waterfall, tokens.map((t) => t.address), cfg.wrappedNative, clog, env.AAVE_FLASH_FALLBACK);
   await flash.refresh();
+  const l1FeeCache = new OpL1FeeCache(bgClient, cfg.l1Fee);
+  await l1FeeCache.refresh().catch(() => undefined);
 
   let submitter: Submitter;
   let mode: 'watch-only' | 'dry-run' | 'live';
@@ -184,12 +193,14 @@ async function startChain(key: ChainKey, env: EngineEnv, log: Logger, alerter: A
         simulator = revm;
       }
     }
+    const nonces = signer ? new NonceManager(client, rt.executionWallet, env.MAX_IN_FLIGHT) : undefined;
+    if (nonces) await nonces.warm().catch((e) => clog.warn({ err: (e as Error).message.split('\n')[0] }, 'initial nonce warm failed'));
     broadcaster = new TxBroadcaster({
       // Bid policy (TODO §4): the race meter tells whether a route's pools are contested.
       bidContext: (pools, grossUsd) => race?.bidContext(pools, grossUsd, env.TIP_CONTESTED_WINDOW_MIN * 60_000) ?? {},
       // Feed trading (TODO §6): routes priced after a pending feed tx are simulated after it.
       pendingFor: key === 'arbitrum' && env.ARBITRUM_FEED_TRADING ? (pools) => watcher.pendingFor(pools) : undefined,
-      // Fast feed path (FEED_FAST_SEND): inputs read from memory instead of the RPC.
+      // Cached state read from memory instead of RPC on every trade (eliminates getBlock/getBalance/slot0/getL1Fee).
       cached: {
         baseFee: () => (watcher.head && watcher.headAgeMs() <= cfg.maxHeadAgeMs ? watcher.head.baseFeePerGas : undefined),
         blockNumber: () => watcher.head?.number,
@@ -198,6 +209,7 @@ async function startChain(key: ChainKey, env: EngineEnv, log: Logger, alerter: A
           const p = watcher.poolByAddress(pool as Address);
           return p && watcher.isFresh(p) && p.state?.type === 'cl' ? p.state.sqrtPriceX96 : undefined;
         },
+        l1Fee: (data) => l1FeeCache.estimate(data),
       },
       chain: cfg,
       client,
@@ -209,9 +221,9 @@ async function startChain(key: ChainKey, env: EngineEnv, log: Logger, alerter: A
       cfg: broadcasterConfigFromEnv(env),
       logger: clog,
       signer,
-      nonces: signer ? new NonceManager(client, rt.executionWallet, env.MAX_IN_FLIGHT) : undefined,
+      nonces,
       privateTxUrl: rt.privateTxUrl,
-      publicTxUrls: rt.httpUrls,
+      publicTxUrls: mergeTxUrls(key, rt.httpUrls),
       killSwitch: makeKillSwitch(process.env, env.KILL_SWITCH_FILE),
     });
     submitter = broadcaster;
@@ -274,7 +286,7 @@ async function startChain(key: ChainKey, env: EngineEnv, log: Logger, alerter: A
   if (env.RACE_METER) {
     race = new RaceMeter({
       chain: key,
-      client,
+      client: bgClient,
       route: (l) => watcher.route(l),
       poolManager: protocols.uniswapV4?.poolManager,
       tokens,
@@ -292,11 +304,12 @@ async function startChain(key: ChainKey, env: EngineEnv, log: Logger, alerter: A
     const r = race;
     watcher.tap({ log: (pool, l) => r.onLog(pool, l), head: (h) => r.onHead(h) });
     // Chain-wide swap stream on its own socket (one subscription, pushed by the node, no polling).
-    // Without a WebSocket URL the meter falls back to receipts of txs touching 2+ of our pools.
-    if (rt.wsUrls[0]) {
+    // Uses the secondary WS when multiple are configured, and can be turned off via RACE_SWAP_STREAM=false
+    // on tight free-tier WebSocket quotas.
+    if (env.RACE_SWAP_STREAM && secondaryWs) {
       r.attachSwapStream();
       const swaps = new WsFeed({
-        url: rt.wsUrls[0],
+        url: secondaryWs,
         label: 'race-swaps',
         logger: clog,
         staleMs: 60_000,
@@ -313,14 +326,31 @@ async function startChain(key: ChainKey, env: EngineEnv, log: Logger, alerter: A
   let feedSpec: FeedSpeculator | undefined;
   if (key === 'arbitrum' && env.ARBITRUM_SEQUENCER_FEED_URL) {
     const strip = (a: string) => a.toLowerCase().slice(2);
-    if (env.ARBITRUM_FEED_TRADING) feedSpec = new FeedSpeculator({ client, watcher, maxInFlight: env.FEED_MAX_IN_FLIGHT, logger: clog.child({ part: 'feed-trading' }) });
+    const localDecoder = new LocalSwapDecoder(watcher.pools.values(), protocols, cfg.wrappedNative, (p) => watcher.isFresh(p));
+    // Pre-build the tracked pool set once (including V4 PoolManager) instead of per feed frame.
+    const feedPoolSet = new Set<string>();
+    for (const p of watcher.pools.values()) {
+      if (p.meta.kind !== 'uniV4') feedPoolSet.add(strip(p.meta.address));
+    }
+    if (protocols.uniswapV4?.poolManager) feedPoolSet.add(strip(protocols.uniswapV4.poolManager));
+    if (env.ARBITRUM_FEED_TRADING) {
+      feedSpec = new FeedSpeculator({
+        client,
+        watcher,
+        localDecoder,
+        localOnly: env.FEED_LOCAL_ONLY,
+        maxInFlight: env.FEED_MAX_IN_FLIGHT,
+        logger: clog.child({ part: 'feed-trading' }),
+      });
+    }
     const spec = feedSpec;
     const m = new SequencerFeedMeter({
       onFlagged: spec ? (t) => void spec.onFlagged(t) : undefined,
       url: env.ARBITRUM_SEQUENCER_FEED_URL,
       logger: clog.child({ part: 'seq-feed' }),
-      pools: () => new Set([...watcher.pools.values()].filter((p) => p.meta.kind !== 'uniV4').map((p) => strip(p.meta.address))),
+      pools: () => feedPoolSet,
       tokens: new Set(tokens.map((t) => strip(t.address))),
+      routers: localDecoder.knownRoutersNoPrefix(),
     });
     seqFeed = m;
     watcher.tap({ log: (pool, l) => m.onPoolLog(pool, l) });
@@ -331,14 +361,14 @@ async function startChain(key: ChainKey, env: EngineEnv, log: Logger, alerter: A
   // from Aave to liquidate on Aave is avoided on purpose.
   let liq: LiquidationWorker | undefined;
   if (env.STRATEGY_LIQUIDATION && protocols.aaveV3) {
-    const liqFlash = new FlashBook(client, waterfall, tokens.map((t) => t.address), cfg.wrappedNative, clog, false);
+    const liqFlash = new FlashBook(bgClient, waterfall, tokens.map((t) => t.address), cfg.wrappedNative, clog, false);
     await liqFlash.refresh();
     const t = setInterval(() => void liqFlash.refresh(), env.FLASH_REFRESH_MS);
     t.unref?.();
     stopExtra.push(() => clearInterval(t));
     liq = new LiquidationWorker({
       chain: key,
-      client,
+      client: bgClient,
       logsClient: env.LIQ_LOGS_RPC_URL ? makePublicClient(key, [env.LIQ_LOGS_RPC_URL], 30_000) : undefined,
       aave: protocols.aaveV3,
       tokens,
@@ -370,7 +400,7 @@ async function startChain(key: ChainKey, env: EngineEnv, log: Logger, alerter: A
     else {
       const w = new MorphoWorker({
         chain: key,
-        client,
+        client: bgClient,
         logsClient: env.LIQ_LOGS_RPC_URL ? makePublicClient(key, [env.LIQ_LOGS_RPC_URL], 30_000) : undefined,
         morpho: protocols.morphoBlue,
         tokens,
@@ -403,9 +433,9 @@ async function startChain(key: ChainKey, env: EngineEnv, log: Logger, alerter: A
     await w.start().catch((e) => clog.warn({ err: (e as Error).message.split('\n')[0] }, 'liquidation worker failed to start; arbitrage continues'));
     // Price updates pushed by the node (one chain-wide subscription): borrowers near the edge are
     // re-read the moment a feed moves, not up to LIQ_HOT_SWEEP_MS later.
-    if (rt.wsUrls[0]) {
+    if (secondaryWs) {
       const prices = new WsFeed({
-        url: rt.wsUrls[0],
+        url: secondaryWs,
         label: 'oracle-updates',
         logger: clog,
         staleMs: 60_000,
@@ -425,15 +455,16 @@ async function startChain(key: ChainKey, env: EngineEnv, log: Logger, alerter: A
     timers.push(t);
   };
   every(env.FLASH_REFRESH_MS, () => flash.refresh());
+  if (cfg.l1Fee.kind === 'opStack') every(15_000, () => l1FeeCache.refresh());
   every(env.PRICE_REFRESH_MS, async () => {
-    await refreshOraclePrices(client, protocols.aaveV3?.oracle, tokens, prices);
+    await refreshOraclePrices(bgClient, protocols.aaveV3?.oracle, tokens, prices);
     derivePoolPrices([...watcher.pools.values()], tokens, prices);
   });
   // Gas wallet balance (field notes §6/§7): status line + low-gas alert.
   if (rt.executionWallet) {
     const wallet = rt.executionWallet;
     const checkWallet = async () => {
-      walletWei = await client.getBalance({ address: wallet });
+      walletWei = await bgClient.getBalance({ address: wallet });
       walletEth = Number(walletWei) / 1e18;
       if (walletEth < env.LOW_GAS_BALANCE_ETH) {
         alerter.send(`lowgas:${key}`, 'warn', `${key} gas wallet low: ${walletEth.toFixed(4)} ETH (alert below ${env.LOW_GAS_BALANCE_ETH}). Top it up.`);

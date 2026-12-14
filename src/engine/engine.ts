@@ -104,8 +104,15 @@ export class Engine {
   constructor(private readonly o: EngineOptions) {
     this.tok = new Map(o.tokens.map((t) => [t.address.toLowerCase(), t]));
     const starts = o.tokens.filter((t) => t.hub).map((t) => t.address);
-    this.index = enumerateCycles([...o.watcher.pools.values()], starts, { crossDex: o.cfg.crossDex, triangular: o.cfg.triangular, maxCycles: o.cfg.maxCycles, fourHop: o.cfg.fourHop });
-    o.logger.info({ cycles: this.index.cycles.length, pools: o.watcher.pools.size, starts: starts.length }, 'route index built');
+    const crossDexStarts = o.tokens.map((t) => t.address);
+    this.index = enumerateCycles([...o.watcher.pools.values()], starts, {
+      crossDex: o.cfg.crossDex,
+      triangular: o.cfg.triangular,
+      maxCycles: o.cfg.maxCycles,
+      fourHop: o.cfg.fourHop,
+      crossDexStarts,
+    });
+    o.logger.info({ cycles: this.index.cycles.length, pools: o.watcher.pools.size, starts: starts.length, crossDexStarts: crossDexStarts.length }, 'route index built');
   }
 
   private now(): number {
@@ -159,17 +166,44 @@ export class Engine {
   evaluate(changed: Iterable<string>, head: Head): Opportunity[] {
     const idx = new Set<number>();
     for (const id of changed) for (const i of this.index.byPool.get(id) ?? []) idx.add(i);
+    // Cache pool freshness and directional spot rates for the duration of this update:
+    // the same pool appears in dozens of cycles, so this avoids repeated BigInt/sqrt math.
+    const freshCache = new Map<string, boolean>();
+    const rate01 = new Map<string, number>();
+    const rate10 = new Map<string, number>();
     const opps: Opportunity[] = [];
     for (const i of idx) {
       const c = this.index.cycles[i]!;
       this.stats.cyclesChecked++;
-      if (!c.legs.every((l) => this.o.watcher.isFresh(l.pool))) {
+      let allFresh = true;
+      for (const l of c.legs) {
+        const pid = l.pool.meta.id;
+        let f = freshCache.get(pid);
+        if (f === undefined) {
+          f = this.o.watcher.isFresh(l.pool);
+          freshCache.set(pid, f);
+        }
+        if (!f) {
+          allFresh = false;
+          break;
+        }
+      }
+      if (!allFresh) {
         this.stats.staleSkips++;
         this.note(c, head.number, undefined, true);
         continue;
       }
       let rate = 1;
-      for (const l of c.legs) rate *= spotRate(l.pool, l.zeroForOne);
+      for (const l of c.legs) {
+        const pid = l.pool.meta.id;
+        const cache = l.zeroForOne ? rate01 : rate10;
+        let r = cache.get(pid);
+        if (r === undefined) {
+          r = spotRate(l.pool, l.zeroForOne);
+          cache.set(pid, r);
+        }
+        rate *= r;
+      }
       if (!(rate > 1)) {
         this.note(c, head.number, undefined, false);
         continue;
@@ -193,7 +227,10 @@ export class Engine {
       if (sent >= this.o.cfg.maxSubmitPerUpdate) break;
       const pools = opp.cycle.legs.map((l) => l.pool.meta.id);
       if (pools.some((p) => used.has(p))) continue;
-      const key = `${opp.cycle.key}@${opp.block}`;
+      // Include pending feed tx hash when speculative so multiple feed swaps within the same
+      // head block are not mistakenly dropped as duplicates of an earlier trade.
+      const pend = this.o.watcher.pendingHash?.(pools);
+      const key = pend ? `${opp.cycle.key}@${opp.block}:${pend}` : `${opp.cycle.key}@${opp.block}`;
       if (this.submitted.has(key)) continue;
       this.submitted.add(key);
       if (this.submitted.size > 10_000) this.submitted.clear();
@@ -263,7 +300,7 @@ export class Engine {
     let r = freeHi > lo ? sizeCycle(c, lo, freeHi) : null;
     let viaAave = false;
     if (aaveHi > freeHi && aaveHi > lo) {
-      const ra = sizeCycle(c, lo, aaveHi, 36, this.o.flash.aaveFeeBps ?? 0);
+      const ra = sizeCycle(c, lo, aaveHi, 24, this.o.flash.aaveFeeBps ?? 0);
       if (ra && (!r || ra.profit > r.profit)) {
         r = ra;
         viaAave = true;

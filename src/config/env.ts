@@ -195,9 +195,26 @@ const engineSchema = z.object({
    * once reverted fast trades have cost FEED_FAST_MAX_REVERT_USD_PER_DAY in gas.
    */
   FEED_FAST_SEND: bool.default(true),
+  /**
+   * Pure zero-RPC local feed prediction: decode sequencer feed swaps locally and never call
+   * eth_simulateV1 on the RPC. Ideal on free RPCs that don't support eth_simulateV1 or rate-limit.
+   */
+  FEED_LOCAL_ONLY: bool.default(false),
+  /**
+   * Skip pre-flight eth_call simulation on block-triggered opportunities too (sends on exact local
+   * math with on-chain price checks + minProfit floor, bounded by FEED_FAST_MAX_REVERT_USD_PER_DAY).
+   */
+  FAST_SEND_BLOCK: bool.default(false),
+  /**
+   * Allow fast-send on mixed / Uniswap V4 / V2 routes (still attaches V3 price checks where present
+   * and enforces minProfit on-chain + daily revert budget). Useful on Arbitrum where ~70% of arb uses V4.
+   */
+  FAST_SEND_ALLOW_UNCHECKED: bool.default(false),
   /** Feed swaps replayed at once; more are skipped while busy (14 Dec: ~1/3 skipped at 4). */
   FEED_MAX_IN_FLIGHT: z.coerce.number().int().min(1).max(64).default(12),
   FEED_FAST_MAX_REVERT_USD_PER_DAY: z.coerce.number().min(0).max(100).default(0.5),
+  /** Open a separate chain-wide swap WebSocket for RaceMeter (false saves ~90% WS load on free RPCs). */
+  RACE_SWAP_STREAM: bool.default(true),
   /** Receipt reads per minute for the race meter (it never competes with trading beyond this). */
   RACE_MAX_RECEIPTS_PER_MIN: z.coerce.number().int().min(1).max(3_000).default(120),
   /** Rival fills at or above this gross USD get a missed-gap record. */

@@ -62,3 +62,46 @@ export function costBreakdown(gasUsed: bigint, baseFee: bigint, tip: bigint, max
   const l2FeeWei = gasUsed * price;
   return { gasUsed, effectiveGasPrice: price, l2FeeWei, l1FeeWei, totalWei: l2FeeWei + l1FeeWei };
 }
+
+/**
+ * Background-refreshed OP Stack L1 fee cache.
+ *
+ * Calling `GasPriceOracle.getL1Fee` sequentially after simulation adds a full RPC round trip
+ * (~50-200 ms on free RPCs) to every Base/OP trade even though the L1 data fee is tiny (~1.5e-9 ETH)
+ * and changes slowly with L1 blocks (~12 s). Refreshing one representative probe payload in the
+ * background every 15-30 s lets `TxBroadcaster.assess()` price the L1 fee in 0 ms (0 RPC calls),
+ * with a +15% safety cushion and automatic fallback when stale.
+ */
+export class OpL1FeeCache {
+  private sampleFee?: bigint;
+  private updatedAt = 0;
+  private static readonly SAMPLE_BYTES = 800;
+  private static readonly SAMPLE_TX: Hex = `0x${'ab'.repeat(OpL1FeeCache.SAMPLE_BYTES)}` as Hex;
+
+  constructor(
+    private readonly client: PublicClient,
+    private readonly model: L1FeeModel,
+    private readonly maxAgeMs = 120_000,
+    private readonly clock: () => number = Date.now,
+  ) {}
+
+  async refresh(): Promise<void> {
+    if (this.model.kind !== 'opStack') return;
+    const fee = await this.client.readContract({
+      address: this.model.gasPriceOracle,
+      abi: GAS_PRICE_ORACLE_ABI,
+      functionName: 'getL1Fee',
+      args: [OpL1FeeCache.SAMPLE_TX],
+    });
+    this.sampleFee = fee;
+    this.updatedAt = this.clock();
+  }
+
+  /** Synchronous L1 fee estimate scaled by calldata length (+15% cushion), or undefined if cold/stale. */
+  estimate(dataHex: Hex): bigint | undefined {
+    if (this.model.kind !== 'opStack') return 0n;
+    if (this.sampleFee === undefined || this.clock() - this.updatedAt > this.maxAgeMs) return undefined;
+    const bytes = Math.max(100, Math.floor((dataHex.length - 2) / 2) + 120);
+    return (this.sampleFee * BigInt(bytes) * 115n) / (BigInt(OpL1FeeCache.SAMPLE_BYTES) * 100n) + 1n;
+  }
+}

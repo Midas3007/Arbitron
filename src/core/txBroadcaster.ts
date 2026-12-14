@@ -64,12 +64,15 @@ export interface BroadcasterConfig {
    */
   priceCheckToleranceBps?: number;
   /**
-   * Feed trades (a route priced after a sequencer-feed tx) skip the simulation and send on the
-   * engine's own price, with every input read from memory: no RPC round trip before signing.
-   * The on-chain price checks and profit floor still guard the trade; a miss costs only gas.
+   * Zero-RPC-read fast path: skip pre-flight simulation and send on the engine's own exact math,
+   * with every input read from memory (no RPC round trip before signing).
+   * The on-chain price checks and minProfit floor still guard the trade; a miss costs only gas.
    * Off for the rest of the UTC day once reverted fast trades have cost `maxRevertUsdPerDay`.
+   *  - `blockTriggered`: also use fast path on normal block-triggered gaps (not just feed txs).
+   *  - `allowUnchecked`: also use fast path on routes containing V4 / V2 / Algebra legs (still
+   *    attaches price checks for every V3-like leg on the route; guarded by minProfit + budget).
    */
-  feedFastSend?: { maxRevertUsdPerDay: number };
+  feedFastSend?: { maxRevertUsdPerDay: number; blockTriggered?: boolean; allowUnchecked?: boolean };
 }
 
 export interface BroadcasterDeps {
@@ -99,11 +102,17 @@ export interface BroadcasterDeps {
    * Sequencer-feed tx a route's pools are already priced after (TODO §6): the trade is simulated
    * after it, and its price checks use the pools' state after it. 'conflict': two different ones.
    */
-  pendingFor?: (pools: readonly string[]) => { tx: { hash: Hex; from: Address; to: Address | null; data: Hex; value: bigint; gas: bigint }; sqrtByPool: Map<string, bigint> } | 'conflict' | undefined;
+  pendingFor?: (pools: readonly string[]) => { tx: { hash: Hex; from: Address; to: Address | null; data: Hex; value: bigint; gas: bigint; raw?: Hex }; sqrtByPool: Map<string, bigint> } | 'conflict' | undefined;
   /** Race-meter view for the bid policy: is a route's pool contested, what do rivals pay there. */
   bidContext?: (pools: readonly string[], grossUsd: number) => { contested?: boolean; rivalCostPct?: number };
-  /** In-memory reads for the fast feed path (feedFastSend). undefined = not known: take the normal path. */
-  cached?: { baseFee(): bigint | undefined; blockNumber(): bigint | undefined; balance(): bigint | undefined; sqrt(pool: string): bigint | undefined };
+  /** In-memory reads (used on all trades when fresh to avoid redundant RPC round trips). */
+  cached?: {
+    baseFee(): bigint | undefined;
+    blockNumber(): bigint | undefined;
+    balance(): bigint | undefined;
+    sqrt(pool: string): bigint | undefined;
+    l1Fee?(dataHex: Hex): bigint | undefined;
+  };
   /** Injectable for tests. */
   send?: (rawTx: Hex) => Promise<Hex>;
   clock?: () => number;
@@ -301,7 +310,12 @@ export class TxBroadcaster {
     if (pend) this.stats.behindFeed++;
     if (pend) this.d.logger.debug({ id: req.id, after: pend.tx.hash }, 'pricing after a sequencer-feed transaction');
 
-    const fast = pend ? this.fastInputs(req, draft, pend.sqrtByPool) : undefined;
+    const canFast = Boolean(pend || cfg.feedFastSend?.blockTriggered);
+    const fast = canFast ? this.fastInputs(req, draft, pend?.sqrtByPool) : undefined;
+    const c = this.d.cached;
+    const cachedBaseFee = c?.baseFee();
+    const cachedBlockNum = c?.blockNumber();
+    const cachedBalance = c?.balance();
     const [sim, block, tokenUsd, nativeUsd, balance, autoChecks] = fast
       ? await Promise.all([
           Promise.resolve(fast.sim),
@@ -313,10 +327,12 @@ export class TxBroadcaster {
         ])
       : await Promise.all([
           simulator.simulate({ from: this.d.wallet, to: this.d.executor, data: draftData, preceding: pend?.tx }),
-          client.getBlock({ blockTag: 'latest' }),
+          cachedBaseFee !== undefined && cachedBlockNum !== undefined
+            ? Promise.resolve({ baseFeePerGas: cachedBaseFee, number: cachedBlockNum })
+            : client.getBlock({ blockTag: 'latest' }),
           prices.usd(token.address),
           prices.usd(chain.wrappedNative),
-          client.getBalance({ address: this.d.wallet }),
+          cachedBalance !== undefined ? Promise.resolve(cachedBalance) : client.getBalance({ address: this.d.wallet }),
           req.plan.checks.length > 0 ? Promise.resolve(req.plan.checks) : this.autoPriceChecks(req.plan, this.checkBandBps(req), pend?.sqrtByPool),
         ]);
     if (!sim.ok) return this.skip(req, `simulation reverted: ${sim.error}`);
@@ -335,15 +351,19 @@ export class TxBroadcaster {
     }
 
     const baseFee = block.baseFeePerGas ?? 0n;
-    const l1FeeWei = await estimateL1Fee(client, chain.l1Fee, {
-      chainId: chain.chainId,
-      to: this.d.executor,
-      data: draftData,
-      nonce: 0,
-      gas: sim.gasUsed,
-      maxFeePerGas: baseFee * 2n,
-      maxPriorityFeePerGas: baseFee,
-    });
+    const cachedL1 = c?.l1Fee?.(draftData);
+    const l1FeeWei =
+      cachedL1 !== undefined
+        ? cachedL1
+        : await estimateL1Fee(client, chain.l1Fee, {
+            chainId: chain.chainId,
+            to: this.d.executor,
+            data: draftData,
+            nonce: 0,
+            gas: sim.gasUsed,
+            maxFeePerGas: baseFee * 2n,
+            maxPriorityFeePerGas: baseFee,
+          });
 
     const routeKey = GasTracker.routeKey(draft.flashSource, draft.hops.map((h) => h.venue));
     const checked = autoChecks.length > 0;
@@ -461,9 +481,10 @@ export class TxBroadcaster {
    * (after the feed tx). undefined = something is missing or the day's budget is spent: take the
    * normal, simulated path.
    */
-  private fastInputs(req: ExecutionRequest, plan: Plan, sqrtAfterFeed: Map<string, bigint>) {
+  private fastInputs(req: ExecutionRequest, plan: Plan, sqrtAfterFeed?: Map<string, bigint>) {
     const c = this.d.cached;
-    if (!this.d.cfg.feedFastSend || !c || this.d.cfg.dryRun) return undefined;
+    const fcfg = this.d.cfg.feedFastSend;
+    if (!fcfg || !c || this.d.cfg.dryRun) return undefined;
     if (!req.expectedProfit || req.expectedProfit <= 0n || !req.expectedGas) return undefined;
     if (!this.fastBudgetLeft()) {
       if (!this.fastOffLogged) {
@@ -477,16 +498,22 @@ export class TxBroadcaster {
     const balance = c.balance();
     if (baseFee === undefined || number === undefined || balance === undefined) return undefined;
     const bps = this.checkBandBps(req);
-    // Only routes the contract can guard end to end: every pool price-checked (slot0 pools only).
-    // A Camelot / V2 / Curve / V4 leg has no on-chain check, so its trade is simulated first.
-    if (bps <= 0 || !plan.hops.every((h) => V3_LIKE.has(h.venue))) return undefined;
-    const pools = [...new Set(plan.hops.map((h) => h.pool))];
-    if (pools.length > MAX_PRICE_CHECKS) return undefined;
+    const allV3 = plan.hops.every((h) => V3_LIKE.has(h.venue));
+    // By default, require every hop to be V3-like (on-chain slot0 price check). When allowUnchecked
+    // is enabled (e.g. low-gas Arbitrum where ~70% of volume goes through V4), allow mixed/V4 routes
+    // while still attaching checks for any V3-like legs on the route.
+    if (!allV3 && !fcfg.allowUnchecked) return undefined;
+    if (allV3 && bps <= 0) return undefined;
+    const v3Pools = [...new Set(plan.hops.filter((h) => V3_LIKE.has(h.venue)).map((h) => h.pool))].slice(0, MAX_PRICE_CHECKS);
+    if (allV3 && v3Pools.length > MAX_PRICE_CHECKS) return undefined;
     const checks: PriceCheck[] = [];
-    {
-      for (const pool of pools) {
-        const sqrtP = sqrtAfterFeed.get(pool.toLowerCase()) ?? c.sqrt(pool);
-        if (sqrtP === undefined) return undefined; // every V3 pool must be checked on the fast path
+    if (bps > 0) {
+      for (const pool of v3Pools) {
+        const sqrtP = sqrtAfterFeed?.get(pool.toLowerCase()) ?? c.sqrt(pool);
+        if (sqrtP === undefined) {
+          if (allV3) return undefined; // every V3 pool must be checked on strict fast path
+          continue;
+        }
         const { min, max } = sqrtBand(sqrtP, bps);
         checks.push({ pool, minSqrtPriceX96: min, maxSqrtPriceX96: max });
       }
@@ -503,9 +530,9 @@ export class TxBroadcaster {
   }
 
   /**
-   * Builds pre-swap price checks for the V3-style pools on the route from their current slot0.
-   * If any pool has moved more than the tolerance by the time the tx executes, it reverts with
-   * GapGone for ~40k gas instead of burning the whole route (~480k on Base).
+   * Builds pre-swap price checks for the V3-style pools on the route from memory first (falling
+   * back to slot0 RPC only if not cached). If any pool has moved more than the tolerance by the
+   * time the tx executes, it reverts with GapGone for ~40k gas instead of ~480k.
    */
   private async autoPriceChecks(plan: Plan, bps: number, sqrtAfterFeed?: Map<string, bigint>): Promise<readonly PriceCheck[]> {
     if (bps <= 0) return [];
@@ -514,8 +541,9 @@ export class TxBroadcaster {
     await Promise.all(
       pools.map(async (pool) => {
         try {
-          // After a pending feed tx the chain's slot0 is the old price; use the price after it.
-          const sqrtP = sqrtAfterFeed?.get(pool.toLowerCase()) ?? (await this.d.client.readContract({ address: pool, abi: SLOT0_ABI, functionName: 'slot0' }));
+          // Prefer post-feed price, then live in-memory watcher price, then RPC slot0 fallback.
+          const cachedSqrt = sqrtAfterFeed?.get(pool.toLowerCase()) ?? this.d.cached?.sqrt(pool);
+          const sqrtP = cachedSqrt ?? (await this.d.client.readContract({ address: pool, abi: SLOT0_ABI, functionName: 'slot0' }));
           const { min, max } = sqrtBand(sqrtP, bps);
           out.push({ pool, minSqrtPriceX96: min, maxSqrtPriceX96: max });
         } catch {

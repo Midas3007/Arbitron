@@ -39,7 +39,7 @@ export function flashFee(amount: bigint, bps: number): bigint {
  * `feeBps` is the flash fee (0 for v4/Balancer); profit is net of it.
  * `hi` shrinks automatically when the loaded state can't answer for large inputs.
  */
-export function sizeCycle(c: Cycle, lo: bigint, hi: bigint, iterations = 36, feeBps = 0): SizeResult | null {
+export function sizeCycle(c: Cycle, lo: bigint, hi: bigint, iterations = 24, feeBps = 0): SizeResult | null {
   let evals = 0;
   const profitAt = (x: number): number => {
     evals++;
@@ -58,6 +58,7 @@ export function sizeCycle(c: Cycle, lo: bigint, hi: bigint, iterations = 36, fee
   let f1 = profitAt(x1);
   let f2 = profitAt(x2);
   for (let i = 0; i < iterations; i++) {
+    if (b - a <= Math.max(1, a * 1e-4)) break;
     if (f1 < f2) {
       a = x1;
       x1 = x2;
@@ -72,11 +73,13 @@ export function sizeCycle(c: Cycle, lo: bigint, hi: bigint, iterations = 36, fee
       f1 = profitAt(x1);
     }
   }
-  // Best of the bracket and the end points we know are valid.
+  // Best of the converged bracket and endpoints (deduplicated so we don't re-run identical sizes).
   let best: SizeResult | null = null;
+  const seen = new Set<bigint>();
   for (const x of [x1, x2, a, b]) {
     const amt = BigInt(Math.floor(x));
-    if (amt < lo) continue;
+    if (amt < lo || seen.has(amt)) continue;
+    seen.add(amt);
     const outs = simulateCycle(c, amt);
     evals++;
     if (!outs) continue;

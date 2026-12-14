@@ -26,7 +26,14 @@ export function broadcasterConfigFromEnv(env: EngineEnv): BroadcasterConfig {
     priceCheckToleranceBps: env.PRICE_CHECK_TOLERANCE_BPS,
     uncheckedMaxPriorityFeePerGas: env.UNCHECKED_MAX_PRIORITY_FEE_GWEI === undefined ? undefined : gwei(env.UNCHECKED_MAX_PRIORITY_FEE_GWEI),
     bidPolicy: bidPolicyFromEnv(env),
-    feedFastSend: env.ARBITRUM_FEED_TRADING && env.FEED_FAST_SEND ? { maxRevertUsdPerDay: env.FEED_FAST_MAX_REVERT_USD_PER_DAY } : undefined,
+    feedFastSend:
+      (env.ARBITRUM_FEED_TRADING && env.FEED_FAST_SEND) || env.FAST_SEND_BLOCK
+        ? {
+            maxRevertUsdPerDay: env.FEED_FAST_MAX_REVERT_USD_PER_DAY,
+            blockTriggered: env.FAST_SEND_BLOCK,
+            allowUnchecked: env.FAST_SEND_ALLOW_UNCHECKED,
+          }
+        : undefined,
   };
 }
 

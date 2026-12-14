@@ -36,7 +36,7 @@ const lc = (a: string) => a.toLowerCase();
 export function enumerateCycles(
   pools: readonly Pool[],
   startTokens: readonly Address[],
-  opts: { crossDex: boolean; triangular: boolean; maxCycles: number; fourHop?: boolean },
+  opts: { crossDex: boolean; triangular: boolean; maxCycles: number; fourHop?: boolean; crossDexStarts?: readonly Address[] },
 ): CycleIndex {
   const edges = new Map<string, Leg[]>();
   for (const p of pools) {
@@ -55,11 +55,30 @@ export function enumerateCycles(
     if (cycles.length >= opts.maxCycles) return;
     cycles.push({ key: legs.map((l) => `${l.pool.meta.id}${l.zeroForOne ? '>' : '<'}`).join('|'), strategyId, start: legs[0]!.tokenIn, legs });
   };
+  // For 2-hop cross-DEX loops, prioritize `startTokens` (hubs) first and then include any extra
+  // flash-loanable tokens (e.g. WBTC/cbBTC, wstETH/weETH, DAI/USDC.e) so non-hub pairs aren't blind.
+  const crossStarts: Address[] = [];
+  const seenCross = new Set<string>();
+  for (const t of startTokens) {
+    const k = lc(t);
+    if (!seenCross.has(k)) {
+      seenCross.add(k);
+      crossStarts.push(t);
+    }
+  }
+  for (const t of opts.crossDexStarts ?? []) {
+    const k = lc(t);
+    if (!seenCross.has(k)) {
+      seenCross.add(k);
+      crossStarts.push(t);
+    }
+  }
   // Two passes: every 2-hop cycle first (cheapest, most common), then 3-hop ones. If MAX_CYCLES
   // is reached, it cuts the longer cycles, not the 2-hop cycles of later start tokens.
   for (const pass of [2, 3] as const) {
     if (pass === 2 ? !opts.crossDex : !opts.triangular) continue;
-    for (const h of startTokens) {
+    const passStarts = pass === 2 ? crossStarts : startTokens;
+    for (const h of passStarts) {
       for (const a of edges.get(lc(h)) ?? []) {
         const x = lc(a.tokenOut);
         for (const b of edges.get(x) ?? []) {

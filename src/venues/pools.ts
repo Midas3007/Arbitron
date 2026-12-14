@@ -7,7 +7,7 @@
 import type { Address, Hex } from 'viem';
 import { hopData, VENUE, type V4PoolKey } from '../core/planCodec.js';
 import { aerodromeStableOut, aerodromeStableSpot, aerodromeVolatileOut, v2AmountOut } from './math/v2math.js';
-import { swapExactIn, v4SwapFee, type ConcentratedState } from './math/v3math.js';
+import { swapExactIn, swapExactInWithState, v4SwapFee, type ConcentratedState } from './math/v3math.js';
 
 export type PoolKind = 'uniV2' | 'aeroV2' | 'uniV3' | 'pancakeV3' | 'slipstream' | 'uniV4' | 'algebra' | 'camelotV2';
 
@@ -86,6 +86,37 @@ export function amountOut(pool: Pool, zeroForOne: boolean, amountIn: bigint): bi
     return pool.meta.kind === 'aeroV2' ? aerodromeVolatileOut(amountIn, rin, rout, s.fee) : v2AmountOut(amountIn, rin, rout, s.fee);
   }
   return swapExactIn(s, zeroForOne, amountIn, zeroForOne ? s.fee0to1 : s.fee1to0);
+}
+
+/**
+ * Simulates an exact-input swap on `pool` locally, returning both the output amount and the exact
+ * resulting PoolState (reserves for V2, sqrtPriceX96/tick/liquidity for CL). Returns null if the
+ * state can't answer or the swap would fail (e.g. zero output, out-of-window ticks, limit hit).
+ */
+export function simulatePoolSwap(
+  pool: Pick<Pool, 'meta' | 'state'>,
+  zeroForOne: boolean,
+  amountIn: bigint,
+  sqrtPriceLimitX96?: bigint,
+): { amountOut: bigint; nextState: PoolState } | null {
+  const s = pool.state;
+  if (!s || amountIn <= 0n) return null;
+  if (s.type === 'v2') {
+    const out = amountOut(pool as Pool, zeroForOne, amountIn);
+    if (out === null || out <= 0n) return null;
+    if (zeroForOne) {
+      if (out >= s.reserve1) return null;
+      return { amountOut: out, nextState: { ...s, reserve0: s.reserve0 + amountIn, reserve1: s.reserve1 - out } };
+    }
+    if (out >= s.reserve0) return null;
+    return { amountOut: out, nextState: { ...s, reserve0: s.reserve0 - out, reserve1: s.reserve1 + amountIn } };
+  }
+  const r = swapExactInWithState(s, zeroForOne, amountIn, zeroForOne ? s.fee0to1 : s.fee1to0, sqrtPriceLimitX96);
+  if (!r || r.amountOut <= 0n) return null;
+  return {
+    amountOut: r.amountOut,
+    nextState: { ...s, sqrtPriceX96: r.sqrtPriceX96, tick: r.tick, liquidity: r.liquidity },
+  };
 }
 
 const TWO96 = 2 ** 96;

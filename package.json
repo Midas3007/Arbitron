@@ -3,6 +3,8 @@
   "version": "0.1.0",
   "description": "Modular multi-chain EVM arbitrage & liquidation engine",
   "scripts": {
+    "dev": "tsx src/devServer.ts",
+    "lint": "tsc --noEmit",
     "build": "tsc -p tsconfig.build.json",
     "start": "tsx src/main.ts",
     "launch": "node dist/launch.js",

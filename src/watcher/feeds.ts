@@ -190,11 +190,13 @@ export class WsFeed implements Feed {
 
   private open(): void {
     if (this.stopped) return;
-    const ws = (this.o.connect ?? ((u: string) => new WebSocket(u, { handshakeTimeout: 5_000 })))(this.o.url);
+    const ws = (this.o.connect ?? ((u: string) => new WebSocket(u, { handshakeTimeout: 5_000, perMessageDeflate: false })))(this.o.url);
     this.ws = ws;
     this.subs.clear();
     this.pendingSub.clear();
     ws.on('open', () => {
+      const sock = (ws as unknown as { _socket?: { setNoDelay?: (b: boolean) => void } })._socket;
+      sock?.setNoDelay?.(true);
       this.backoff = this.o.minBackoffMs ?? 250;
       this.lastMsgAt = this.now();
       this.send('eth_subscribe', ['newHeads'], 'heads');
