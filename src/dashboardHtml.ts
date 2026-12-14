@@ -1,0 +1,1483 @@
+/**
+ * Arbitron Operations Dashboard HTML (served by devServer.ts).
+ *
+ * Theme derived directly from assets/logo.svg and media/launch-film/film.html:
+ *   Canvas #07080b + 32px technical grid, surfaces #0e1117 / #131720, hairline #232934,
+ *   steel #e6e9ee, muted #8b919b, Base #0052ff / #3d7bff, Arbitrum #28a0f0,
+ *   nominal #7ee0a1, signal alert #ff2a3d.
+ * Typography: Plus Jakarta Sans (UI & headings) + JetBrains Mono (tabular data & code).
+ */
+export const DASHBOARD_HTML = `<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>Arbitron — Operations Dashboard</title>
+  <meta name="description" content="Multi-chain EVM arbitrage & liquidation engine operations dashboard, live free-RPC latency prober, trade ledger viewer, and on-chain transaction inspector." />
+  <link rel="preconnect" href="https://fonts.googleapis.com" />
+  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
+  <link href="https://fonts.googleapis.com/css2?family=JetBrains+Mono:wght@400;500;600&family=Plus+Jakarta+Sans:wght@400;500;600;700&display=swap" rel="stylesheet" />
+  <style>
+    :root {
+      --bg: #07080b;
+      --surface: #0e1117;
+      --surface-2: #141923;
+      --border: #232934;
+      --border-strong: #3a3f48;
+      --text: #e6e9ee;
+      --steel: #d9dde3;
+      --muted: #8b919b;
+      --dim: #6b717c;
+      --base: #0052ff;
+      --base-light: #3d7bff;
+      --arb: #28a0f0;
+      --green: #7ee0a1;
+      --amber: #f5b942;
+      --red: #ff2a3d;
+      --sans: 'Plus Jakarta Sans', system-ui, -apple-system, sans-serif;
+      --mono: 'JetBrains Mono', ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+      --ease: cubic-bezier(0.16, 1, 0.3, 1);
+    }
+
+    * { box-sizing: border-box; }
+    html, body { height: 100%; }
+    body {
+      margin: 0;
+      background: var(--bg);
+      color: var(--text);
+      font-family: var(--sans);
+      font-size: 14px;
+      line-height: 1.55;
+      letter-spacing: 0.01em;
+      background-image:
+        linear-gradient(rgba(255, 255, 255, 0.028) 1px, transparent 1px),
+        linear-gradient(90deg, rgba(255, 255, 255, 0.028) 1px, transparent 1px);
+      background-size: 32px 32px;
+      -webkit-font-smoothing: antialiased;
+    }
+
+    .app {
+      display: grid;
+      grid-template-columns: 248px minmax(0, 1fr);
+      min-height: 100vh;
+    }
+
+    /* Sidebar */
+    aside {
+      background: var(--surface);
+      border-right: 1px solid var(--border);
+      display: flex;
+      flex-direction: column;
+      padding: 20px 16px;
+      position: sticky;
+      top: 0;
+      height: 100vh;
+    }
+    .brand {
+      display: flex;
+      align-items: center;
+      gap: 12px;
+      padding: 4px 8px 20px;
+      border-bottom: 1px solid var(--border);
+      margin-bottom: 18px;
+      text-decoration: none;
+      color: var(--text);
+    }
+    .brand img {
+      width: 34px;
+      height: 34px;
+      border: 1px solid var(--border-strong);
+      flex-shrink: 0;
+    }
+    .brand-name {
+      font-size: 16px;
+      font-weight: 700;
+      letter-spacing: 0.08em;
+      white-space: nowrap;
+    }
+
+    .nav {
+      display: flex;
+      flex-direction: column;
+      gap: 4px;
+      flex: 1;
+    }
+    .nav button {
+      all: unset;
+      box-sizing: border-box;
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      padding: 10px 12px;
+      font-size: 14px;
+      font-weight: 500;
+      color: var(--muted);
+      cursor: pointer;
+      border: 1px solid transparent;
+      transition: color 140ms var(--ease), background 140ms var(--ease), border-color 140ms var(--ease);
+      white-space: nowrap;
+      min-height: 40px;
+    }
+    .nav button:hover {
+      color: var(--text);
+      background: rgba(255, 255, 255, 0.03);
+    }
+    .nav button.active {
+      color: var(--text);
+      background: var(--surface-2);
+      border-color: var(--border);
+    }
+    .nav button:focus-visible,
+    .btn:focus-visible,
+    .seg button:focus-visible,
+    input:focus-visible,
+    select:focus-visible {
+      outline: 2px solid var(--arb);
+      outline-offset: 2px;
+    }
+
+    .sidebar-foot {
+      border-top: 1px solid var(--border);
+      padding-top: 14px;
+      font-size: 12px;
+      color: var(--dim);
+      display: flex;
+      flex-direction: column;
+      gap: 6px;
+    }
+    .sidebar-foot .mono {
+      color: var(--muted);
+      font-size: 11px;
+    }
+
+    /* Main Column */
+    .main {
+      display: flex;
+      flex-direction: column;
+      min-width: 0;
+    }
+
+    /* Top Bar Contract: Breadcrumb on left, 1 primary action on right */
+    header.topbar {
+      height: 64px;
+      padding: 0 28px;
+      border-bottom: 1px solid var(--border);
+      background: rgba(7, 8, 11, 0.92);
+      backdrop-filter: blur(8px);
+      position: sticky;
+      top: 0;
+      z-index: 20;
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 24px;
+    }
+    .breadcrumb {
+      display: flex;
+      align-items: center;
+      gap: 10px;
+      font-size: 14px;
+      min-width: 0;
+    }
+    .breadcrumb .root { color: var(--muted); white-space: nowrap; }
+    .breadcrumb .sep { color: var(--dim); }
+    .breadcrumb .current { color: var(--text); font-weight: 600; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+    .mobile-menu-btn {
+      display: none;
+      background: var(--surface);
+      border: 1px solid var(--border);
+      color: var(--text);
+      padding: 8px 12px;
+      font-family: var(--sans);
+      font-size: 13px;
+      cursor: pointer;
+    }
+
+    .content {
+      padding: 28px;
+      max-width: 1240px;
+      width: 100%;
+    }
+
+    /* Buttons */
+    .btn {
+      display: inline-flex;
+      align-items: center;
+      justify-content: center;
+      gap: 8px;
+      padding: 9px 18px;
+      min-height: 40px;
+      font-family: var(--sans);
+      font-size: 13px;
+      font-weight: 600;
+      border: 1px solid transparent;
+      cursor: pointer;
+      white-space: nowrap;
+      flex-shrink: 0;
+      transition: background 150ms var(--ease), border-color 150ms var(--ease), color 150ms var(--ease);
+    }
+    .btn-primary {
+      background: var(--base);
+      color: #ffffff;
+      border-color: rgba(255, 255, 255, 0.14);
+    }
+    .btn-primary:hover { background: var(--base-light); }
+    .btn-secondary {
+      background: var(--surface-2);
+      color: var(--text);
+      border-color: var(--border);
+    }
+    .btn-secondary:hover { border-color: var(--border-strong); background: #1a2130; }
+    .btn-danger {
+      background: rgba(255, 42, 61, 0.12);
+      color: #ff6b79;
+      border-color: rgba(255, 42, 61, 0.45);
+    }
+    .btn-danger:hover { background: rgba(255, 42, 61, 0.22); color: #ffffff; }
+    .btn:disabled { opacity: 0.55; cursor: wait; }
+
+    /* Views & Section Rhythm */
+    .view { display: none; }
+    .view.active { display: block; }
+
+    .view-head {
+      display: flex;
+      align-items: flex-end;
+      justify-content: space-between;
+      gap: 20px;
+      flex-wrap: wrap;
+      margin-bottom: 24px;
+    }
+    .view-head h1 {
+      margin: 0;
+      font-size: 24px;
+      font-weight: 700;
+      letter-spacing: -0.01em;
+      text-wrap: balance;
+    }
+    .view-head p {
+      margin: 6px 0 0;
+      color: var(--muted);
+      max-width: 68ch;
+      font-size: 14px;
+    }
+
+    .section { margin-top: 28px; }
+    .section-head {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 16px;
+      flex-wrap: wrap;
+      margin-bottom: 12px;
+    }
+    .section-head h2 {
+      margin: 0;
+      font-size: 15px;
+      font-weight: 600;
+      color: var(--steel);
+    }
+    .meta-line {
+      font-size: 12px;
+      color: var(--muted);
+      display: flex;
+      align-items: center;
+      gap: 8px;
+      flex-wrap: wrap;
+    }
+
+    /* Single-elevation KPI strip */
+    .kpi-grid {
+      display: grid;
+      grid-template-columns: repeat(4, minmax(0, 1fr));
+      gap: 14px;
+    }
+    .kpi {
+      background: var(--surface);
+      border: 1px solid var(--border);
+      padding: 18px 20px;
+    }
+    .kpi-label {
+      font-size: 12px;
+      color: var(--muted);
+      margin-bottom: 8px;
+    }
+    .kpi-value {
+      font-family: var(--mono);
+      font-variant-numeric: tabular-nums;
+      font-size: 24px;
+      font-weight: 600;
+      color: var(--text);
+      line-height: 1.2;
+    }
+    .kpi-sub {
+      margin-top: 6px;
+      font-size: 12px;
+      color: var(--muted);
+      font-family: var(--mono);
+      font-variant-numeric: tabular-nums;
+    }
+
+    /* Panels & Tables */
+    .panel {
+      background: var(--surface);
+      border: 1px solid var(--border);
+      padding: 20px;
+    }
+    .table-wrap {
+      background: var(--surface);
+      border: 1px solid var(--border);
+      overflow-x: auto;
+    }
+    table {
+      width: 100%;
+      border-collapse: collapse;
+      font-size: 13px;
+    }
+    th {
+      text-align: left;
+      padding: 11px 14px;
+      font-size: 12px;
+      font-weight: 600;
+      color: var(--muted);
+      border-bottom: 1px solid var(--border);
+      white-space: nowrap;
+      background: rgba(255, 255, 255, 0.015);
+    }
+    td {
+      padding: 10px 14px;
+      border-bottom: 1px solid var(--border);
+      vertical-align: middle;
+      color: var(--steel);
+    }
+    tbody tr:last-child td { border-bottom: none; }
+    tbody tr:hover { background: rgba(255, 255, 255, 0.025); }
+    .num {
+      text-align: right;
+      font-family: var(--mono);
+      font-variant-numeric: tabular-nums;
+      white-space: nowrap;
+    }
+    .mono {
+      font-family: var(--mono);
+      font-variant-numeric: tabular-nums;
+    }
+
+    /* Semantic Text States (paired with text, never hue-only) */
+    .state-ok { color: var(--green); font-weight: 600; }
+    .state-warn { color: var(--amber); font-weight: 600; }
+    .state-err { color: var(--red); font-weight: 600; }
+    .chain-base { color: var(--base-light); font-weight: 600; }
+    .chain-arb { color: var(--arb); font-weight: 600; }
+
+    /* Segmented Controls & Form Inputs */
+    .toolbar {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 12px;
+      flex-wrap: wrap;
+      margin-bottom: 14px;
+    }
+    .toolbar-group {
+      display: flex;
+      align-items: center;
+      gap: 10px;
+      flex-wrap: wrap;
+    }
+    .seg {
+      display: inline-flex;
+      background: var(--surface);
+      border: 1px solid var(--border);
+      padding: 3px;
+      gap: 2px;
+    }
+    .seg button {
+      background: transparent;
+      border: none;
+      color: var(--muted);
+      padding: 6px 12px;
+      min-height: 32px;
+      font-family: var(--sans);
+      font-size: 13px;
+      font-weight: 500;
+      cursor: pointer;
+      white-space: nowrap;
+      transition: background 140ms var(--ease), color 140ms var(--ease);
+    }
+    .seg button:hover { color: var(--text); }
+    .seg button.active {
+      background: var(--surface-2);
+      color: var(--text);
+    }
+
+    input[type="text"], input[type="number"], select {
+      background: var(--surface);
+      border: 1px solid var(--border);
+      color: var(--text);
+      padding: 8px 12px;
+      min-height: 40px;
+      font-family: var(--mono);
+      font-size: 13px;
+    }
+    input[type="text"]::placeholder { color: var(--dim); }
+    input.wide { min-width: 340px; flex: 1; }
+
+    /* Two-column grids */
+    .split-2 {
+      display: grid;
+      grid-template-columns: repeat(2, minmax(0, 1fr));
+      gap: 16px;
+    }
+
+    /* Breaker Banner */
+    .halt-banner {
+      background: rgba(255, 42, 61, 0.08);
+      border: 1px solid rgba(255, 42, 61, 0.4);
+      padding: 16px 20px;
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 16px;
+      flex-wrap: wrap;
+      margin-bottom: 20px;
+    }
+    .halt-banner strong { color: #ff6b79; display: block; margin-bottom: 2px; }
+    .halt-banner span { color: var(--steel); font-size: 13px; }
+
+    /* Latency Bar */
+    .bar-track {
+      width: 140px;
+      height: 6px;
+      background: var(--surface-2);
+      border: 1px solid var(--border);
+      display: inline-block;
+      vertical-align: middle;
+      margin-right: 10px;
+    }
+    .bar-fill {
+      height: 100%;
+      background: var(--arb);
+      transition: width 220ms var(--ease);
+    }
+    .bar-fill.fast { background: var(--green); }
+    .bar-fill.slow { background: var(--amber); }
+    .bar-fill.fail { background: var(--red); }
+
+    /* Code / Env block */
+    pre.code {
+      margin: 0;
+      padding: 16px;
+      background: #090b10;
+      border: 1px solid var(--border);
+      font-family: var(--mono);
+      font-size: 12.5px;
+      line-height: 1.6;
+      color: #d6dde8;
+      overflow-x: auto;
+      white-space: pre;
+    }
+
+    /* Toggle rows in Env Builder */
+    .toggle-list {
+      display: flex;
+      flex-direction: column;
+      gap: 10px;
+    }
+    .toggle-row {
+      display: flex;
+      align-items: flex-start;
+      justify-content: space-between;
+      gap: 14px;
+      padding-bottom: 10px;
+      border-bottom: 1px solid var(--border);
+    }
+    .toggle-row:last-child { border-bottom: none; padding-bottom: 0; }
+    .toggle-row label { cursor: pointer; display: block; font-weight: 600; font-size: 13px; }
+    .toggle-row .desc { font-size: 12px; color: var(--muted); margin-top: 2px; }
+    .toggle-row input[type="checkbox"] {
+      width: 18px;
+      height: 18px;
+      accent-color: var(--base);
+      cursor: pointer;
+      margin-top: 2px;
+      flex-shrink: 0;
+    }
+
+    /* Empty state */
+    .empty {
+      padding: 36px 24px;
+      text-align: center;
+      color: var(--muted);
+    }
+    .empty strong { display: block; color: var(--text); font-size: 15px; margin-bottom: 6px; }
+    .empty p { margin: 0 auto 16px; max-width: 54ch; font-size: 13px; }
+
+    /* Inspector Key/Value grid */
+    .kv-grid {
+      display: grid;
+      grid-template-columns: repeat(auto-fit, minmax(180px, 1fr));
+      gap: 14px;
+      margin-bottom: 18px;
+    }
+    .kv-item {
+      background: var(--surface);
+      border: 1px solid var(--border);
+      padding: 14px 16px;
+    }
+    .kv-item .k { font-size: 12px; color: var(--muted); margin-bottom: 4px; }
+    .kv-item .v { font-family: var(--mono); font-size: 14px; font-weight: 600; color: var(--text); word-break: break-all; }
+
+    .link { color: var(--arb); text-decoration: none; }
+    .link:hover { text-decoration: underline; }
+
+    .toast {
+      position: fixed;
+      bottom: 20px;
+      right: 20px;
+      background: var(--surface-2);
+      border: 1px solid var(--border-strong);
+      color: var(--text);
+      padding: 10px 16px;
+      font-size: 13px;
+      opacity: 0;
+      transform: translateY(8px);
+      pointer-events: none;
+      transition: opacity 160ms var(--ease), transform 160ms var(--ease);
+      z-index: 50;
+    }
+    .toast.show { opacity: 1; transform: translateY(0); }
+
+    @media (max-width: 1024px) {
+      .kpi-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+      .split-2 { grid-template-columns: 1fr; }
+    }
+    @media (max-width: 840px) {
+      .app { grid-template-columns: 1fr; }
+      aside {
+        position: fixed;
+        left: 0;
+        top: 0;
+        bottom: 0;
+        width: 248px;
+        z-index: 40;
+        transform: translateX(-100%);
+        transition: transform 180ms var(--ease);
+      }
+      aside.open { transform: translateX(0); }
+      .mobile-menu-btn { display: inline-flex; }
+      header.topbar { padding: 0 16px; }
+      .content { padding: 18px 16px; }
+      input.wide { min-width: 100%; }
+    }
+    @media (prefers-reduced-motion: reduce) {
+      * { transition: none !important; }
+    }
+  </style>
+</head>
+<body>
+  <div class="app">
+    <aside id="sidebar">
+      <a href="#overview" class="brand" data-nav="overview">
+        <img src="/assets/logo-mark.svg" alt="Arbitron" />
+        <span class="brand-name">ARBITRON</span>
+      </a>
+      <nav class="nav" aria-label="Dashboard sections">
+        <button class="active" data-nav="overview">Overview</button>
+        <button data-nav="ledger">Trade Ledger</button>
+        <button data-nav="probe">RPC &amp; Feed Probe</button>
+        <button data-nav="inspector">Tx Inspector</button>
+        <button data-nav="config">Config &amp; Pools</button>
+      </nav>
+      <div class="sidebar-foot">
+        <div>Atomic Arbitrage &amp; Liquidations</div>
+        <div class="mono" id="sidebarMeta">Base 8453 · Arbitrum 42161</div>
+      </div>
+    </aside>
+
+    <div class="main">
+      <header class="topbar">
+        <div class="breadcrumb">
+          <button class="mobile-menu-btn" id="menuBtn" aria-label="Toggle navigation">Menu</button>
+          <span class="root">Arbitron</span>
+          <span class="sep" aria-hidden="true">/</span>
+          <span class="current" id="crumbCurrent">Overview</span>
+        </div>
+        <button class="btn btn-primary" id="topProbeBtn">Probe Free RPCs</button>
+      </header>
+
+      <main class="content">
+        <!-- VIEW 1: OVERVIEW -->
+        <section class="view active" id="view-overview">
+          <div class="view-head">
+            <div>
+              <h1>Operations Overview</h1>
+              <p>Multi-chain arbitrage registry, circuit-breaker health, and local trade telemetry. All figures reflect live on-disk state and registry definitions.</p>
+            </div>
+            <button class="btn btn-secondary" id="refreshBtn">Refresh State</button>
+          </div>
+
+          <div id="haltArea"></div>
+
+          <div class="kpi-grid" id="overviewKpis">
+            <div class="kpi"><div class="kpi-label">Configured Chains</div><div class="kpi-value">—</div><div class="kpi-sub">Loading registry</div></div>
+            <div class="kpi"><div class="kpi-label">Allowlisted Tokens</div><div class="kpi-value">—</div><div class="kpi-sub">Hub + 2-hop pairs</div></div>
+            <div class="kpi"><div class="kpi-label">Circuit Breakers</div><div class="kpi-value">—</div><div class="kpi-sub">Checking state files</div></div>
+            <div class="kpi"><div class="kpi-label">Today Net PnL</div><div class="kpi-value">—</div><div class="kpi-sub">Local ledger</div></div>
+          </div>
+
+          <div class="section">
+            <div class="section-head">
+              <h2>Chain Fleet &amp; Execution Routing</h2>
+              <div class="meta-line" id="envMetaLine">Loading runtime flags…</div>
+            </div>
+            <div class="table-wrap">
+              <table>
+                <thead>
+                  <tr>
+                    <th>Chain</th>
+                    <th class="num">Chain ID</th>
+                    <th class="num">Block Time</th>
+                    <th class="num">Tokens (Hubs / +2-Hop)</th>
+                    <th class="num">DEX Venues</th>
+                    <th>Flash Loan Waterfall</th>
+                    <th>Free Sequencer Fan-Out</th>
+                  </tr>
+                </thead>
+                <tbody id="chainTableBody"></tbody>
+              </table>
+            </div>
+          </div>
+
+          <div class="section">
+            <div class="section-head">
+              <h2>Circuit Breaker Status</h2>
+              <div class="meta-line" id="breakerDirMeta">Persisted per chain in CB_STATE_DIR</div>
+            </div>
+            <div class="table-wrap">
+              <table>
+                <thead>
+                  <tr>
+                    <th>Chain</th>
+                    <th>State</th>
+                    <th class="num">Gas Today</th>
+                    <th class="num">PnL Today</th>
+                    <th class="num">Lost Races</th>
+                    <th class="num">Faults</th>
+                    <th class="num">Action</th>
+                  </tr>
+                </thead>
+                <tbody id="breakerTableBody"></tbody>
+              </table>
+            </div>
+          </div>
+        </section>
+
+        <!-- VIEW 2: TRADE LEDGER -->
+        <section class="view" id="view-ledger">
+          <div class="view-head">
+            <div>
+              <h1>Trade Ledger</h1>
+              <p>Inspect per-trade execution CSVs from your local ledger directory, or drop a CSV exported from Railway to analyze PnL, revert classes, and latency.</p>
+            </div>
+            <div class="toolbar-group">
+              <input type="file" id="csvUpload" accept=".csv,text/csv" hidden />
+              <button class="btn btn-secondary" id="importCsvBtn">Import Railway CSV</button>
+              <button class="btn btn-secondary" id="exportCsvBtn">Download Filtered CSV</button>
+            </div>
+          </div>
+
+          <div class="kpi-grid" id="ledgerKpis">
+            <div class="kpi"><div class="kpi-label">Trades Loaded</div><div class="kpi-value">0</div><div class="kpi-sub">Included + dry-run</div></div>
+            <div class="kpi"><div class="kpi-label">Win Rate</div><div class="kpi-value">—</div><div class="kpi-sub">0 wins / 0 sent</div></div>
+            <div class="kpi"><div class="kpi-label">Net PnL</div><div class="kpi-value">$0.00</div><div class="kpi-sub">Gross $0.00 · Gas $0.00</div></div>
+            <div class="kpi"><div class="kpi-label">Median Pick-to-Land</div><div class="kpi-value">—</div><div class="kpi-sub">Assess median —</div></div>
+          </div>
+
+          <div class="section">
+            <div class="toolbar">
+              <div class="toolbar-group">
+                <div class="seg" id="ledgerChainSeg">
+                  <button class="active" data-chain="all">All Chains</button>
+                  <button data-chain="arbitrum">Arbitrum</button>
+                  <button data-chain="base">Base</button>
+                </div>
+                <div class="seg" id="ledgerStatusSeg">
+                  <button class="active" data-status="all">All</button>
+                  <button data-status="won">Won</button>
+                  <button data-status="reverted">Reverted</button>
+                  <button data-status="dry-run">Dry Run</button>
+                </div>
+              </div>
+              <div class="toolbar-group">
+                <select id="ledgerDateSelect" aria-label="Ledger UTC date"></select>
+                <input type="text" id="ledgerSearch" placeholder="Filter route, tx, revert…" />
+              </div>
+            </div>
+
+            <div class="table-wrap" id="ledgerTableWrap"></div>
+          </div>
+        </section>
+
+        <!-- VIEW 3: RPC & FEED PROBE -->
+        <section class="view" id="view-probe">
+          <div class="view-head">
+            <div>
+              <h1>Free RPC &amp; Sequencer Feed Probe</h1>
+              <p>Measure real round-trip latency from this host to free Arbitrum and Base public RPCs plus Arbitrum’s free pre-block sequencer WebSocket.</p>
+            </div>
+            <button class="btn btn-primary" id="runProbeBtn">Run Live Probe</button>
+          </div>
+
+          <div class="table-wrap">
+            <table>
+              <thead>
+                <tr>
+                  <th>Chain</th>
+                  <th>Endpoint</th>
+                  <th>Status</th>
+                  <th>Measured Latency</th>
+                  <th>Live Response</th>
+                </tr>
+              </thead>
+              <tbody id="probeTableBody">
+                <tr>
+                  <td colspan="5">
+                    <div class="empty">
+                      <strong>No probe measurements yet</strong>
+                      <p>Run a live probe to rank free Arbitrum and Base RPCs by actual response time and verify Arbitrum sequencer feed connectivity.</p>
+                      <button class="btn btn-primary" id="emptyProbeBtn">Run Live Probe</button>
+                    </div>
+                  </td>
+                </tr>
+              </tbody>
+            </table>
+          </div>
+
+          <div class="section" id="probeOrderSection" style="display:none">
+            <div class="section-head">
+              <h2>Fastest-First Free RPC Order (Auto-Ranked)</h2>
+              <button class="btn btn-secondary" id="copyRankedBtn">Copy RPC Lines</button>
+            </div>
+            <pre class="code" id="probeRankedEnv"></pre>
+          </div>
+        </section>
+
+        <!-- VIEW 4: TX INSPECTOR -->
+        <section class="view" id="view-inspector">
+          <div class="view-head">
+            <div>
+              <h1>On-Chain Transaction Inspector</h1>
+              <p>Paste any Arbitrum or Base transaction hash from Telegram <code>/last</code> to decode its UnifiedExecutor hops, L2 vs L1 gas split, and revert classification.</p>
+            </div>
+          </div>
+
+          <div class="panel">
+            <div class="toolbar" style="margin-bottom:0">
+              <div class="toolbar-group" style="flex:1">
+                <div class="seg" id="inspectChainSeg">
+                  <button class="active" data-chain="arbitrum">Arbitrum</button>
+                  <button data-chain="base">Base</button>
+                </div>
+                <input type="text" id="inspectHashInput" class="wide" placeholder="0x… (64-hex transaction hash)" />
+                <button class="btn btn-primary" id="inspectBtn">Inspect Transaction</button>
+              </div>
+              <button class="btn btn-secondary" id="sampleTxBtn">Load Sample Arb Tx</button>
+            </div>
+          </div>
+
+          <div class="section" id="inspectResultArea">
+            <div class="table-wrap">
+              <div class="empty">
+                <strong>Ready to inspect an Arbitron transaction</strong>
+                <p>Enter a transaction hash above (or load a sample Arbitrum transaction) to inspect live on-chain receipt fields, decoded swap legs, and lost-race vs fault classification.</p>
+              </div>
+            </div>
+          </div>
+        </section>
+
+        <!-- VIEW 5: CONFIG & POOLS -->
+        <section class="view" id="view-config">
+          <div class="view-head">
+            <div>
+              <h1>Registry &amp; Zero-Cost Config Builder</h1>
+              <p>Browse allowlisted tokens (including newly unlocked non-hub 2-hop starts) and assemble a free-RPC environment config tailored to your chain.</p>
+            </div>
+          </div>
+
+          <div class="split-2">
+            <div class="panel">
+              <div class="section-head">
+                <h2>Zero-Cost Speed Tuning</h2>
+                <div class="seg" id="builderChainSeg">
+                  <button class="active" data-chain="arbitrum">Arbitrum</button>
+                  <button data-chain="base">Base</button>
+                </div>
+              </div>
+              <div class="toggle-list">
+                <div class="toggle-row">
+                  <div>
+                    <label for="optFeed">Arbitrum Sequencer Feed Trading</label>
+                    <div class="desc">Act on Arbitrum’s free pre-block feed (100–350 ms ahead of blocks).</div>
+                  </div>
+                  <input type="checkbox" id="optFeed" checked />
+                </div>
+                <div class="toggle-row">
+                  <div>
+                    <label for="optLocalOnly">Zero-RPC Local Decoder Only (FEED_LOCAL_ONLY)</label>
+                    <div class="desc">Decode standard router &amp; V4 swaps locally in &lt;0.2 ms; never call eth_simulateV1.</div>
+                  </div>
+                  <input type="checkbox" id="optLocalOnly" checked />
+                </div>
+                <div class="toggle-row">
+                  <div>
+                    <label for="optFastSend">Fast-Send Behind Feed (FEED_FAST_SEND)</label>
+                    <div class="desc">Skip pre-flight eth_call on feed trades; bounded by daily revert cap.</div>
+                  </div>
+                  <input type="checkbox" id="optFastSend" checked />
+                </div>
+                <div class="toggle-row">
+                  <div>
+                    <label for="optFastBlock">Fast-Send on Block Gaps (FAST_SEND_BLOCK)</label>
+                    <div class="desc">Also skip eth_call on normal block-triggered gaps using cached state.</div>
+                  </div>
+                  <input type="checkbox" id="optFastBlock" checked />
+                </div>
+                <div class="toggle-row">
+                  <div>
+                    <label for="optFastUnchecked">Allow Fast-Send on V4 / V2 Routes (FAST_SEND_ALLOW_UNCHECKED)</label>
+                    <div class="desc">Covers Uniswap V4 routes (~70% of Arbitrum arb volume) with on-chain minProfit.</div>
+                  </div>
+                  <input type="checkbox" id="optFastUnchecked" checked />
+                </div>
+                <div class="toggle-row">
+                  <div>
+                    <label for="optRaceStream">Disable Extra Race Swap WS (RACE_SWAP_STREAM=false)</label>
+                    <div class="desc">Saves WebSocket quota when running on a single free WS endpoint.</div>
+                  </div>
+                  <input type="checkbox" id="optRaceStream" checked />
+                </div>
+                <div class="toggle-row">
+                  <div>
+                    <label for="optMinProfit">Minimum Profit Threshold (USD)</label>
+                    <div class="desc">Low L2 gas (~$0.01) makes $0.10–$0.25 gaps consistently profitable.</div>
+                  </div>
+                  <input type="number" id="optMinProfit" value="0.10" step="0.05" min="0" max="50" style="width:96px" />
+                </div>
+              </div>
+            </div>
+
+            <div class="panel" style="display:flex;flex-direction:column">
+              <div class="section-head">
+                <h2>Generated Environment Variables</h2>
+                <button class="btn btn-primary" id="copyBuilderBtn">Copy Config</button>
+              </div>
+              <pre class="code" id="builderOutput" style="flex:1"></pre>
+            </div>
+          </div>
+
+          <div class="section">
+            <div class="toolbar">
+              <div class="toolbar-group">
+                <h2 style="margin:0;font-size:15px;font-weight:600">Token Allowlist &amp; Venues</h2>
+                <div class="seg" id="registryChainSeg">
+                  <button class="active" data-chain="arbitrum">Arbitrum</button>
+                  <button data-chain="base">Base</button>
+                  <button data-chain="optimism">Optimism</button>
+                  <button data-chain="polygon">Polygon</button>
+                  <button data-chain="avalanche">Avalanche</button>
+                </div>
+              </div>
+              <input type="text" id="tokenSearch" placeholder="Search symbol or address…" />
+            </div>
+            <div class="table-wrap">
+              <table>
+                <thead>
+                  <tr>
+                    <th>Symbol</th>
+                    <th>Role</th>
+                    <th>Class</th>
+                    <th class="num">Decimals</th>
+                    <th class="num">Max Trade USD</th>
+                    <th>Address</th>
+                  </tr>
+                </thead>
+                <tbody id="tokenTableBody"></tbody>
+              </table>
+            </div>
+          </div>
+        </section>
+      </main>
+    </div>
+  </div>
+
+  <div class="toast" id="toast" role="status" aria-live="polite"></div>
+
+  <script>
+    const esc = (s) => String(s ?? '').replace(/[&<>"']/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
+    const fmtUsd = (n) => {
+      const v = Number(n) || 0;
+      return (v < 0 ? '-$' : '$') + Math.abs(v).toLocaleString('en-US', { minimumFractionDigits: 2, maximumFractionDigits: 2 });
+    };
+    const shortHash = (h) => (h && h.length > 14 ? h.slice(0, 10) + '…' + h.slice(-6) : h || '—');
+
+    const state = {
+      view: 'overview',
+      overview: null,
+      telemetry: null,
+      probeResults: null,
+      ledgerRows: [],
+      ledgerSource: 'local',
+      ledgerChain: 'all',
+      ledgerStatus: 'all',
+      ledgerQuery: '',
+      inspectChain: 'arbitrum',
+      builderChain: 'arbitrum',
+      registryChain: 'arbitrum',
+      tokenQuery: '',
+    };
+
+    const VIEW_TITLES = {
+      overview: 'Overview',
+      ledger: 'Trade Ledger',
+      probe: 'RPC & Feed Probe',
+      inspector: 'Tx Inspector',
+      config: 'Config & Pools',
+    };
+
+    let toastTimer;
+    function notify(msg) {
+      const el = document.getElementById('toast');
+      el.textContent = msg;
+      el.classList.add('show');
+      clearTimeout(toastTimer);
+      toastTimer = setTimeout(() => el.classList.remove('show'), 2200);
+    }
+
+    function setView(v) {
+      if (!VIEW_TITLES[v]) return;
+      state.view = v;
+      document.querySelectorAll('.view').forEach((el) => el.classList.toggle('active', el.id === 'view-' + v));
+      document.querySelectorAll('.nav button').forEach((b) => b.classList.toggle('active', b.dataset.nav === v));
+      document.getElementById('crumbCurrent').textContent = VIEW_TITLES[v];
+      document.getElementById('sidebar').classList.remove('open');
+    }
+
+    document.querySelectorAll('[data-nav]').forEach((el) => {
+      el.addEventListener('click', (e) => {
+        e.preventDefault();
+        setView(el.dataset.nav);
+      });
+    });
+    document.getElementById('menuBtn').addEventListener('click', () => {
+      document.getElementById('sidebar').classList.toggle('open');
+    });
+
+    async function loadAll(date) {
+      const [ovRes, telRes] = await Promise.all([
+        fetch('/api/overview'),
+        fetch('/api/telemetry' + (date ? '?date=' + encodeURIComponent(date) : '')),
+      ]);
+      state.overview = await ovRes.json();
+      state.telemetry = await telRes.json();
+      if (state.ledgerSource === 'local') {
+        state.ledgerRows = state.telemetry.ledger.rows || [];
+      }
+      renderOverview();
+      renderLedgerControls();
+      renderLedger();
+      renderTokens();
+      renderBuilder();
+    }
+
+    function renderOverview() {
+      const ov = state.overview;
+      const tel = state.telemetry;
+      if (!ov || !tel) return;
+
+      const totalTokens = ov.chains.reduce((s, c) => s + c.tokens, 0);
+      const totalExtra = ov.chains.reduce((s, c) => s + c.nonHubTwoHop, 0);
+      const halted = tel.breakers.filter((b) => b.latched);
+      const netToday = tel.ledger.summary.netUsd;
+      const sentToday = tel.ledger.summary.sent;
+
+      // Halt banner if any local breaker is latched
+      const haltArea = document.getElementById('haltArea');
+      if (halted.length) {
+        haltArea.innerHTML = halted.map((b) =>
+          '<div class="halt-banner">' +
+            '<div><strong>' + esc(b.chain.toUpperCase()) + ' circuit breaker latched</strong><span>' + esc(b.latched) + '</span></div>' +
+            '<button class="btn btn-danger" data-reset-breaker="' + esc(b.chain) + '">Reset ' + esc(b.chain) + ' Breaker</button>' +
+          '</div>'
+        ).join('');
+        haltArea.querySelectorAll('[data-reset-breaker]').forEach((btn) => {
+          btn.addEventListener('click', () => resetBreaker(btn.dataset.resetBreaker));
+        });
+      } else {
+        haltArea.innerHTML = '';
+      }
+
+      document.getElementById('overviewKpis').innerHTML =
+        '<div class="kpi"><div class="kpi-label">Configured Chains</div><div class="kpi-value">' + esc(ov.chains.length) + '</div><div class="kpi-sub">Active env: ' + esc(ov.flags.ENABLED_CHAINS || 'base, arbitrum') + '</div></div>' +
+        '<div class="kpi"><div class="kpi-label">Allowlisted Tokens</div><div class="kpi-value">' + esc(totalTokens) + '</div><div class="kpi-sub">+' + esc(totalExtra) + ' non-hub 2-hop starts</div></div>' +
+        '<div class="kpi"><div class="kpi-label">Circuit Breakers</div><div class="kpi-value ' + (halted.length ? 'state-err' : 'state-ok') + '">' + (halted.length ? halted.length + ' Halted' : 'Nominal') + '</div><div class="kpi-sub">' + (tel.killSwitchActive ? 'Kill switch active' : 'Kill switch clear') + '</div></div>' +
+        '<div class="kpi"><div class="kpi-label">Local Ledger Today</div><div class="kpi-value ' + (netToday < 0 ? 'state-err' : netToday > 0 ? 'state-ok' : '') + '">' + esc(fmtUsd(netToday)) + '</div><div class="kpi-sub">' + esc(tel.ledger.summary.wins) + ' won / ' + esc(sentToday) + ' sent · ' + esc(tel.ledger.summary.dryRuns) + ' dry</div></div>';
+
+      const f = ov.flags;
+      document.getElementById('envMetaLine').textContent =
+        'Mode: ' + (f.DRY_RUN === 'false' ? 'Live' : 'Dry Run') +
+        ' · Feed local-only: ' + f.FEED_LOCAL_ONLY +
+        ' · Fast-send: ' + f.FEED_FAST_SEND +
+        ' · Block fast-send: ' + f.FAST_SEND_BLOCK +
+        ' · Min profit: $' + f.MIN_PROFIT_USD;
+
+      document.getElementById('chainTableBody').innerHTML = ov.chains.map((c) => {
+        const cls = c.key === 'base' ? 'chain-base' : c.key === 'arbitrum' ? 'chain-arb' : '';
+        return '<tr>' +
+          '<td class="' + cls + '">' + esc(c.name) + '</td>' +
+          '<td class="num">' + esc(c.chainId) + '</td>' +
+          '<td class="num">' + esc(c.blockTimeMs) + ' ms</td>' +
+          '<td class="num">' + esc(c.tokens) + ' (' + esc(c.hubs) + ' / +' + esc(c.nonHubTwoHop) + ')</td>' +
+          '<td class="num">' + esc(c.venues.length) + '</td>' +
+          '<td class="mono">' + esc(c.flashSources.join(' · ') || '—') + '</td>' +
+          '<td class="mono">' + esc(c.sequencerTxUrl ? c.sequencerTxUrl.replace(/^https:\\/\\//, '') : 'Configured RPCs') + '</td>' +
+        '</tr>';
+      }).join('');
+
+      document.getElementById('breakerDirMeta').textContent = tel.stateDir
+        ? 'Reading ' + tel.stateDir + ' (remote Railway halts are cleared via Telegram /resume)'
+        : 'No local CB_STATE_DIR detected (remote Railway halts are cleared via Telegram /resume)';
+
+      document.getElementById('breakerTableBody').innerHTML = tel.breakers.map((b) => {
+        const statusHtml = b.latched
+          ? '<span class="state-err">Halted</span> · <span class="mono" style="font-size:12px">' + esc(b.latched) + '</span>'
+          : b.present
+            ? '<span class="state-ok">Active</span> · <span style="color:var(--muted)">' + esc(b.day) + '</span>'
+            : '<span style="color:var(--muted)">No local file</span>';
+        const actionHtml = b.latched
+          ? '<button class="btn btn-danger" style="min-height:32px;padding:4px 12px" data-reset-breaker="' + esc(b.chain) + '">Reset</button>'
+          : '<span style="color:var(--dim)">—</span>';
+        return '<tr>' +
+          '<td class="' + (b.chain === 'base' ? 'chain-base' : b.chain === 'arbitrum' ? 'chain-arb' : '') + '">' + esc(b.chain) + '</td>' +
+          '<td>' + statusHtml + '</td>' +
+          '<td class="num">' + esc(fmtUsd(b.gasUsd)) + '</td>' +
+          '<td class="num">' + esc(fmtUsd(b.pnlUsd)) + '</td>' +
+          '<td class="num">' + esc(b.lostRaces) + '</td>' +
+          '<td class="num">' + esc(b.faults) + '</td>' +
+          '<td class="num">' + actionHtml + '</td>' +
+        '</tr>';
+      }).join('');
+
+      document.getElementById('breakerTableBody').querySelectorAll('[data-reset-breaker]').forEach((btn) => {
+        btn.addEventListener('click', () => resetBreaker(btn.dataset.resetBreaker));
+      });
+    }
+
+    async function resetBreaker(chain) {
+      const res = await fetch('/api/breaker/reset', {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({ chain }),
+      });
+      const data = await res.json();
+      if (!res.ok) {
+        notify(data.error || 'Could not reset breaker');
+        return;
+      }
+      notify('Reset ' + chain + ' circuit breaker');
+      await loadAll();
+    }
+
+    // ---- TRADE LEDGER ----
+    function renderLedgerControls() {
+      const sel = document.getElementById('ledgerDateSelect');
+      const dates = state.telemetry?.ledger?.availableDates || [];
+      const cur = state.telemetry?.ledger?.date || new Date().toISOString().slice(0, 10);
+      const list = dates.length ? dates : [cur];
+      sel.innerHTML = list.map((d) => '<option value="' + esc(d) + '"' + (d === cur ? ' selected' : '') + '>' + esc(d) + ' UTC</option>').join('');
+    }
+
+    function filteredLedgerRows() {
+      const q = state.ledgerQuery.trim().toLowerCase();
+      return state.ledgerRows.filter((r) => {
+        if (state.ledgerChain !== 'all' && (r.chain || '').toLowerCase() !== state.ledgerChain) return false;
+        const isRev = r.status === 'included' && Boolean(r.revert);
+        const isWon = r.status === 'included' && !r.revert;
+        if (state.ledgerStatus === 'won' && !isWon) return false;
+        if (state.ledgerStatus === 'reverted' && !isRev) return false;
+        if (state.ledgerStatus === 'dry-run' && r.status !== 'dry-run') return false;
+        if (q) {
+          const hay = [r.route, r.tx, r.revert, r.reason, r.chain, r.strategy].join(' ').toLowerCase();
+          if (!hay.includes(q)) return false;
+        }
+        return true;
+      });
+    }
+
+    function median(arr) {
+      const nums = arr.filter((x) => Number.isFinite(x)).sort((a, b) => a - b);
+      if (!nums.length) return null;
+      return Math.round(nums[Math.floor(nums.length / 2)]);
+    }
+
+    function renderLedger() {
+      const rows = filteredLedgerRows();
+      let sent = 0, wins = 0, gross = 0, net = 0, gas = 0;
+      const pickLand = [], assess = [];
+      for (const r of rows) {
+        if (r.status === 'included') {
+          sent++;
+          const g = Number(r.grossUsd) || 0;
+          const n = Number(r.netUsd) || 0;
+          gross += g;
+          net += n;
+          gas += g - n;
+          if (!r.revert) wins++;
+        }
+        if (r.pickToLandedMs) pickLand.push(Number(r.pickToLandedMs));
+        if (r.assessMs) assess.push(Number(r.assessMs));
+      }
+      const wr = sent ? ((wins / sent) * 100).toFixed(1) + '%' : '—';
+      const medLand = median(pickLand);
+      const medAssess = median(assess);
+
+      document.getElementById('ledgerKpis').innerHTML =
+        '<div class="kpi"><div class="kpi-label">Filtered Rows</div><div class="kpi-value">' + esc(rows.length) + '</div><div class="kpi-sub">Source: ' + esc(state.ledgerSource) + '</div></div>' +
+        '<div class="kpi"><div class="kpi-label">Win Rate</div><div class="kpi-value">' + esc(wr) + '</div><div class="kpi-sub">' + esc(wins) + ' wins / ' + esc(sent) + ' sent</div></div>' +
+        '<div class="kpi"><div class="kpi-label">Net PnL</div><div class="kpi-value ' + (net < 0 ? 'state-err' : net > 0 ? 'state-ok' : '') + '">' + esc(fmtUsd(net)) + '</div><div class="kpi-sub">Gross ' + esc(fmtUsd(gross)) + ' · Gas ' + esc(fmtUsd(gas)) + '</div></div>' +
+        '<div class="kpi"><div class="kpi-label">Median Pick-to-Land</div><div class="kpi-value">' + (medLand !== null ? esc(medLand) + ' ms' : '—') + '</div><div class="kpi-sub">Assess median ' + (medAssess !== null ? esc(medAssess) + ' ms' : '—') + '</div></div>';
+
+      const wrap = document.getElementById('ledgerTableWrap');
+      if (!rows.length) {
+        wrap.innerHTML =
+          '<div class="empty">' +
+            '<strong>No ledger trades for this filter</strong>' +
+            '<p>Point LEDGER_DIR or CB_STATE_DIR at your local trade CSVs, or import a trades-YYYY-MM-DD.csv file downloaded from Railway to inspect PnL and latency right here.</p>' +
+            '<button class="btn btn-primary" id="emptyImportBtn">Import Railway CSV</button>' +
+          '</div>';
+        document.getElementById('emptyImportBtn').addEventListener('click', () => document.getElementById('csvUpload').click());
+        return;
+      }
+
+      wrap.innerHTML =
+        '<table><thead><tr>' +
+          '<th>Time (UTC)</th><th>Chain</th><th>Outcome</th><th>Route</th><th class="num">Size</th><th class="num">Net USD</th><th class="num">Gas</th><th class="num">Assess</th><th>Tx</th>' +
+        '</tr></thead><tbody>' +
+        rows.slice().reverse().slice(0, 200).map((r) => {
+          const outcome = r.status === 'dry-run'
+            ? '<span style="color:var(--muted)">Dry Run</span>'
+            : r.revert
+              ? '<span class="state-warn">' + esc(r.revert) + '</span>'
+              : '<span class="state-ok">Won</span>';
+          const txCell = r.tx
+            ? '<button class="btn btn-secondary" style="min-height:28px;padding:2px 8px;font-family:var(--mono);font-size:11px" data-inspect-chain="' + esc(r.chain) + '" data-inspect-tx="' + esc(r.tx) + '">' + esc(shortHash(r.tx)) + '</button>'
+            : '—';
+          return '<tr>' +
+            '<td class="mono">' + esc((r.time || '').slice(11, 19) || '—') + '</td>' +
+            '<td class="' + (r.chain === 'base' ? 'chain-base' : r.chain === 'arbitrum' ? 'chain-arb' : '') + '">' + esc(r.chain || '—') + '</td>' +
+            '<td>' + outcome + '</td>' +
+            '<td class="mono" style="font-size:12px">' + esc(r.route || '—') + '</td>' +
+            '<td class="num">' + (r.amountUsd ? esc(fmtUsd(r.amountUsd)) : '—') + '</td>' +
+            '<td class="num ' + (Number(r.netUsd) < 0 ? 'state-err' : Number(r.netUsd) > 0 ? 'state-ok' : '') + '">' + esc(fmtUsd(r.netUsd)) + '</td>' +
+            '<td class="num">' + (r.gasUsed ? esc(Number(r.gasUsed).toLocaleString('en-US')) : '—') + '</td>' +
+            '<td class="num">' + (r.assessMs ? esc(r.assessMs) + ' ms' : '—') + '</td>' +
+            '<td>' + txCell + '</td>' +
+          '</tr>';
+        }).join('') +
+        '</tbody></table>';
+
+      wrap.querySelectorAll('[data-inspect-tx]').forEach((btn) => {
+        btn.addEventListener('click', () => {
+          state.inspectChain = btn.dataset.inspectChain === 'base' ? 'base' : 'arbitrum';
+          syncSeg('inspectChainSeg', 'chain', state.inspectChain);
+          document.getElementById('inspectHashInput').value = btn.dataset.inspectTx;
+          setView('inspector');
+          inspectTx();
+        });
+      });
+    }
+
+    function parseCsvClient(text) {
+      const rows = [];
+      let row = [], cur = '', q = false;
+      for (let i = 0; i < text.length; i++) {
+        const ch = text[i];
+        if (q) {
+          if (ch === '"' && text[i + 1] === '"') { cur += '"'; i++; }
+          else if (ch === '"') q = false;
+          else cur += ch;
+        } else if (ch === '"') q = true;
+        else if (ch === ',') { row.push(cur); cur = ''; }
+        else if (ch === '\\n') { row.push(cur.replace(/\\r$/, '')); rows.push(row); row = []; cur = ''; }
+        else cur += ch;
+      }
+      if (cur || row.length) { row.push(cur.replace(/\\r$/, '')); rows.push(row); }
+      const [head, ...body] = rows;
+      if (!head) return [];
+      return body.filter((r) => r.length === head.length).map((r) => Object.fromEntries(head.map((h, i) => [h.trim(), r[i]])));
+    }
+
+    document.getElementById('importCsvBtn').addEventListener('click', () => document.getElementById('csvUpload').click());
+    document.getElementById('csvUpload').addEventListener('change', async (e) => {
+      const file = e.target.files?.[0];
+      if (!file) return;
+      const text = await file.text();
+      state.ledgerRows = parseCsvClient(text);
+      state.ledgerSource = file.name;
+      renderLedger();
+      notify('Loaded ' + state.ledgerRows.length + ' rows from ' + file.name);
+      e.target.value = '';
+    });
+
+    document.getElementById('exportCsvBtn').addEventListener('click', () => {
+      const rows = filteredLedgerRows();
+      if (!rows.length) { notify('No rows to export'); return; }
+      const cols = Object.keys(rows[0]);
+      const lines = [cols.join(','), ...rows.map((r) => cols.map((c) => '"' + String(r[c] ?? '').replace(/"/g, '""') + '"').join(','))];
+      const blob = new Blob([lines.join('\\n')], { type: 'text/csv;charset=utf-8' });
+      const a = document.createElement('a');
+      a.href = URL.createObjectURL(blob);
+      a.download = 'arbitron-ledger-filtered.csv';
+      a.click();
+      URL.revokeObjectURL(a.href);
+    });
+
+    document.getElementById('ledgerDateSelect').addEventListener('change', (e) => {
+      state.ledgerSource = 'local';
+      loadAll(e.target.value);
+    });
+    document.getElementById('ledgerSearch').addEventListener('input', (e) => {
+      state.ledgerQuery = e.target.value;
+      renderLedger();
+    });
+
+    // ---- RPC PROBE ----
+    async function runProbe() {
+      setView('probe');
+      const btns = [document.getElementById('topProbeBtn'), document.getElementById('runProbeBtn')];
+      btns.forEach((b) => { b.disabled = true; b.textContent = 'Probing…'; });
+      document.getElementById('probeTableBody').innerHTML =
+        '<tr><td colspan="5" style="color:var(--muted);padding:20px 14px">Measuring live RTT across free Arbitrum &amp; Base RPCs and Arbitrum sequencer feed…</td></tr>';
+      try {
+        const res = await fetch('/api/probe', { method: 'POST' });
+        const { results } = await res.json();
+        state.probeResults = results;
+        renderProbe();
+      } catch (e) {
+        document.getElementById('probeTableBody').innerHTML =
+          '<tr><td colspan="5" class="state-err">' + esc(e.message) + '</td></tr>';
+      } finally {
+        document.getElementById('topProbeBtn').disabled = false;
+        document.getElementById('topProbeBtn').textContent = 'Probe Free RPCs';
+        document.getElementById('runProbeBtn').disabled = false;
+        document.getElementById('runProbeBtn').textContent = 'Run Live Probe';
+      }
+    }
+
+    function renderProbe() {
+      const results = [...(state.probeResults || [])];
+      results.sort((a, b) => (a.chain === b.chain ? (a.ok === b.ok ? a.ms - b.ms : a.ok ? -1 : 1) : a.chain.localeCompare(b.chain)));
+      const maxMs = Math.max(400, ...results.map((r) => r.ms));
+
+      document.getElementById('probeTableBody').innerHTML = results.map((r) => {
+        const pct = Math.min(100, Math.max(4, Math.round((r.ms / maxMs) * 100)));
+        const barCls = !r.ok ? 'fail' : r.ms < 120 ? 'fast' : r.ms > 300 ? 'slow' : '';
+        return '<tr>' +
+          '<td class="' + (r.chain === 'base' ? 'chain-base' : 'chain-arb') + '">' + esc(r.chain) + '</td>' +
+          '<td><div>' + esc(r.label) + '</div><div class="mono" style="font-size:11px;color:var(--dim)">' + esc(r.url) + '</div></td>' +
+          '<td><span class="' + (r.ok ? 'state-ok' : 'state-err') + '">' + (r.ok ? 'Reachable' : 'Failed') + '</span></td>' +
+          '<td class="mono"><span class="bar-track"><span class="bar-fill ' + barCls + '" style="width:' + pct + '%"></span></span>' + esc(r.ms) + ' ms</td>' +
+          '<td class="mono" style="font-size:12px">' + esc(r.detail) + '</td>' +
+        '</tr>';
+      }).join('');
+
+      const arbHttp = results.filter((r) => r.chain === 'arbitrum' && r.kind === 'http' && r.ok).map((r) => r.url);
+      const baseHttp = results.filter((r) => r.chain === 'base' && r.kind === 'http' && r.ok).map((r) => r.url);
+      const lines = [];
+      if (arbHttp.length) lines.push('ARBITRUM_HTTP_RPC_URLS=' + arbHttp.join(','));
+      if (baseHttp.length) lines.push('BASE_HTTP_RPC_URLS=' + baseHttp.join(','));
+      if (lines.length) {
+        document.getElementById('probeOrderSection').style.display = 'block';
+        document.getElementById('probeRankedEnv').textContent = lines.join('\\n');
+      }
+    }
+
+    document.getElementById('topProbeBtn').addEventListener('click', runProbe);
+    document.getElementById('runProbeBtn').addEventListener('click', runProbe);
+    document.getElementById('emptyProbeBtn').addEventListener('click', runProbe);
+    document.getElementById('copyRankedBtn').addEventListener('click', async () => {
+      await navigator.clipboard.writeText(document.getElementById('probeRankedEnv').textContent);
+      notify('Copied fastest-first RPC order');
+    });
+
+    // ---- TX INSPECTOR ----
+    async function inspectTx() {
+      const hash = document.getElementById('inspectHashInput').value.trim();
+      const area = document.getElementById('inspectResultArea');
+      if (!/^0x[0-9a-fA-F]{64}$/.test(hash)) {
+        notify('Enter a valid 64-hex transaction hash');
+        return;
+      }
+      const btn = document.getElementById('inspectBtn');
+      btn.disabled = true;
+      btn.textContent = 'Inspecting…';
+      area.innerHTML = '<div class="panel" style="color:var(--muted)">Fetching on-chain receipt, decoding UnifiedExecutor calldata, and checking revert cause…</div>';
+      try {
+        const res = await fetch('/api/inspect-tx', {
+          method: 'POST',
+          headers: { 'content-type': 'application/json' },
+          body: JSON.stringify({ chain: state.inspectChain, hash }),
+        });
+        const d = await res.json();
+        if (!res.ok) throw new Error(d.error || 'Inspection failed');
+
+        const outcomeCls = d.status === 'success' ? 'state-ok' : d.revertClass?.kind === 'lost-race' ? 'state-warn' : 'state-err';
+        const outcomeLabel = d.status === 'success'
+          ? 'Succeeded'
+          : d.revertClass
+            ? 'Reverted · ' + d.revertClass.kind
+            : 'Reverted';
+
+        let html =
+          '<div class="kv-grid">' +
+            '<div class="kv-item"><div class="k">Status &amp; Classification</div><div class="v ' + outcomeCls + '">' + esc(outcomeLabel) + '</div></div>' +
+            '<div class="kv-item"><div class="k">Block</div><div class="v">#' + esc(d.blockNumber) + '</div></div>' +
+            '<div class="kv-item"><div class="k">Total Gas / L2 Exec Gas</div><div class="v">' + esc(Number(d.gasUsed).toLocaleString('en-US')) + ' / ' + esc(Number(d.l2GasUsed).toLocaleString('en-US')) + '</div></div>' +
+            '<div class="kv-item"><div class="k">L1 Gas Component</div><div class="v">' + (d.gasUsedForL1 !== null ? esc(Number(d.gasUsedForL1).toLocaleString('en-US')) : 'n/a') + '</div></div>' +
+            '<div class="kv-item"><div class="k">Total Cost (ETH)</div><div class="v">' + esc(d.costEth) + ' ETH</div></div>' +
+            '<div class="kv-item"><div class="k">Explorer</div><div class="v"><a class="link" href="' + esc(d.explorerUrl) + '" target="_blank" rel="noopener noreferrer">Open Tx</a></div></div>' +
+          '</div>';
+
+        if (d.revertClass) {
+          html += '<div class="panel" style="margin-bottom:16px"><strong>Revert Analysis:</strong> <span class="mono">' + esc(d.revertClass.why) + '</span></div>';
+        }
+
+        if (d.plan) {
+          html +=
+            '<div class="section-head"><h2>Decoded Arbitron Plan</h2>' +
+            '<div class="meta-line"><span>Strategy: ' + esc(d.plan.strategy) + '</span><span>·</span><span>Flash: ' + esc(d.plan.flashSource) + ' (' + esc(d.plan.flashTokenSymbol) + ' ' + esc(d.plan.flashAmountFormatted) + ')</span><span>·</span><span>Price Checks: ' + esc(d.plan.checksCount) + '</span></div></div>' +
+            '<div class="table-wrap"><table><thead><tr><th>Hop</th><th>Venue</th><th>Token In</th><th>Token Out</th><th>Pool</th></tr></thead><tbody>' +
+            d.plan.hops.map((h, i) =>
+              '<tr><td class="mono">' + (i + 1) + '</td><td class="mono">' + esc(h.venue) + '</td><td>' + esc(h.tokenInSymbol) + '</td><td>' + esc(h.tokenOutSymbol) + '</td><td class="mono">' + esc(h.pool) + '</td></tr>'
+            ).join('') +
+            '</tbody></table></div>';
+        } else {
+          html += '<div class="panel" style="color:var(--muted)">Calldata is not an Arbitron <code>execute(uint8,bytes)</code> plan (to: <span class="mono">' + esc(d.to) + '</span>).</div>';
+        }
+        area.innerHTML = html;
+      } catch (e) {
+        area.innerHTML = '<div class="panel state-err">' + esc(e.message) + '</div>';
+      } finally {
+        btn.disabled = false;
+        btn.textContent = 'Inspect Transaction';
+      }
+    }
+
+    document.getElementById('inspectBtn').addEventListener('click', inspectTx);
+    document.getElementById('inspectHashInput').addEventListener('keydown', (e) => { if (e.key === 'Enter') inspectTx(); });
+    document.getElementById('sampleTxBtn').addEventListener('click', () => {
+      state.inspectChain = 'arbitrum';
+      syncSeg('inspectChainSeg', 'chain', 'arbitrum');
+      document.getElementById('inspectHashInput').value = '0x1e096174c4e6f33f356ac82caf7d2b4d8c00441191d30e24d98809ebfe2de874';
+      inspectTx();
+    });
+
+    // ---- CONFIG BUILDER & TOKEN REGISTRY ----
+    function renderBuilder() {
+      const chain = state.builderChain;
+      const isArb = chain === 'arbitrum';
+      const optFeed = document.getElementById('optFeed').checked;
+      const optLocal = document.getElementById('optLocalOnly').checked;
+      const optFast = document.getElementById('optFastSend').checked;
+      const optBlock = document.getElementById('optFastBlock').checked;
+      const optUnchecked = document.getElementById('optFastUnchecked').checked;
+      const optNoRaceWs = document.getElementById('optRaceStream').checked;
+      const minProfit = document.getElementById('optMinProfit').value || '0.10';
+
+      document.getElementById('optFeed').disabled = !isArb;
+      document.getElementById('optLocalOnly').disabled = !isArb;
+
+      const lines = ['ENABLED_CHAINS=' + chain];
+      if (isArb) {
+        lines.push('ARBITRUM_HTTP_RPC_URLS=https://arb1.arbitrum.io/rpc,https://arbitrum-one-rpc.publicnode.com,https://1rpc.io/arb,https://arbitrum.drpc.org');
+        lines.push('ARBITRUM_WS_RPC_URLS=wss://arbitrum-one-rpc.publicnode.com,wss://arbitrum.drpc.org');
+        if (optFeed) {
+          lines.push('ARBITRUM_SEQUENCER_FEED_URL=wss://arb1-feed.arbitrum.io/feed');
+          lines.push('ARBITRUM_FEED_TRADING=true');
+          lines.push('FEED_LOCAL_ONLY=' + (optLocal ? 'true' : 'false'));
+        }
+      } else {
+        lines.push('BASE_HTTP_RPC_URLS=https://mainnet.base.org,https://base-rpc.publicnode.com,https://1rpc.io/base,https://base.drpc.org');
+        lines.push('BASE_WS_RPC_URLS=wss://base-rpc.publicnode.com,wss://base.drpc.org');
+      }
+      lines.push('FEED_FAST_SEND=' + (optFast ? 'true' : 'false'));
+      lines.push('FAST_SEND_BLOCK=' + (optBlock ? 'true' : 'false'));
+      lines.push('FAST_SEND_ALLOW_UNCHECKED=' + (optUnchecked ? 'true' : 'false'));
+      lines.push('FEED_FAST_MAX_REVERT_USD_PER_DAY=0.50');
+      lines.push('MIN_PROFIT_USD=' + minProfit);
+      lines.push('RACE_SWAP_STREAM=' + (optNoRaceWs ? 'false' : 'true'));
+      document.getElementById('builderOutput').textContent = lines.join('\\n');
+    }
+
+    ['optFeed', 'optLocalOnly', 'optFastSend', 'optFastBlock', 'optFastUnchecked', 'optRaceStream', 'optMinProfit'].forEach((id) => {
+      document.getElementById(id).addEventListener('change', renderBuilder);
+      document.getElementById(id).addEventListener('input', renderBuilder);
+    });
+    document.getElementById('copyBuilderBtn').addEventListener('click', async () => {
+      await navigator.clipboard.writeText(document.getElementById('builderOutput').textContent);
+      notify('Copied zero-cost environment variables');
+    });
+
+    function renderTokens() {
+      const ov = state.overview;
+      if (!ov) return;
+      const list = ov.tokenLists[state.registryChain] || [];
+      const q = state.tokenQuery.trim().toLowerCase();
+      const filtered = q
+        ? list.filter((t) => t.symbol.toLowerCase().includes(q) || t.address.toLowerCase().includes(q) || t.class.toLowerCase().includes(q))
+        : list;
+
+      document.getElementById('tokenTableBody').innerHTML = filtered.map((t) =>
+        '<tr>' +
+          '<td><strong>' + esc(t.symbol) + '</strong></td>' +
+          '<td>' + (t.hub ? '<span class="state-ok">Hub (2/3/4-hop)</span>' : '<span style="color:var(--arb)">2-Hop Enabled</span>') + '</td>' +
+          '<td class="mono">' + esc(t.class) + '</td>' +
+          '<td class="num">' + esc(t.decimals) + '</td>' +
+          '<td class="num">$' + esc(t.maxTradeUsd.toLocaleString('en-US')) + '</td>' +
+          '<td class="mono" style="font-size:12px">' + esc(t.address) + '</td>' +
+        '</tr>'
+      ).join('');
+    }
+
+    document.getElementById('tokenSearch').addEventListener('input', (e) => {
+      state.tokenQuery = e.target.value;
+      renderTokens();
+    });
+
+    // ---- SEGMENTED CONTROL WIRING ----
+    function syncSeg(id, attr, val) {
+      document.querySelectorAll('#' + id + ' button').forEach((b) => b.classList.toggle('active', b.dataset[attr] === val));
+    }
+    function wireSeg(id, attr, onChange) {
+      document.querySelectorAll('#' + id + ' button').forEach((b) => {
+        b.addEventListener('click', () => {
+          syncSeg(id, attr, b.dataset[attr]);
+          onChange(b.dataset[attr]);
+        });
+      });
+    }
+    wireSeg('ledgerChainSeg', 'chain', (v) => { state.ledgerChain = v; renderLedger(); });
+    wireSeg('ledgerStatusSeg', 'status', (v) => { state.ledgerStatus = v; renderLedger(); });
+    wireSeg('inspectChainSeg', 'chain', (v) => { state.inspectChain = v; });
+    wireSeg('builderChainSeg', 'chain', (v) => { state.builderChain = v; renderBuilder(); });
+    wireSeg('registryChainSeg', 'chain', (v) => { state.registryChain = v; renderTokens(); });
+
+    document.getElementById('refreshBtn').addEventListener('click', async () => {
+      await loadAll();
+      notify('State refreshed');
+    });
+
+    loadAll();
+  </script>
+</body>
+</html>`;

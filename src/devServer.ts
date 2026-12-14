@@ -1,20 +1,50 @@
 /**
- * Lightweight local dev server on port 3000 for previewing Arbitron's registry,
- * probing free public RPC + Arbitrum sequencer feed latency, and generating zero-cost env configs.
- * Does not handle private keys or sign transactions.
+ * Arbitron Operations Dashboard HTTP server (port 3000).
+ *
+ * Serves the Arbitron dashboard UI plus read-only/diagnostic APIs:
+ *  - GET  /api/overview      Chain registry, token allowlists, DEX venues, safe runtime flags
+ *  - GET  /api/telemetry     Persisted circuit-breaker state & local trade ledger CSV rows
+ *  - POST /api/breaker/reset Clears a local latched breaker-<chain>.json state file
+ *  - POST /api/probe         Live RTT latency probe of free Arbitrum/Base RPCs + sequencer feed
+ *  - POST /api/inspect-tx    Live on-chain receipt + UnifiedExecutor calldata + revert inspector
+ *
+ * Never handles private keys or signs transactions.
  */
+import { existsSync } from 'node:fs';
+import { readdir, readFile, rename, writeFile } from 'node:fs/promises';
 import { createServer, type IncomingMessage, type ServerResponse } from 'node:http';
-import { readFile } from 'node:fs/promises';
-import { resolve } from 'node:path';
+import { join, resolve } from 'node:path';
+import { formatUnits, type Address, type Hex } from 'viem';
 import WebSocket from 'ws';
 import { CHAINS } from './config/chains.js';
 import { TOKENS } from './config/registry/tokens.js';
 import { FLASH_LOAN_WATERFALL, getProtocols } from './config/registry/venues.js';
 import type { ChainKey, TokenInfo } from './config/types.js';
-import { SEQUENCER_TX_URLS } from './core/rpc.js';
+import { decodeExecute, FLASH_SOURCE, STRATEGY, VENUE } from './core/planCodec.js';
+import { classifyLandedRevert } from './core/revertCause.js';
+import { makePublicClient, SEQUENCER_TX_URLS } from './core/rpc.js';
+import { DASHBOARD_HTML } from './dashboardHtml.js';
+import { parseLedgerCsv } from './monitoring/ledger.js';
 
 const PORT = Number(process.env.PORT ?? 3000);
 const HOST = '0.0.0.0';
+
+const CHAIN_KEYS = Object.keys(CHAINS) as ChainKey[];
+
+const STRATEGY_LABEL: Record<number, string> = Object.fromEntries(
+  Object.entries(STRATEGY).map(([k, v]) => [v, k]),
+);
+const FLASH_LABEL: Record<number, string> = Object.fromEntries(
+  Object.entries(FLASH_SOURCE).map(([k, v]) => [v, k]),
+);
+const VENUE_LABEL: Record<number, string> = Object.fromEntries(
+  Object.entries(VENUE).map(([k, v]) => [v, k]),
+);
+
+const EXPLORER_TX: Record<'arbitrum' | 'base', string> = {
+  arbitrum: 'https://arbiscan.io/tx/',
+  base: 'https://basescan.org/tx/',
+};
 
 interface ProbeTarget {
   chain: 'arbitrum' | 'base';
@@ -96,11 +126,28 @@ async function probeSequencerFeed(target: ProbeTarget): Promise<ProbeResult> {
   });
 }
 
+function resolveStateDir(): string | undefined {
+  if (process.env.CB_STATE_DIR) return resolve(process.env.CB_STATE_DIR);
+  const fallback = resolve(process.cwd(), 'var');
+  return existsSync(fallback) ? fallback : undefined;
+}
+
+function resolveLedgerDir(): string | undefined {
+  if (process.env.LEDGER_DIR) return resolve(process.env.LEDGER_DIR);
+  const stateDir = resolveStateDir();
+  if (stateDir) {
+    const sub = join(stateDir, 'ledger');
+    if (existsSync(sub)) return sub;
+  }
+  return undefined;
+}
+
 function buildOverview() {
-  const chainKeys = Object.keys(CHAINS) as ChainKey[];
-  const chains = chainKeys.map((key) => {
+  const tokenLists: Record<string, readonly TokenInfo[]> = {};
+  const chains = CHAIN_KEYS.map((key) => {
     const cfg = CHAINS[key];
     const tokens: readonly TokenInfo[] = TOKENS[key];
+    tokenLists[key] = tokens;
     const hubs = tokens.filter((t) => t.hub).length;
     const protocols = getProtocols(key);
     const venues = Object.keys(protocols).filter((k) => Boolean(protocols[k as keyof typeof protocols]));
@@ -123,302 +170,270 @@ function buildOverview() {
 
   return {
     name: 'Arbitron',
-    version: '0.1.0',
     chains,
-    speedFeatures: [
-      { title: 'Zero-RPC Local Feed Decoder', detail: 'Decodes Uniswap V2/V3/V4, SwapRouter, Universal Router, Pancake, Sushi & Camelot swaps locally in <0.2 ms from Arbitrum’s free sequencer feed.' },
-      { title: 'Hot-Path Cache Elimination', detail: 'Reads baseFee, blockNumber, wallet balance, slot0 price checks, and OP Stack L1 fees from memory instead of 4–6 sequential RPC calls per trade.' },
-      { title: 'Free Multi-RPC Split & Sequencer Fan-Out', detail: 'Latency-ranks hot trading RPCs, rotates background polling to secondary RPCs, and fans out signed txs directly to official free sequencer endpoints.' },
-      { title: 'Non-Hub 2-Hop & Native-ETH V4 Coverage', detail: 'Enumerates 2-hop cross-DEX loops across all allowlisted tokens (WBTC/cbBTC, WBTC/EVA, wstETH/weETH, DAI/USDC.e) and flags native-ETH V4 swaps.' },
-    ],
+    tokenLists,
     flags: {
       DRY_RUN: process.env.DRY_RUN ?? 'true',
+      LIVE: process.env.LIVE ?? 'true',
+      ENABLED_CHAINS: process.env.ENABLED_CHAINS ?? '',
       ARBITRUM_FEED_TRADING: process.env.ARBITRUM_FEED_TRADING ?? 'false',
       FEED_LOCAL_ONLY: process.env.FEED_LOCAL_ONLY ?? 'false',
-      FEED_FAST_SEND: process.env.FEED_FAST_SEND ?? 'false',
+      FEED_FAST_SEND: process.env.FEED_FAST_SEND ?? 'true',
       FAST_SEND_BLOCK: process.env.FAST_SEND_BLOCK ?? 'false',
       FAST_SEND_ALLOW_UNCHECKED: process.env.FAST_SEND_ALLOW_UNCHECKED ?? 'false',
+      RACE_SWAP_STREAM: process.env.RACE_SWAP_STREAM ?? 'true',
+      MIN_PROFIT_USD: process.env.MIN_PROFIT_USD ?? '2',
     },
   };
 }
 
-const DASHBOARD_HTML = `<!doctype html>
-<html lang="en">
-<head>
-  <meta charset="utf-8" />
-  <meta name="viewport" content="width=device-width, initial-scale=1" />
-  <title>Arbitron — Multi-Chain EVM Arbitrage Engine</title>
-  <style>
-    :root {
-      --bg: #07080b;
-      --panel: #0e1117;
-      --panel-2: #131821;
-      --border: #232a36;
-      --text: #e2e6ec;
-      --muted: #8b95a5;
-      --base: #0052ff;
-      --arb: #28a0f0;
-      --red: #ff2a3d;
-      --green: #22c55e;
-      --mono: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
-      --sans: Inter, system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
-    }
-    * { box-sizing: border-box; }
-    body {
-      margin: 0;
-      background: var(--bg);
-      color: var(--text);
-      font-family: var(--sans);
-      line-height: 1.5;
-      background-image: linear-gradient(rgba(255,255,255,0.025) 1px, transparent 1px),
-                        linear-gradient(90deg, rgba(255,255,255,0.025) 1px, transparent 1px);
-      background-size: 32px 32px;
-    }
-    .wrap { max-width: 1120px; margin: 0 auto; padding: 32px 20px 64px; }
-    header {
-      display: flex;
-      align-items: center;
-      justify-content: space-between;
-      gap: 16px;
-      flex-wrap: wrap;
-      padding-bottom: 24px;
-      border-bottom: 1px solid var(--border);
-    }
-    .brand { display: flex; align-items: center; gap: 14px; }
-    .brand img { width: 44px; height: 44px; border: 1px solid var(--border); }
-    h1 { margin: 0; font-size: 1.45rem; letter-spacing: 0.04em; text-transform: uppercase; }
-    .sub { color: var(--muted); font-size: 0.9rem; margin-top: 2px; }
-    .actions { display: flex; gap: 10px; align-items: center; }
-    button {
-      background: var(--base);
-      color: #fff;
-      border: 1px solid rgba(255,255,255,0.16);
-      padding: 10px 16px;
-      font-family: var(--mono);
-      font-size: 0.82rem;
-      letter-spacing: 0.03em;
-      cursor: pointer;
-    }
-    button:hover { filter: brightness(1.12); }
-    button:disabled { opacity: 0.55; cursor: wait; }
-    button.secondary { background: var(--panel-2); color: var(--text); border-color: var(--border); }
-    h2 {
-      margin: 32px 0 14px;
-      font-size: 0.85rem;
-      text-transform: uppercase;
-      letter-spacing: 0.12em;
-      color: var(--muted);
-    }
-    .grid { display: grid; gap: 14px; grid-template-columns: repeat(auto-fit, minmax(260px, 1fr)); }
-    .card {
-      background: var(--panel);
-      border: 1px solid var(--border);
-      padding: 16px;
-    }
-    .card h3 { margin: 0 0 6px; font-size: 0.98rem; display: flex; justify-content: space-between; align-items: center; }
-    .card p { margin: 0; color: var(--muted); font-size: 0.86rem; }
-    .tag {
-      font-family: var(--mono);
-      font-size: 0.72rem;
-      padding: 2px 6px;
-      border: 1px solid var(--border);
-      color: var(--arb);
-    }
-    .tag.base { color: #6ea8ff; }
-    .kv {
-      display: grid;
-      grid-template-columns: 1fr auto;
-      gap: 6px 12px;
-      margin-top: 12px;
-      font-size: 0.82rem;
-      font-family: var(--mono);
-    }
-    .kv span:nth-child(odd) { color: var(--muted); }
-    table {
-      width: 100%;
-      border-collapse: collapse;
-      background: var(--panel);
-      border: 1px solid var(--border);
-      font-family: var(--mono);
-      font-size: 0.82rem;
-    }
-    th, td {
-      text-align: left;
-      padding: 10px 12px;
-      border-bottom: 1px solid var(--border);
-    }
-    th { color: var(--muted); font-weight: 500; text-transform: uppercase; font-size: 0.72rem; letter-spacing: 0.08em; }
-    .ok { color: var(--green); }
-    .err { color: var(--red); }
-    .env-grid { display: grid; gap: 14px; grid-template-columns: repeat(auto-fit, minmax(340px, 1fr)); }
-    pre {
-      margin: 10px 0 0;
-      padding: 12px;
-      background: #090b10;
-      border: 1px solid var(--border);
-      overflow-x: auto;
-      font-family: var(--mono);
-      font-size: 0.78rem;
-      color: #cbd5e1;
-    }
-    .row-head { display: flex; justify-content: space-between; align-items: center; gap: 10px; }
-  </style>
-</head>
-<body>
-  <div class="wrap">
-    <header>
-      <div class="brand">
-        <img src="/assets/logo-mark.svg" alt="Arbitron" />
-        <div>
-          <h1>Arbitron</h1>
-          <div class="sub">Zero-RPC Sequencer Feed &amp; Free Multi-RPC Arbitrage Engine</div>
-        </div>
-      </div>
-      <div class="actions">
-        <button id="probeBtn">Probe Free RPCs &amp; Arb Feed</button>
-      </div>
-    </header>
+interface PersistedBreaker {
+  day?: string;
+  gasUsd?: number;
+  pnlUsd?: number;
+  recent?: boolean[];
+  latched?: string;
+  latchedAt?: number;
+  faultTripsToday?: number;
+  lostRaces?: number;
+  cancels?: number;
+  faults?: number;
+}
 
-    <h2>Free-RPC Speed Upgrades</h2>
-    <div id="features" class="grid"></div>
+async function readTelemetry(requestedDate?: string) {
+  const stateDir = resolveStateDir();
+  const ledgerDir = resolveLedgerDir();
+  const killFile = resolve(process.env.KILL_SWITCH_FILE ?? './var/KILL');
+  const killSwitchActive = existsSync(killFile);
 
-    <h2>Live Free Endpoint Latency Probe</h2>
-    <div id="probeWrap">
-      <table>
-        <thead>
-          <tr><th>Chain</th><th>Endpoint</th><th>Status</th><th>RTT</th><th>Detail</th></tr>
-        </thead>
-        <tbody id="probeBody">
-          <tr><td colspan="5" style="color:var(--muted)">Click "Probe Free RPCs &amp; Arb Feed" to measure live latency from this host.</td></tr>
-        </tbody>
-      </table>
-    </div>
-
-    <h2>Configured Chain Registry</h2>
-    <div id="chains" class="grid"></div>
-
-    <h2>Zero-Cost Environment Templates</h2>
-    <div class="env-grid">
-      <div class="card">
-        <div class="row-head">
-          <h3>Arbitrum (Free Sequencer Feed + Zero-RPC Local Decode)</h3>
-          <button class="secondary copy-btn" data-target="envArb">Copy</button>
-        </div>
-        <pre id="envArb">ENABLED_CHAINS=arbitrum
-ARBITRUM_HTTP_RPC_URLS=https://arb1.arbitrum.io/rpc,https://arbitrum-one-rpc.publicnode.com,https://1rpc.io/arb,https://arbitrum.drpc.org
-ARBITRUM_WS_RPC_URLS=wss://arbitrum-one-rpc.publicnode.com,wss://arbitrum.drpc.org
-ARBITRUM_SEQUENCER_FEED_URL=wss://arb1-feed.arbitrum.io/feed
-ARBITRUM_FEED_TRADING=true
-FEED_LOCAL_ONLY=true
-FEED_FAST_SEND=true
-FAST_SEND_BLOCK=true
-FAST_SEND_ALLOW_UNCHECKED=true
-FEED_FAST_MAX_REVERT_USD_PER_DAY=0.50
-MIN_PROFIT_USD=0.10
-RACE_SWAP_STREAM=false</pre>
-      </div>
-      <div class="card">
-        <div class="row-head">
-          <h3>Base (Free Multi-RPC + Cached L1 Fee + Fast-Send)</h3>
-          <button class="secondary copy-btn" data-target="envBase">Copy</button>
-        </div>
-        <pre id="envBase">ENABLED_CHAINS=base
-BASE_HTTP_RPC_URLS=https://mainnet.base.org,https://base-rpc.publicnode.com,https://1rpc.io/base,https://base.drpc.org
-BASE_WS_RPC_URLS=wss://base-rpc.publicnode.com,wss://base.drpc.org
-FEED_FAST_SEND=true
-FAST_SEND_BLOCK=true
-FAST_SEND_ALLOW_UNCHECKED=true
-FEED_FAST_MAX_REVERT_USD_PER_DAY=0.50
-MIN_PROFIT_USD=0.10
-RACE_SWAP_STREAM=false</pre>
-      </div>
-    </div>
-  </div>
-
-  <script>
-    const esc = (s) => String(s).replace(/[&<>"']/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
-
-    async function loadOverview() {
-      const res = await fetch('/api/overview');
-      const data = await res.json();
-      document.getElementById('features').innerHTML = data.speedFeatures.map((f) =>
-        '<div class="card"><h3>' + esc(f.title) + '</h3><p>' + esc(f.detail) + '</p></div>'
-      ).join('');
-
-      document.getElementById('chains').innerHTML = data.chains.map((c) =>
-        '<div class="card">' +
-          '<h3>' + esc(c.name) + ' <span class="tag ' + (c.key === 'base' ? 'base' : '') + '">ID ' + esc(c.chainId) + '</span></h3>' +
-          '<div class="kv">' +
-            '<span>Block time</span><span>' + esc(c.blockTimeMs) + ' ms</span>' +
-            '<span>Tokens (hubs / 2-hop extra)</span><span>' + esc(c.tokens) + ' (' + esc(c.hubs) + ' / +' + esc(c.nonHubTwoHop) + ')</span>' +
-            '<span>DEX Venues</span><span>' + esc(c.venues.length) + '</span>' +
-            '<span>Flash Sources</span><span>' + esc(c.flashSources.join(', ') || 'none') + '</span>' +
-            '<span>Free Sequencer Fan-Out</span><span>' + esc(c.sequencerTxUrl ? 'enabled' : 'rpc list') + '</span>' +
-          '</div>' +
-        '</div>'
-      ).join('');
-    }
-
-    async function runProbe() {
-      const btn = document.getElementById('probeBtn');
-      const body = document.getElementById('probeBody');
-      btn.disabled = true;
-      btn.textContent = 'Probing...';
-      body.innerHTML = '<tr><td colspan="5" style="color:var(--muted)">Measuring live RTT to free Arbitrum &amp; Base endpoints...</td></tr>';
-      try {
-        const res = await fetch('/api/probe', { method: 'POST' });
-        const { results } = await res.json();
-        results.sort((a, b) => (a.chain === b.chain ? (a.ok === b.ok ? a.ms - b.ms : a.ok ? -1 : 1) : a.chain.localeCompare(b.chain)));
-        body.innerHTML = results.map((r) =>
-          '<tr>' +
-            '<td>' + esc(r.chain) + '</td>' +
-            '<td>' + esc(r.label) + '</td>' +
-            '<td class="' + (r.ok ? 'ok' : 'err') + '">' + (r.ok ? 'OK' : 'FAIL') + '</td>' +
-            '<td>' + esc(r.ms) + ' ms</td>' +
-            '<td>' + esc(r.detail) + '</td>' +
-          '</tr>'
-        ).join('');
-      } catch (e) {
-        body.innerHTML = '<tr><td colspan="5" class="err">' + esc(e.message) + '</td></tr>';
-      } finally {
-        btn.disabled = false;
-        btn.textContent = 'Probe Free RPCs & Arb Feed';
+  const breakers = await Promise.all(
+    CHAIN_KEYS.map(async (chain) => {
+      const file = stateDir ? join(stateDir, `breaker-${chain}.json`) : undefined;
+      if (!file || !existsSync(file)) {
+        return { chain, present: false, day: '', gasUsd: 0, pnlUsd: 0, lostRaces: 0, cancels: 0, faults: 0, latched: null as string | null };
       }
+      try {
+        const raw = JSON.parse(await readFile(file, 'utf8')) as PersistedBreaker;
+        return {
+          chain,
+          present: true,
+          day: raw.day ?? '',
+          gasUsd: Number(raw.gasUsd) || 0,
+          pnlUsd: Number(raw.pnlUsd) || 0,
+          lostRaces: Number(raw.lostRaces) || 0,
+          cancels: Number(raw.cancels) || 0,
+          faults: Number(raw.faults) || 0,
+          latched: raw.latched ?? null,
+        };
+      } catch {
+        return { chain, present: true, day: '', gasUsd: 0, pnlUsd: 0, lostRaces: 0, cancels: 0, faults: 0, latched: 'unreadable breaker file' };
+      }
+    }),
+  );
+
+  let availableDates: string[] = [];
+  if (ledgerDir && existsSync(ledgerDir)) {
+    const files = await readdir(ledgerDir).catch(() => [] as string[]);
+    availableDates = files
+      .map((f) => /^trades-(\d{4}-\d{2}-\d{2})\.csv$/.exec(f)?.[1])
+      .filter((d): d is string => Boolean(d))
+      .sort()
+      .reverse();
+  }
+  const todayUtc = new Date().toISOString().slice(0, 10);
+  const safeDate = requestedDate && /^\d{4}-\d{2}-\d{2}$/.test(requestedDate) ? requestedDate : (availableDates[0] ?? todayUtc);
+  let rows: Record<string, string>[] = [];
+  if (ledgerDir) {
+    const csvPath = join(ledgerDir, `trades-${safeDate}.csv`);
+    if (existsSync(csvPath)) {
+      rows = parseLedgerCsv(await readFile(csvPath, 'utf8').catch(() => ''));
     }
+  }
 
-    document.getElementById('probeBtn').addEventListener('click', runProbe);
-    document.querySelectorAll('.copy-btn').forEach((btn) => {
-      btn.addEventListener('click', async () => {
-        const el = document.getElementById(btn.dataset.target);
-        if (!el) return;
-        await navigator.clipboard.writeText(el.textContent);
-        const orig = btn.textContent;
-        btn.textContent = 'Copied';
-        setTimeout(() => { btn.textContent = orig; }, 1200);
-      });
+  let sent = 0;
+  let wins = 0;
+  let dryRuns = 0;
+  let netUsd = 0;
+  let grossUsd = 0;
+  for (const r of rows) {
+    if (r.status === 'included') {
+      sent++;
+      netUsd += Number(r.netUsd) || 0;
+      grossUsd += Number(r.grossUsd) || 0;
+      if (!r.revert) wins++;
+    } else if (r.status === 'dry-run') {
+      dryRuns++;
+    }
+  }
+
+  return {
+    stateDir: stateDir ?? null,
+    ledgerDir: ledgerDir ?? null,
+    killSwitchActive,
+    breakers,
+    ledger: {
+      date: safeDate,
+      availableDates,
+      summary: { sent, wins, dryRuns, netUsd, grossUsd },
+      rows,
+    },
+  };
+}
+
+async function resetLocalBreaker(chain: ChainKey): Promise<void> {
+  const stateDir = resolveStateDir();
+  if (!stateDir) throw new Error('No local CB_STATE_DIR found on this host (use Telegram /resume for Railway).');
+  const file = join(stateDir, `breaker-${chain}.json`);
+  if (!existsSync(file)) throw new Error(`No breaker file found for ${chain}.`);
+  const raw = JSON.parse(await readFile(file, 'utf8')) as PersistedBreaker;
+  raw.latched = undefined;
+  raw.latchedAt = undefined;
+  raw.recent = [];
+  await writeFile(`${file}.tmp`, JSON.stringify(raw), 'utf8');
+  await rename(`${file}.tmp`, file);
+}
+
+async function inspectTransaction(chain: 'arbitrum' | 'base', hash: Hex) {
+  const rpcUrl = SEQUENCER_TX_URLS[chain]!;
+  const rpc = async <T>(method: string, params: unknown[]): Promise<T> => {
+    const res = await fetch(rpcUrl, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ jsonrpc: '2.0', id: 1, method, params }),
+      signal: AbortSignal.timeout(8_000),
     });
+    const body = (await res.json()) as { result?: T; error?: { message?: string } };
+    if (!res.ok || body.error) throw new Error(body.error?.message ?? `RPC HTTP ${res.status}`);
+    return body.result as T;
+  };
 
-    loadOverview();
-  </script>
-</body>
-</html>`;
+  interface RawReceipt {
+    blockNumber: Hex;
+    status: Hex;
+    gasUsed: Hex;
+    effectiveGasPrice: Hex;
+    gasUsedForL1?: Hex;
+    l1Fee?: Hex;
+    from: Address;
+    to: Address | null;
+  }
+  interface RawTx {
+    from: Address;
+    to: Address | null;
+    input: Hex;
+  }
+
+  const [receipt, tx] = await Promise.all([
+    rpc<RawReceipt | null>('eth_getTransactionReceipt', [hash]),
+    rpc<RawTx | null>('eth_getTransactionByHash', [hash]),
+  ]);
+  if (!receipt || !tx) throw new Error(`Transaction not found on ${chain}`);
+
+  const blockNumber = BigInt(receipt.blockNumber);
+  const gasUsed = BigInt(receipt.gasUsed);
+  const gasUsedForL1 = receipt.gasUsedForL1 ? BigInt(receipt.gasUsedForL1) : null;
+  const l2GasUsed = gasUsedForL1 !== null && gasUsed > gasUsedForL1 ? gasUsed - gasUsedForL1 : gasUsed;
+  const effectiveGasPrice = BigInt(receipt.effectiveGasPrice);
+  const l1Fee = receipt.l1Fee ? BigInt(receipt.l1Fee) : 0n;
+  const costWei = gasUsed * effectiveGasPrice + l1Fee;
+  const status = receipt.status === '0x1' ? 'success' : 'reverted';
+
+  const tokenList: readonly TokenInfo[] = TOKENS[chain];
+  const byAddr = new Map(tokenList.map((t) => [t.address.toLowerCase(), t]));
+  const sym = (a: Address) => byAddr.get(a.toLowerCase())?.symbol ?? `${a.slice(0, 6)}…${a.slice(-4)}`;
+
+  let decodedPlan: {
+    strategy: string;
+    flashSource: string;
+    flashTokenSymbol: string;
+    flashAmountFormatted: string;
+    checksCount: number;
+    hops: { venue: string; tokenInSymbol: string; tokenOutSymbol: string; pool: Address }[];
+  } | null = null;
+  try {
+    const { strategyId, plan } = decodeExecute(tx.input);
+    const ft = byAddr.get(plan.flashToken.toLowerCase());
+    decodedPlan = {
+      strategy: STRATEGY_LABEL[strategyId] ?? String(strategyId),
+      flashSource: FLASH_LABEL[plan.flashSource] ?? String(plan.flashSource),
+      flashTokenSymbol: sym(plan.flashToken),
+      flashAmountFormatted: ft ? Number(formatUnits(plan.flashAmount, ft.decimals)).toLocaleString('en-US', { maximumFractionDigits: 6 }) : plan.flashAmount.toString(),
+      checksCount: plan.checks.length,
+      hops: plan.hops.map((h) => ({
+        venue: VENUE_LABEL[h.venue] ?? String(h.venue),
+        tokenInSymbol: sym(h.tokenIn),
+        tokenOutSymbol: sym(h.tokenOut),
+        pool: h.pool,
+      })),
+    };
+  } catch {
+    decodedPlan = null;
+  }
+
+  let revertClass: { kind: string; why: string } | null = null;
+  if (status === 'reverted' && tx.to) {
+    const client = makePublicClient(chain, [rpcUrl], 4_000);
+    revertClass = await classifyLandedRevert({
+      client,
+      wallet: tx.from,
+      executor: tx.to,
+      data: tx.input,
+      blockNumber,
+      gasUsed,
+      gasUsedForL1: gasUsedForL1 ?? undefined,
+      gasIncludesL1: chain === 'arbitrum',
+    });
+  }
+
+  return {
+    chain,
+    hash,
+    status,
+    from: tx.from,
+    to: tx.to,
+    blockNumber: blockNumber.toString(),
+    gasUsed: gasUsed.toString(),
+    gasUsedForL1: gasUsedForL1 !== null ? gasUsedForL1.toString() : null,
+    l2GasUsed: l2GasUsed.toString(),
+    costEth: Number(formatUnits(costWei, 18)).toFixed(6),
+    explorerUrl: `${EXPLORER_TX[chain]}${hash}`,
+    plan: decodedPlan,
+    revertClass,
+  };
+}
+
+async function readJsonBody(req: IncomingMessage, maxBytes = 32_768): Promise<Record<string, unknown>> {
+  const chunks: Buffer[] = [];
+  let total = 0;
+  for await (const chunk of req) {
+    const buf = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk);
+    total += buf.length;
+    if (total > maxBytes) throw new Error('Request body too large');
+    chunks.push(buf);
+  }
+  const text = Buffer.concat(chunks).toString('utf8').trim();
+  if (!text) return {};
+  const parsed = JSON.parse(text);
+  if (typeof parsed !== 'object' || parsed === null || Array.isArray(parsed)) throw new Error('Invalid JSON object');
+  return parsed as Record<string, unknown>;
+}
 
 function sendJson(res: ServerResponse, status: number, body: unknown): void {
-  const payload = JSON.stringify(body);
   res.writeHead(status, { 'content-type': 'application/json; charset=utf-8', 'cache-control': 'no-store' });
-  res.end(payload);
+  res.end(JSON.stringify(body));
 }
 
 async function handleRequest(req: IncomingMessage, res: ServerResponse): Promise<void> {
   const url = new URL(req.url ?? '/', `http://${req.headers.host ?? 'localhost'}`);
 
   if (url.pathname === '/health') {
-    return sendJson(res, 200, { ok: true, service: 'arbitron-dev' });
+    return sendJson(res, 200, { ok: true, service: 'arbitron-dashboard' });
   }
 
-  if (url.pathname === '/assets/logo-mark.svg') {
+  if (url.pathname === '/assets/logo-mark.svg' || url.pathname === '/assets/logo.svg') {
+    const fileName = url.pathname.endsWith('logo.svg') ? 'assets/logo.svg' : 'assets/logo-mark.svg';
     try {
-      const svg = await readFile(resolve(process.cwd(), 'assets/logo-mark.svg'));
+      const svg = await readFile(resolve(process.cwd(), fileName));
       res.writeHead(200, { 'content-type': 'image/svg+xml', 'cache-control': 'public, max-age=3600' });
       res.end(svg);
       return;
@@ -432,11 +447,48 @@ async function handleRequest(req: IncomingMessage, res: ServerResponse): Promise
     return sendJson(res, 200, buildOverview());
   }
 
+  if (url.pathname === '/api/telemetry' && req.method === 'GET') {
+    const date = url.searchParams.get('date') ?? undefined;
+    return sendJson(res, 200, await readTelemetry(date));
+  }
+
+  if (url.pathname === '/api/breaker/reset' && req.method === 'POST') {
+    const body = await readJsonBody(req);
+    const chain = body.chain;
+    if (typeof chain !== 'string' || !CHAIN_KEYS.includes(chain as ChainKey)) {
+      return sendJson(res, 400, { error: 'Invalid chain key' });
+    }
+    try {
+      await resetLocalBreaker(chain as ChainKey);
+      return sendJson(res, 200, { ok: true, chain });
+    } catch (e) {
+      return sendJson(res, 400, { error: (e as Error).message });
+    }
+  }
+
   if (url.pathname === '/api/probe' && (req.method === 'POST' || req.method === 'GET')) {
     const results = await Promise.all(
       FREE_PROBE_TARGETS.map((t) => (t.kind === 'http' ? probeHttpRpc(t) : probeSequencerFeed(t))),
     );
     return sendJson(res, 200, { measuredAt: new Date().toISOString(), results });
+  }
+
+  if (url.pathname === '/api/inspect-tx' && req.method === 'POST') {
+    const body = await readJsonBody(req);
+    const chain = body.chain;
+    const hash = body.hash;
+    if (chain !== 'arbitrum' && chain !== 'base') {
+      return sendJson(res, 400, { error: 'Chain must be arbitrum or base' });
+    }
+    if (typeof hash !== 'string' || !/^0x[0-9a-fA-F]{64}$/.test(hash)) {
+      return sendJson(res, 400, { error: 'Hash must be a 0x-prefixed 64-hex string' });
+    }
+    try {
+      const info = await inspectTransaction(chain, hash as Hex);
+      return sendJson(res, 200, info);
+    } catch (e) {
+      return sendJson(res, 400, { error: (e as Error).message });
+    }
   }
 
   if (url.pathname === '/' || url.pathname === '/index.html') {
@@ -457,5 +509,5 @@ const server = createServer((req, res) => {
 
 server.listen(PORT, HOST, () => {
   // eslint-disable-next-line no-console
-  console.log(`Arbitron dev server listening on http://${HOST}:${PORT}`);
+  console.log(`Arbitron dashboard listening on http://${HOST}:${PORT}`);
 });

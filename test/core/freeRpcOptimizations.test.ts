@@ -6,6 +6,7 @@ import { CircuitBreaker } from '../../src/core/circuitBreaker.js';
 import { OpL1FeeCache } from '../../src/core/gas.js';
 import { NonceManager } from '../../src/core/nonceManager.js';
 import { FLASH_SOURCE, STRATEGY, VENUE, type Plan } from '../../src/core/planCodec.js';
+import { classifyLandedRevert } from '../../src/core/revertCause.js';
 import { mergeTxUrls } from '../../src/core/rpc.js';
 import { TxBroadcaster, type BroadcasterConfig, type ExecutionRequest } from '../../src/core/txBroadcaster.js';
 import { enumerateCycles } from '../../src/engine/cycles.js';
@@ -328,5 +329,26 @@ describe('free-RPC latency & gap-capture optimizations', () => {
     await new Promise((r) => setImmediate(r));
     expect(sent).toHaveLength(2);
     watcher.stop();
+  });
+
+  it('classifyLandedRevert classifies Arbitrum beaten-at-check reverts as lost-race on pruned free RPCs', async () => {
+    // Real Arbitrum receipt: gasUsed 62,353, gasUsedForL1 10,679 -> L2 exec gas 51,674 (<100k)
+    const prunedClient = {
+      call: async () => {
+        throw new Error('missing trie node');
+      },
+    } as unknown as PublicClient;
+    const res = await classifyLandedRevert({
+      client: prunedClient,
+      wallet: WALLET,
+      executor: EXEC,
+      data: '0x1234',
+      blockNumber: 533_370_138n,
+      gasUsed: 62_353n,
+      gasUsedForL1: 10_679n,
+      gasIncludesL1: true,
+    });
+    expect(res.kind).toBe('lost-race');
+    expect(res.why).toContain('51674 L2 gas');
   });
 });

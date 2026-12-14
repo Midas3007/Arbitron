@@ -748,6 +748,8 @@ export class TxBroadcaster {
     let revertWhy: string | undefined;
     if (isCancel) kind = 'cancelled';
     else if (reverted) {
+      const rawL1Gas = (receipt as TransactionReceipt & { gasUsedForL1?: bigint | string | null }).gasUsedForL1;
+      const gasUsedForL1 = typeof rawL1Gas === 'bigint' ? rawL1Gas : typeof rawL1Gas === 'string' ? BigInt(rawL1Gas) : undefined;
       const c = await classifyLandedRevert({
         client: this.d.client,
         wallet: this.d.wallet,
@@ -755,6 +757,7 @@ export class TxBroadcaster {
         data: a.data,
         blockNumber: receipt.blockNumber,
         gasUsed: receipt.gasUsed,
+        gasUsedForL1,
         gasIncludesL1: this.d.chain.l1Fee.kind === 'arbitrum',
       });
       kind = c.kind;

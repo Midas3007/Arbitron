@@ -64,24 +64,52 @@ export interface ReplayInput {
   data: Hex;
   blockNumber: bigint;
   gasUsed: bigint;
-  /** Arbitrum folds L1 cost into gasUsed, so the gas heuristic can't be used there. */
+  /** Arbitrum folds L1 cost into gasUsed; when available from the receipt, subtract it for L2 gas. */
+  gasUsedForL1?: bigint;
+  /** Arbitrum folds L1 cost into gasUsed, so high total gas alone doesn't prove execution reached swaps. */
   gasIncludesL1: boolean;
 }
 
 export async function classifyLandedRevert(i: ReplayInput, timeoutMs = 3_000): Promise<{ kind: OutcomeKind; why: string }> {
-  try {
-    await Promise.race([
-      i.client.call({ account: i.wallet, to: i.executor, data: i.data, blockNumber: i.blockNumber }),
-      new Promise((_, rej) => setTimeout(() => rej(new Error('replay timeout')), timeoutMs).unref?.()),
-    ]);
-    return { kind: 'lost-race', why: 'replay at block end succeeds: state changed within the block' };
-  } catch (e) {
-    const { data, message } = revertDataOf(e);
-    if (data || /revert/i.test(message)) {
-      const kind = classifyRevertData(data, message);
-      return { kind, why: `replay: ${message.split('\n')[0]!.slice(0, 120)}` };
+  const replay = async (atLatest: boolean): Promise<{ ok: true } | { ok: false; data?: Hex; message: string }> => {
+    try {
+      await Promise.race([
+        i.client.call(
+          atLatest
+            ? { account: i.wallet, to: i.executor, data: i.data, blockTag: 'latest' }
+            : { account: i.wallet, to: i.executor, data: i.data, blockNumber: i.blockNumber },
+        ),
+        new Promise((_, rej) => setTimeout(() => rej(new Error('replay timeout')), timeoutMs).unref?.()),
+      ]);
+      return { ok: true };
+    } catch (e) {
+      return { ok: false, ...revertDataOf(e) };
     }
-    if (!i.gasIncludesL1 && i.gasUsed < 100_000n) return { kind: 'lost-race', why: `replay unavailable (${message.slice(0, 60)}); cheap revert` };
-    return { kind: 'fault', why: `replay unavailable (${message.slice(0, 60)})` };
+  };
+
+  let res = await replay(false);
+  if (res.ok) return { kind: 'lost-race', why: 'replay at block end succeeds: state changed within the block' };
+
+  if (res.data || /revert/i.test(res.message)) {
+    const kind = classifyRevertData(res.data, res.message);
+    return { kind, why: `replay: ${res.message.split('\n')[0]!.slice(0, 120)}` };
   }
+
+  // Free public RPCs often prune historical state (missing trie node). Retry once at `latest`
+  // right after the tx landed: a GapGone / InsufficientProfit / Expired revert still proves lost-race.
+  const latest = await replay(true);
+  if (latest.ok) return { kind: 'lost-race', why: 'replay at latest succeeds: state changed since inclusion' };
+  if (latest.data || /revert/i.test(latest.message)) {
+    const kind = classifyRevertData(latest.data, latest.message);
+    return { kind, why: `replay(latest): ${latest.message.split('\n')[0]!.slice(0, 120)}` };
+  }
+
+  // If replay is unavailable, check L2 execution gas. Even when gasIncludesL1 is true (Arbitrum),
+  // total gas < 100k mathematically guarantees L2 gas < 100k (reverted at pre-swap check).
+  const execGas =
+    i.gasUsedForL1 !== undefined && i.gasUsed > i.gasUsedForL1 ? i.gasUsed - i.gasUsedForL1 : i.gasUsed;
+  if (execGas < 100_000n) {
+    return { kind: 'lost-race', why: `replay unavailable (${res.message.slice(0, 60)}); cheap revert (${execGas} L2 gas)` };
+  }
+  return { kind: 'fault', why: `replay unavailable (${res.message.slice(0, 60)})` };
 }
