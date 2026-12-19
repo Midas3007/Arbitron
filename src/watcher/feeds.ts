@@ -123,14 +123,20 @@ export interface WsFeedOptions {
   label: string;
   handlers: FeedHandlers;
   logger: Logger;
-  /** Reconnect if no head arrives for this long. */
+  /** Reconnect if no head/pong arrives for this long. */
   staleMs: number;
+  /** Subscribe to eth_subscribe('newHeads') (default true). Set false for log-only auxiliary feeds. */
+  subscribeHeads?: boolean;
   minBackoffMs?: number;
   maxBackoffMs?: number;
+  /** Minimum reconnect delay when a provider rejects eth_subscribe due to rate limits (default 15_000 ms). */
+  rateLimitBackoffMs?: number;
   clock?: () => number;
   /** Injectable for tests. */
   connect?: (url: string) => WebSocket;
 }
+
+const WS_RATE_LIMIT = /rate limit|too many|429|limit exceeded|quota/i;
 
 export class WsFeed implements Feed {
   private ws?: WebSocket;
@@ -160,8 +166,17 @@ export class WsFeed implements Feed {
   start(): void {
     this.stopped = false;
     this.open();
+    const subscribeHeads = this.o.subscribeHeads !== false;
     this.watchdog = setInterval(() => {
-      if (this.ws && this.ws.readyState === WebSocket.OPEN && this.now() - this.lastMsgAt > this.o.staleMs) {
+      if (!this.ws || this.ws.readyState !== WebSocket.OPEN) return;
+      if (!subscribeHeads) {
+        try {
+          this.ws.ping();
+        } catch {
+          /* ignore ping errors; close handler will reconnect */
+        }
+      }
+      if (this.now() - this.lastMsgAt > this.o.staleMs) {
         this.o.logger.warn({ feed: this.label, quietMs: this.now() - this.lastMsgAt }, 'ws feed went quiet; reconnecting');
         this.ws.terminate();
       }
@@ -196,13 +211,17 @@ export class WsFeed implements Feed {
     this.ws = ws;
     this.subs.clear();
     this.pendingSub.clear();
+    const subscribeHeads = this.o.subscribeHeads !== false;
+    ws.on('pong', () => {
+      this.lastMsgAt = this.now();
+    });
     ws.on('open', () => {
       const sock = (ws as unknown as { _socket?: { setNoDelay?: (b: boolean) => void } })._socket;
       sock?.setNoDelay?.(true);
-      this.backoff = this.o.minBackoffMs ?? 250;
       this.lastMsgAt = this.now();
-      this.send('eth_subscribe', ['newHeads'], 'heads');
+      if (subscribeHeads) this.send('eth_subscribe', ['newHeads'], 'heads');
       for (const f of this.filters) this.send('eth_subscribe', ['logs', f], 'logs');
+      if (this.pendingSub.size === 0) this.backoff = this.o.minBackoffMs ?? 250;
       this.o.handlers.onConnected(this.label);
     });
     ws.on('message', (buf: WebSocket.RawData) => {
@@ -217,9 +236,15 @@ export class WsFeed implements Feed {
         const kind = this.pendingSub.get(msg.id);
         this.pendingSub.delete(msg.id);
         if (msg.error) {
-          this.o.logger.error({ feed: this.label, err: msg.error.message }, 'ws subscribe failed');
+          if (WS_RATE_LIMIT.test(msg.error.message ?? '')) {
+            this.backoff = Math.max(this.backoff, this.o.rateLimitBackoffMs ?? 15_000);
+          }
+          this.o.logger.error({ feed: this.label, err: msg.error.message, retryInMs: this.backoff }, 'ws subscribe failed');
           ws.terminate();
-        } else if (kind && typeof msg.result === 'string') this.subs.set(msg.result, kind);
+        } else if (kind && typeof msg.result === 'string') {
+          this.subs.set(msg.result, kind);
+          if (this.pendingSub.size === 0) this.backoff = this.o.minBackoffMs ?? 250;
+        }
         return;
       }
       if (msg.method !== 'eth_subscription' || !msg.params) return;
@@ -235,7 +260,7 @@ export class WsFeed implements Feed {
       this.o.handlers.onDisconnected(this.label, reason);
       if (this.stopped) return;
       const wait = this.backoff;
-      this.backoff = Math.min(this.backoff * 2, this.o.maxBackoffMs ?? 10_000);
+      this.backoff = Math.min(this.backoff * 2, this.o.maxBackoffMs ?? 60_000);
       this.reconnectTimer = setTimeout(() => this.open(), wait);
       this.reconnectTimer.unref?.();
     };

@@ -71,4 +71,41 @@ describe('WsFeed', () => {
     feed.stop();
     wss.close();
   });
+
+  it('backs off on rate-limited eth_subscribe instead of storming at minBackoffMs and respects subscribeHeads: false', async () => {
+    const wss = new WebSocketServer({ port: 0 });
+    const receivedMethods: string[] = [];
+    let attempts = 0;
+    await new Promise<void>((resolve) => wss.on('listening', () => resolve()));
+    const port = (wss.address() as { port: number }).port;
+    wss.on('connection', (s) => {
+      attempts++;
+      s.on('message', (raw) => {
+        const m = JSON.parse(raw.toString()) as { id: number; params: string[] };
+        receivedMethods.push(m.params[0]!);
+        s.send(JSON.stringify({ jsonrpc: '2.0', id: m.id, error: { code: -32005, message: 'You reached Public endpoint rate limit' } }));
+      });
+    });
+
+    const feed = new WsFeed({
+      url: `ws://127.0.0.1:${port}`,
+      label: 'rate-limited',
+      logger: nullLogger,
+      staleMs: 60_000,
+      subscribeHeads: false,
+      minBackoffMs: 20,
+      rateLimitBackoffMs: 300,
+      maxBackoffMs: 1_000,
+      handlers: { onHead: () => undefined, onLog: () => undefined, onConnected: () => undefined, onDisconnected: () => undefined },
+    });
+    feed.setFilters([{ address: `0x${'2'.repeat(40)}` }]);
+    feed.start();
+    // Wait 180 ms: if backoff had reset to 20ms on open, it would have reconnected ~8 times;
+    // with rateLimitBackoffMs=300 it must stay at 1 attempt during that window.
+    await new Promise((r) => setTimeout(r, 180));
+    expect(attempts).toBe(1);
+    expect(receivedMethods).toEqual(['logs']); // did NOT subscribe to newHeads
+    feed.stop();
+    wss.close();
+  });
 });

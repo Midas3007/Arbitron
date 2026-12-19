@@ -335,6 +335,7 @@ async function startChain(key: ChainKey, env: EngineEnv, log: Logger, alerter: A
         label: 'race-swaps',
         logger: clog,
         staleMs: 60_000,
+        subscribeHeads: false,
         handlers: { onHead: () => undefined, onLog: (l) => r.onSwapLog(l), onConnected: () => undefined, onDisconnected: () => undefined },
       });
       swaps.setFilters([RaceMeter.swapFilter()]);
@@ -466,6 +467,7 @@ async function startChain(key: ChainKey, env: EngineEnv, log: Logger, alerter: A
         label: 'oracle-updates',
         logger: clog,
         staleMs: 60_000,
+        subscribeHeads: false,
         handlers: {
           onHead: () => undefined,
           onLog: () => {
