@@ -74,6 +74,10 @@ export interface BroadcasterConfig {
    *    attaches price checks for every V3-like leg on the route; guarded by minProfit + budget).
    */
   feedFastSend?: { maxRevertUsdPerDay: number; blockTriggered?: boolean; allowUnchecked?: boolean };
+  /** Reject simulated routes exceeding this gas and briefly quarantine them (blocks malformed V3 tick walks). */
+  maxRouteGas?: bigint;
+  /** Cooldown (ms) before re-simulating a route that blew past maxRouteGas (default 300_000 ms). */
+  badRouteCooldownMs?: number;
 }
 
 export interface BroadcasterDeps {
@@ -219,9 +223,11 @@ export function sendErrorMessages(e: unknown): string[] {
 }
 
 export class TxBroadcaster {
-  readonly stats = { behindFeed: 0, fastSent: 0, fastWon: 0, fastReverted: 0, fastRevertUsdToday: 0, submitted: 0, skipped: 0, dryRun: 0, dryRunNetUsd: 0, included: 0, reverted: 0, realizedNetUsd: 0 };
+  readonly stats = { behindFeed: 0, fastSent: 0, fastWon: 0, fastReverted: 0, fastRevertUsdToday: 0, submitted: 0, skipped: 0, dryRun: 0, dryRunNetUsd: 0, included: 0, reverted: 0, realizedNetUsd: 0, gasRejected: 0 };
   private readonly clock: () => number;
   private readonly inFlightPools = new Set<string>();
+  /** Exact pool-path key -> expiry timestamp (ms) for routes that exceeded maxRouteGas. */
+  private readonly badRoutes = new Map<string, number>();
   private readonly gasTracker: GasTracker;
   private fastDay = '';
   private fastOffLogged = false;
@@ -310,6 +316,12 @@ export class TxBroadcaster {
     const draft: Plan = { ...req.plan, deadline: BigInt(nowSec + cfg.deadlineSec) };
     const draftData = encodeExecute(req.strategyId, draft);
     const routePools = draft.hops.map((h) => h.pool.toLowerCase()).filter((p) => p !== ZERO);
+    const routePathKey = draft.hops.map((h) => `${h.venue}:${h.pool.toLowerCase()}`).join('>');
+    const quarantinedUntil = this.badRoutes.get(routePathKey);
+    if (quarantinedUntil !== undefined) {
+      if (t0 < quarantinedUntil) return this.skip(req, 'route quarantined: exceeded gas ceiling');
+      this.badRoutes.delete(routePathKey);
+    }
     const pend = this.d.pendingFor?.(routePools);
     if (pend === 'conflict') return this.skip(req, 'two different feed transactions pending on this route');
     if (pend) this.stats.behindFeed++;
@@ -338,9 +350,21 @@ export class TxBroadcaster {
           prices.usd(token.address),
           prices.usd(chain.wrappedNative),
           cachedBalance !== undefined ? Promise.resolve(cachedBalance) : client.getBalance({ address: this.d.wallet }),
-          req.plan.checks.length > 0 ? Promise.resolve(req.plan.checks) : this.autoPriceChecks(req.plan, this.checkBandBps(req), pend?.sqrtByPool),
+          req.plan.checks.length > 0
+            ? Promise.resolve(req.plan.checks)
+            : this.autoPriceChecks(req.plan, this.checkBandBps(req), pend?.sqrtByPool, true),
         ]);
     if (!sim.ok) return this.skip(req, `simulation reverted: ${sim.error}`);
+    if (cfg.maxRouteGas !== undefined && cfg.maxRouteGas > 0n && sim.gasUsed > cfg.maxRouteGas) {
+      const cd = cfg.badRouteCooldownMs ?? 300_000;
+      if (cd > 0) {
+        if (this.badRoutes.size > 512) this.badRoutes.clear();
+        this.badRoutes.set(routePathKey, t0 + cd);
+      }
+      this.stats.gasRejected++;
+      this.d.logger.warn({ id: req.id, route: req.route, gasUsed: sim.gasUsed, maxRouteGas: cfg.maxRouteGas, cooldownMs: cd }, 'route exceeded gas ceiling; quarantined');
+      return this.skip(req, `simulated gas ${sim.gasUsed} > MAX_ROUTE_GAS ${cfg.maxRouteGas}`);
+    }
     if (req.expectedProfit !== undefined && req.expectedProfit > 0n) {
       // Engine model vs the real execution. Non-zero drift means the watcher's state was behind
       // the chain (or the math is off): worth seeing, not a reason to skip on its own.
@@ -491,6 +515,8 @@ export class TxBroadcaster {
     const fcfg = this.d.cfg.feedFastSend;
     if (!fcfg || !c || this.d.cfg.dryRun) return undefined;
     if (!req.expectedProfit || req.expectedProfit <= 0n || !req.expectedGas) return undefined;
+    // Never fire an unsimulated trade off stale watcher state: fall back to live simulation.
+    if (req.dataAgeMs !== undefined && req.dataAgeMs > this.d.chain.maxHeadAgeMs) return undefined;
     if (!this.fastBudgetLeft()) {
       if (!this.fastOffLogged) {
         this.fastOffLogged = true;
@@ -535,38 +561,56 @@ export class TxBroadcaster {
   }
 
   /**
-   * Builds pre-swap price checks for the V3-style pools on the route from memory first, batching
-   * any uncached pools into a single Multicall3 eth_call (falling back to single reads only if
-   * multicall is unavailable). If any pool has moved more than the tolerance by the time the tx
-   * executes, it reverts with GapGone for ~40k gas instead of ~480k.
+   * Builds pre-swap price checks for V3-style pools on the route.
+   *
+   * On the simulated path (`preferLive = true`), reads live `slot0()` from `this.d.client` (the
+   * same head-fresh node running simulation) in a single batched Multicall3 call IN PARALLEL with
+   * simulation — zero added latency, and never attaches stale in-memory watcher prices (which can
+   * lag 6–30 blocks when a public WS drops swap logs and cause self-inflicted GapGone reverts).
+   * Pending feed-tx predictions (`sqrtAfterFeed`) are still honored because simulation also runs
+   * right after `pend.tx`.
    */
-  private async autoPriceChecks(plan: Plan, bps: number, sqrtAfterFeed?: Map<string, bigint>): Promise<readonly PriceCheck[]> {
+  private async autoPriceChecks(
+    plan: Plan,
+    bps: number,
+    sqrtAfterFeed?: Map<string, bigint>,
+    preferLive = false,
+  ): Promise<readonly PriceCheck[]> {
     if (bps <= 0) return [];
     const pools = [...new Set(plan.hops.filter((h) => V3_LIKE.has(h.venue)).map((h) => h.pool))].slice(0, MAX_PRICE_CHECKS);
     const out: PriceCheck[] = [];
-    const uncached: Address[] = [];
+    const toRead: Address[] = [];
     for (const pool of pools) {
-      const cachedSqrt = sqrtAfterFeed?.get(pool.toLowerCase()) ?? this.d.cached?.sqrt(pool);
-      if (cachedSqrt !== undefined) {
-        const { min, max } = sqrtBand(cachedSqrt, bps);
+      const feedSqrt = sqrtAfterFeed?.get(pool.toLowerCase());
+      if (feedSqrt !== undefined) {
+        const { min, max } = sqrtBand(feedSqrt, bps);
         out.push({ pool, minSqrtPriceX96: min, maxSqrtPriceX96: max });
-      } else {
-        uncached.push(pool);
+        continue;
       }
+      if (!preferLive) {
+        const cachedSqrt = this.d.cached?.sqrt(pool);
+        if (cachedSqrt !== undefined) {
+          const { min, max } = sqrtBand(cachedSqrt, bps);
+          out.push({ pool, minSqrtPriceX96: min, maxSqrtPriceX96: max });
+          continue;
+        }
+      }
+      toRead.push(pool);
     }
-    if (uncached.length === 0) return out;
+    if (toRead.length === 0) return out;
 
-    const readClient = this.d.scanClient ?? this.d.client;
-    if (uncached.length > 1 && typeof readClient.multicall === 'function') {
+    // On simulated trades, read from `this.d.client` (head-fresh Alchemy/primary), not a lagging public scanClient.
+    const readClient = preferLive ? this.d.client : (this.d.scanClient ?? this.d.client);
+    if (toRead.length > 1 && typeof readClient.multicall === 'function') {
       try {
         const res = (await readClient.multicall({
-          contracts: uncached.map((pool) => ({ address: pool, abi: SLOT0_ABI, functionName: 'slot0' })),
+          contracts: toRead.map((pool) => ({ address: pool, abi: SLOT0_ABI, functionName: 'slot0' })),
           allowFailure: true,
         } as never)) as { status: string; result?: bigint }[];
         res.forEach((r, i) => {
           if (r.status === 'success' && typeof r.result === 'bigint' && r.result > 0n) {
             const { min, max } = sqrtBand(r.result, bps);
-            out.push({ pool: uncached[i]!, minSqrtPriceX96: min, maxSqrtPriceX96: max });
+            out.push({ pool: toRead[i]!, minSqrtPriceX96: min, maxSqrtPriceX96: max });
           }
         });
         return out;
@@ -576,13 +620,13 @@ export class TxBroadcaster {
     }
 
     await Promise.all(
-      uncached.map(async (pool) => {
+      toRead.map(async (pool) => {
         try {
           const sqrtP = await readClient.readContract({ address: pool, abi: SLOT0_ABI, functionName: 'slot0' });
           const { min, max } = sqrtBand(sqrtP, bps);
           out.push({ pool, minSqrtPriceX96: min, maxSqrtPriceX96: max });
         } catch {
-          /* no check for this pool; the trade is then treated as unchecked if none succeed */
+          /* omit check rather than attaching a stale cached price that would self-revert */
         }
       }),
     );

@@ -117,6 +117,35 @@ describe('CircuitBreaker', () => {
     b.reset();
     expect(b.haltReason()).toBeNull();
   });
+
+  it('pauses after consecutive lost races/faults, resets on a win, and clears after cooldown', () => {
+    let now = Date.UTC(2026, 0, 1, 12, 0);
+    const b = new CircuitBreaker({ ...cfg, maxConsecutiveLosses: 3, lossStreakCooldownMin: 5 }, () => now);
+    b.record(lost);
+    b.record(lost);
+    b.record(won); // resets streak
+    expect(b.haltReason()).toBeNull();
+    b.record(lost);
+    b.record(fault);
+    expect(b.haltReason()).toBeNull();
+    b.record(lost); // 3 straight
+    expect(b.haltReason()).toMatch(/consecutive losses: 3 straight/);
+    now += 4 * 60_000;
+    expect(b.haltReason()).toMatch(/consecutive losses/);
+    now += 61_000;
+    expect(b.haltReason()).toBeNull();
+    // Fresh streak after auto-clear takes another 3 losses
+    b.record(lost);
+    expect(b.haltReason()).toBeNull();
+  });
+
+  it('halts immediately on a single trade loss above maxSingleTradeLossUsd', () => {
+    const b = new CircuitBreaker({ ...cfg, maxSingleTradeLossUsd: 0.5 });
+    b.record({ kind: 'lost-race', gasCostUsd: 0.4, profitUsd: 0 });
+    expect(b.haltReason()).toBeNull();
+    b.record({ kind: 'lost-race', gasCostUsd: 0.6, profitUsd: 0 });
+    expect(b.haltReason()).toMatch(/single trade loss \$0\.60/);
+  });
 });
 
 describe('classifyRevertData', () => {

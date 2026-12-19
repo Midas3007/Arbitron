@@ -14,12 +14,18 @@ import { existsSync } from 'node:fs';
 import { readdir, readFile, rename, writeFile } from 'node:fs/promises';
 import { createServer, type IncomingMessage, type ServerResponse } from 'node:http';
 import { join, resolve } from 'node:path';
-import { formatUnits, type Address, type Hex } from 'viem';
+import { formatUnits, getAddress, isAddress, type Address, type Hex } from 'viem';
 import WebSocket from 'ws';
 import { CHAINS } from './config/chains.js';
 import { TOKENS } from './config/registry/tokens.js';
 import { FLASH_LOAN_WATERFALL, getProtocols } from './config/registry/venues.js';
 import type { ChainKey, TokenInfo } from './config/types.js';
+import {
+  fetchMyOnchainHistory,
+  fetchRivalOnchainActivity,
+  resolveDeploymentDefaults,
+  type SupportedOnchainChain,
+} from './core/onchainHistory.js';
 import { decodeExecute, FLASH_SOURCE, STRATEGY, VENUE } from './core/planCodec.js';
 import { classifyLandedRevert } from './core/revertCause.js';
 import { makePublicClient, SEQUENCER_TX_URLS } from './core/rpc.js';
@@ -173,6 +179,10 @@ function buildOverview() {
     name: 'Arbitron',
     chains,
     tokenLists,
+    deployments: {
+      arbitrum: resolveDeploymentDefaults('arbitrum'),
+      base: resolveDeploymentDefaults('base'),
+    },
     flags: {
       DRY_RUN: process.env.DRY_RUN ?? 'true',
       LIVE: process.env.LIVE ?? 'true',
@@ -508,6 +518,61 @@ async function handleRequest(req: IncomingMessage, res: ServerResponse): Promise
       return sendJson(res, 200, info);
     } catch (e) {
       return sendJson(res, 400, { error: (e as Error).message });
+    }
+  }
+
+  if (url.pathname === '/api/onchain/me' && req.method === 'GET') {
+    const chainParam = url.searchParams.get('chain') ?? 'arbitrum';
+    if (chainParam !== 'arbitrum' && chainParam !== 'base') {
+      return sendJson(res, 400, { error: 'Chain must be arbitrum or base' });
+    }
+    const hoursRaw = Number(url.searchParams.get('hours') ?? '24');
+    const lookbackHours = Number.isFinite(hoursRaw) ? Math.max(1, Math.min(168, hoursRaw)) : 24;
+    const walletParam = url.searchParams.get('wallet')?.trim();
+    const ownerParam = url.searchParams.get('owner')?.trim();
+    const executorParam = url.searchParams.get('executor')?.trim();
+    if (walletParam && !isAddress(walletParam)) return sendJson(res, 400, { error: 'Invalid wallet address' });
+    if (ownerParam && !isAddress(ownerParam)) return sendJson(res, 400, { error: 'Invalid owner address' });
+    if (executorParam && !isAddress(executorParam)) return sendJson(res, 400, { error: 'Invalid executor address' });
+    const forceRefresh = url.searchParams.get('refresh') === '1';
+    try {
+      const data = await fetchMyOnchainHistory({
+        chain: chainParam as SupportedOnchainChain,
+        lookbackHours,
+        executionWallet: walletParam ? getAddress(walletParam) : undefined,
+        ownerWallet: ownerParam ? getAddress(ownerParam) : undefined,
+        currentExecutor: executorParam ? getAddress(executorParam) : undefined,
+        forceRefresh,
+      });
+      return sendJson(res, 200, data);
+    } catch (e) {
+      return sendJson(res, 502, { error: `On-chain fetch failed: ${(e as Error).message}` });
+    }
+  }
+
+  if (url.pathname === '/api/onchain/rivals' && req.method === 'GET') {
+    const chainParam = url.searchParams.get('chain') ?? 'arbitrum';
+    if (chainParam !== 'arbitrum' && chainParam !== 'base') {
+      return sendJson(res, 400, { error: 'Chain must be arbitrum or base' });
+    }
+    const minRaw = Number(url.searchParams.get('minutes') ?? '5');
+    const lookbackMinutes = Number.isFinite(minRaw) ? Math.max(1, Math.min(30, minRaw)) : 5;
+    const walletParam = url.searchParams.get('wallet')?.trim();
+    const executorParam = url.searchParams.get('executor')?.trim();
+    if (walletParam && !isAddress(walletParam)) return sendJson(res, 400, { error: 'Invalid wallet address' });
+    if (executorParam && !isAddress(executorParam)) return sendJson(res, 400, { error: 'Invalid executor address' });
+    const forceRefresh = url.searchParams.get('refresh') === '1';
+    try {
+      const data = await fetchRivalOnchainActivity({
+        chain: chainParam as SupportedOnchainChain,
+        lookbackMinutes,
+        ourWallets: walletParam ? [getAddress(walletParam)] : undefined,
+        ourExecutors: executorParam ? [getAddress(executorParam)] : undefined,
+        forceRefresh,
+      });
+      return sendJson(res, 200, data);
+    } catch (e) {
+      return sendJson(res, 502, { error: `Rival scan failed: ${(e as Error).message}` });
     }
   }
 

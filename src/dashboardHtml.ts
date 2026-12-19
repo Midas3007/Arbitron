@@ -584,6 +584,7 @@ export const DASHBOARD_HTML = `<!doctype html>
       </a>
       <nav class="nav" aria-label="Dashboard sections">
         <button class="active" data-nav="overview">Overview</button>
+        <button data-nav="onchain">On-Chain &amp; Rivals</button>
         <button data-nav="ledger">Trade Ledger</button>
         <button data-nav="probe">RPC &amp; Feed Probe</button>
         <button data-nav="inspector">Tx Inspector</button>
@@ -624,6 +625,22 @@ export const DASHBOARD_HTML = `<!doctype html>
             <div class="kpi"><div class="kpi-label">Allowlisted Tokens</div><div class="kpi-value">—</div><div class="kpi-sub">Hub + 2-hop pairs</div></div>
             <div class="kpi"><div class="kpi-label">Circuit Breakers</div><div class="kpi-value">—</div><div class="kpi-sub">Checking state files</div></div>
             <div class="kpi"><div class="kpi-label">Today Net PnL</div><div class="kpi-value">—</div><div class="kpi-sub">Local ledger</div></div>
+          </div>
+
+          <div class="section">
+            <div class="section-head">
+              <h2>Live On-Chain Pulse (Me vs Rivals)</h2>
+              <div class="meta-line" id="overviewOnchainMeta">Pulling live Arbitrum on-chain history &amp; rival activity…</div>
+            </div>
+            <div class="kpi-grid" id="overviewOnchainKpis">
+              <div class="kpi"><div class="kpi-label">Execution Wallet</div><div class="kpi-value">—</div><div class="kpi-sub">Querying public RPC</div></div>
+              <div class="kpi"><div class="kpi-label">Owner Portfolio</div><div class="kpi-value">—</div><div class="kpi-sub">ETH + ERC-20s (Aave oracle)</div></div>
+              <div class="kpi"><div class="kpi-label">Your On-Chain Fills (24h)</div><div class="kpi-value">—</div><div class="kpi-sub">All deployed executors</div></div>
+              <div class="kpi"><div class="kpi-label">Live Rivals (5m Window)</div><div class="kpi-value">—</div><div class="kpi-sub">Scanning multi-pool arbs</div></div>
+            </div>
+            <div style="margin-top:10px;display:flex;justify-content:flex-end">
+              <button class="btn btn-secondary" id="openOnchainViewBtn">Open Full On-Chain &amp; Rivals Board</button>
+            </div>
           </div>
 
           <div class="section">
@@ -930,6 +947,137 @@ export const DASHBOARD_HTML = `<!doctype html>
             </div>
           </div>
         </section>
+
+        <!-- VIEW 6: LIVE ON-CHAIN & RIVALS -->
+        <section class="view" id="view-onchain">
+          <div class="view-head">
+            <div>
+              <h1>Live On-Chain History &amp; Rivals</h1>
+              <p>Real-time on-chain balances, executor trades, and rival atomic arbitrage activity pulled directly from free public RPCs without using Alchemy CU quota.</p>
+            </div>
+            <button class="btn btn-primary" id="syncOnchainBtn">Sync Live On-Chain</button>
+          </div>
+
+          <div class="controls">
+            <div class="seg" id="onchainChainSeg" role="group" aria-label="On-chain network">
+              <button class="active" data-chain="arbitrum">Arbitrum</button>
+              <button data-chain="base">Base</button>
+            </div>
+            <div class="seg" id="onchainHoursSeg" role="group" aria-label="My history window">
+              <button class="active" data-hours="24">My 24h</button>
+              <button data-hours="72">My 3d</button>
+              <button data-hours="168">My 7d</button>
+            </div>
+            <div class="seg" id="onchainMinutesSeg" role="group" aria-label="Rival scan window">
+              <button data-minutes="2">Rivals 2m</button>
+              <button class="active" data-minutes="5">Rivals 5m</button>
+              <button data-minutes="15">Rivals 15m</button>
+            </div>
+            <button class="btn btn-secondary" id="toggleAddrConfigBtn">Addresses</button>
+          </div>
+
+          <div class="panel" id="onchainAddrPanel" style="display:none;margin-bottom:18px">
+            <div class="section-head" style="margin-bottom:12px">
+              <h2>Tracked Arbitron Addresses</h2>
+              <div class="meta-line">Defaults come from docs/DEPLOYMENTS.md (or env vars). Override to inspect another wallet or executor.</div>
+            </div>
+            <div class="controls" style="margin-bottom:0">
+              <input class="wide" id="ocWalletInput" type="text" placeholder="Execution Wallet (0x...)" aria-label="Execution Wallet" />
+              <input class="wide" id="ocOwnerInput" type="text" placeholder="Owner Profit Wallet (0x...)" aria-label="Owner Wallet" />
+              <input class="wide" id="ocExecutorInput" type="text" placeholder="Current Executor (0x...)" aria-label="Current Executor" />
+              <button class="btn btn-primary" id="applyAddrBtn">Apply &amp; Sync</button>
+              <button class="btn btn-secondary" id="resetAddrBtn">Reset Defaults</button>
+            </div>
+          </div>
+
+          <div id="onchainErrorArea"></div>
+
+          <!-- PART A: MY ON-CHAIN SNAPSHOT & HISTORY -->
+          <div class="section">
+            <div class="section-head">
+              <h2>My On-Chain State &amp; History (Arbitron)</h2>
+              <div class="meta-line" id="myOnchainMeta">Waiting for live RPC sync…</div>
+            </div>
+            <div class="kpi-grid" id="myOnchainKpis">
+              <div class="kpi"><div class="kpi-label">Execution Wallet</div><div class="kpi-value">—</div><div class="kpi-sub">Loading on-chain</div></div>
+              <div class="kpi"><div class="kpi-label">Owner Portfolio</div><div class="kpi-value">—</div><div class="kpi-sub">ETH + ERC-20s</div></div>
+              <div class="kpi"><div class="kpi-label">Executed Fills</div><div class="kpi-value">—</div><div class="kpi-sub">Scanning executors</div></div>
+              <div class="kpi"><div class="kpi-label">Executor Contract</div><div class="kpi-value">—</div><div class="kpi-sub">Checking status</div></div>
+            </div>
+          </div>
+
+          <div class="section">
+            <div class="section-head">
+              <h2>My Executed On-Chain Trades</h2>
+              <div class="meta-line" id="myTradesMeta">Scanning Executed events across deployed UnifiedExecutor contracts</div>
+            </div>
+            <div class="table-wrap" id="myTradesWrap">
+              <div class="empty"><strong>Loading on-chain trade history…</strong><p>Querying free public RPC logs across current and previous Arbitron executors.</p></div>
+            </div>
+          </div>
+
+          <div class="split-2 section">
+            <div>
+              <div class="section-head">
+                <h2>Owner Wallet Token Balances</h2>
+                <div class="meta-line" id="ownerTokensMeta">Live ERC-20 balances priced via Aave V3 oracle</div>
+              </div>
+              <div class="table-wrap" id="ownerTokensWrap">
+                <div class="empty"><strong>Loading token balances…</strong></div>
+              </div>
+            </div>
+            <div>
+              <div class="section-head">
+                <h2>Recent Gas Top-Ups &amp; Contracts</h2>
+                <div class="meta-line" id="myTopUpsMeta">On-chain TopUp events &amp; scanned addresses</div>
+              </div>
+              <div class="table-wrap" id="myTopUpsWrap">
+                <div class="empty"><strong>Loading contract activity…</strong></div>
+              </div>
+            </div>
+          </div>
+
+          <!-- PART B: RIVALS LIVE RACE BOARD -->
+          <div class="section" style="margin-top:30px">
+            <div class="section-head">
+              <h2>Rivals Live Race Board (Me vs Rivals)</h2>
+              <div class="meta-line" id="rivalsMeta">Waiting for live swap log scan…</div>
+            </div>
+            <div class="kpi-grid" id="rivalsKpis">
+              <div class="kpi"><div class="kpi-label">Atomic Arb Fills</div><div class="kpi-value">—</div><div class="kpi-sub">Scanning multi-pool swaps</div></div>
+              <div class="kpi"><div class="kpi-label">Share (Me vs Top Rival)</div><div class="kpi-value">—</div><div class="kpi-sub">Active operators</div></div>
+              <div class="kpi"><div class="kpi-label">Total Arb Gross</div><div class="kpi-value">—</div><div class="kpi-sub">Before gas</div></div>
+              <div class="kpi"><div class="kpi-label">Median Gas Price</div><div class="kpi-value">—</div><div class="kpi-sub">Across confirmed arbs</div></div>
+            </div>
+          </div>
+
+          <div class="section">
+            <div class="section-head">
+              <h2>Operator Leaderboard</h2>
+              <div class="meta-line">Grouped by sending EOA (survives rival contract redeploys). Click an operator to filter fills below.</div>
+            </div>
+            <div class="table-wrap" id="rivalsLeaderboardWrap">
+              <div class="empty"><strong>Scanning recent blocks for atomic arbitrages…</strong><p>Decoding V2/V3/PCS/Aerodrome/Slipstream multi-pool swaps via public RPC.</p></div>
+            </div>
+          </div>
+
+          <div class="section">
+            <div class="section-head">
+              <h2>Recent On-Chain Arb Fills (Me &amp; Rivals)</h2>
+              <div class="controls" style="margin-bottom:0">
+                <div class="seg" id="rivalsActorSeg" role="group" aria-label="Filter actor">
+                  <button class="active" data-actor="all">All</button>
+                  <button data-actor="me">Me Only</button>
+                  <button data-actor="rivals">Rivals Only</button>
+                </div>
+                <button class="btn btn-secondary" id="clearOpFilterBtn" style="display:none;min-height:32px;padding:4px 10px">Clear Operator Filter</button>
+              </div>
+            </div>
+            <div class="table-wrap" id="rivalsFillsWrap">
+              <div class="empty"><strong>Loading live arb fills…</strong></div>
+            </div>
+          </div>
+        </section>
       </main>
     </div>
   </div>
@@ -958,10 +1106,21 @@ export const DASHBOARD_HTML = `<!doctype html>
       builderChain: 'arbitrum',
       registryChain: 'arbitrum',
       tokenQuery: '',
+      onchainChain: 'arbitrum',
+      onchainHours: 24,
+      onchainMinutes: 5,
+      onchainActorFilter: 'all',
+      onchainOperatorFilter: '',
+      onchainMyData: null,
+      onchainRivalsData: null,
+      onchainLoading: false,
+      onchainLoadedOnce: false,
+      onchainCustomAddrs: { wallet: '', owner: '', executor: '' },
     };
 
     const VIEW_TITLES = {
       overview: 'Overview',
+      onchain: 'On-Chain & Rivals',
       ledger: 'Trade Ledger',
       probe: 'RPC & Feed Probe',
       inspector: 'Tx Inspector',
@@ -984,6 +1143,9 @@ export const DASHBOARD_HTML = `<!doctype html>
       document.querySelectorAll('.nav button').forEach((b) => b.classList.toggle('active', b.dataset.nav === v));
       document.getElementById('crumbCurrent').textContent = VIEW_TITLES[v];
       document.getElementById('sidebar').classList.remove('open');
+      if (v === 'onchain' && !state.onchainLoadedOnce && !state.onchainLoading) {
+        loadOnchainAll(false);
+      }
     }
 
     document.querySelectorAll('[data-nav]').forEach((el) => {
@@ -1534,12 +1696,409 @@ export const DASHBOARD_HTML = `<!doctype html>
     wireSeg('builderChainSeg', 'chain', (v) => { state.builderChain = v; renderBuilder(); });
     wireSeg('registryChainSeg', 'chain', (v) => { state.registryChain = v; renderTokens(); });
 
-    document.getElementById('refreshBtn').addEventListener('click', async () => {
-      await loadAll();
-      notify('State refreshed');
+    // ---- LIVE ON-CHAIN & RIVALS ----
+    function shortAddr(a) {
+      return a && a.length > 12 ? a.slice(0, 6) + '…' + a.slice(-4) : (a || '—');
+    }
+    function fmtTime(iso) {
+      if (!iso) return '—';
+      return iso.slice(5, 10) + ' ' + iso.slice(11, 19);
+    }
+    function fmtGwei(g) {
+      const n = Number(g) || 0;
+      return n < 0.1 ? n.toFixed(4) : n.toFixed(3);
+    }
+
+    function populateAddrInputsFromDefaults() {
+      const dep = state.overview?.deployments?.[state.onchainChain];
+      if (!dep) return;
+      if (!state.onchainCustomAddrs.wallet) document.getElementById('ocWalletInput').value = dep.executionWallet;
+      if (!state.onchainCustomAddrs.owner) document.getElementById('ocOwnerInput').value = dep.ownerWallet;
+      if (!state.onchainCustomAddrs.executor) document.getElementById('ocExecutorInput').value = dep.currentExecutor;
+    }
+
+    function openTxInInspector(chain, txHash) {
+      state.inspectChain = chain === 'base' ? 'base' : 'arbitrum';
+      syncSeg('inspectChainSeg', 'chain', state.inspectChain);
+      document.getElementById('inspectHashInput').value = txHash;
+      setView('inspector');
+      inspectTx();
+    }
+
+    async function loadOnchainAll(forceRefresh) {
+      state.onchainLoading = true;
+      const btn = document.getElementById('syncOnchainBtn');
+      if (btn) { btn.disabled = true; btn.textContent = 'Syncing On-Chain…'; }
+      document.getElementById('onchainErrorArea').innerHTML = '';
+
+      const qsMe = new URLSearchParams({
+        chain: state.onchainChain,
+        hours: String(state.onchainHours),
+      });
+      const qsRivals = new URLSearchParams({
+        chain: state.onchainChain,
+        minutes: String(state.onchainMinutes),
+      });
+      if (state.onchainCustomAddrs.wallet) {
+        qsMe.set('wallet', state.onchainCustomAddrs.wallet);
+        qsRivals.set('wallet', state.onchainCustomAddrs.wallet);
+      }
+      if (state.onchainCustomAddrs.owner) qsMe.set('owner', state.onchainCustomAddrs.owner);
+      if (state.onchainCustomAddrs.executor) {
+        qsMe.set('executor', state.onchainCustomAddrs.executor);
+        qsRivals.set('executor', state.onchainCustomAddrs.executor);
+      }
+      if (forceRefresh) {
+        qsMe.set('refresh', '1');
+        qsRivals.set('refresh', '1');
+      }
+
+      const errs = [];
+      const [meRes, rivRes] = await Promise.allSettled([
+        fetch('/api/onchain/me?' + qsMe.toString()).then(async (r) => {
+          const j = await r.json();
+          if (!r.ok) throw new Error(j.error || 'Failed to fetch Arbitron on-chain history');
+          return j;
+        }),
+        fetch('/api/onchain/rivals?' + qsRivals.toString()).then(async (r) => {
+          const j = await r.json();
+          if (!r.ok) throw new Error(j.error || 'Failed to scan rival activity');
+          return j;
+        }),
+      ]);
+
+      if (meRes.status === 'fulfilled') {
+        state.onchainMyData = meRes.value;
+      } else {
+        errs.push('My history: ' + (meRes.reason?.message || 'RPC error'));
+      }
+      if (rivRes.status === 'fulfilled') {
+        state.onchainRivalsData = rivRes.value;
+      } else {
+        errs.push('Rivals scan: ' + (rivRes.reason?.message || 'RPC error'));
+      }
+
+      if (errs.length) {
+        document.getElementById('onchainErrorArea').innerHTML =
+          '<div class="panel state-err" style="margin-bottom:16px">' + esc(errs.join(' · ')) + '</div>';
+      }
+
+      state.onchainLoadedOnce = true;
+      state.onchainLoading = false;
+      if (btn) { btn.disabled = false; btn.textContent = 'Sync Live On-Chain'; }
+
+      renderOverviewOnchainPulse();
+      renderMyOnchain();
+      renderRivalsOnchain();
+      if (forceRefresh && !errs.length) notify('Synced live on-chain data for ' + state.onchainChain);
+    }
+
+    function renderOverviewOnchainPulse() {
+      const me = state.onchainMyData;
+      const riv = state.onchainRivalsData;
+      const metaEl = document.getElementById('overviewOnchainMeta');
+      const kpisEl = document.getElementById('overviewOnchainKpis');
+      if (!metaEl || !kpisEl) return;
+
+      if (!me && !riv) {
+        metaEl.textContent = 'On-chain RPC scan unavailable — open On-Chain & Rivals to retry';
+        return;
+      }
+
+      const chainLabel = (me?.chainName || riv?.chainName || state.onchainChain);
+      const blk = me?.latestBlock || riv?.latestBlock || '—';
+      const ethP = me?.ethPriceUsd || riv?.ethPriceUsd || 0;
+      metaEl.textContent = chainLabel + ' · Block #' + Number(blk).toLocaleString('en-US') + ' · ETH ' + fmtUsd(ethP) + ' · Free public RPC';
+
+      const wEth = me ? me.executionWallet.ethBalance + ' ETH' : '—';
+      const wSub = me ? fmtUsd(me.executionWallet.ethBalanceUsd) + ' · ' + me.executionWallet.txCount + ' lifetime txs' : '—';
+      const oUsd = me ? fmtUsd(me.ownerWallet.totalPortfolioUsd) : '—';
+      const oSub = me ? me.ownerWallet.ethBalance + ' ETH · ' + me.ownerWallet.tokenBalances.length + ' ERC-20s' : '—';
+      const myFillsVal = me ? me.summary.executedCount + ' (' + fmtUsd(me.summary.totalNetUsd) + ')' : '—';
+      const myFillsSub = me ? 'Gross ' + fmtUsd(me.summary.totalGrossUsd) + ' · Gas ' + fmtUsd(me.summary.totalGasUsd) : '—';
+      const rivVal = riv ? riv.summary.totalArbFills + ' arbs · ' + riv.summary.uniqueOperators + ' ops' : '—';
+      const rivSub = riv
+        ? 'You ' + riv.summary.ourSharePct.toFixed(1) + '% · Top rival ' + riv.summary.topRivalSharePct.toFixed(1) + '% · ' + fmtUsd(riv.summary.totalGrossUsd) + ' gross'
+        : '—';
+
+      kpisEl.innerHTML =
+        '<div class="kpi"><div class="kpi-label">Execution Wallet</div><div class="kpi-value">' + esc(wEth) + '</div><div class="kpi-sub">' + esc(wSub) + '</div></div>' +
+        '<div class="kpi"><div class="kpi-label">Owner Portfolio</div><div class="kpi-value">' + esc(oUsd) + '</div><div class="kpi-sub">' + esc(oSub) + '</div></div>' +
+        '<div class="kpi"><div class="kpi-label">Your On-Chain Fills (' + esc(state.onchainHours) + 'h)</div><div class="kpi-value ' + (me && me.summary.totalNetUsd > 0 ? 'state-ok' : '') + '">' + esc(myFillsVal) + '</div><div class="kpi-sub">' + esc(myFillsSub) + '</div></div>' +
+        '<div class="kpi"><div class="kpi-label">Live Rivals (' + esc(state.onchainMinutes) + 'm)</div><div class="kpi-value">' + esc(rivVal) + '</div><div class="kpi-sub">' + esc(rivSub) + '</div></div>';
+    }
+
+    function renderMyOnchain() {
+      const d = state.onchainMyData;
+      if (!d) return;
+
+      document.getElementById('myOnchainMeta').textContent =
+        d.chainName + ' · Head #' + Number(d.latestBlock).toLocaleString('en-US') +
+        ' · ETH ' + fmtUsd(d.ethPriceUsd) +
+        ' · Scanned ' + d.addresses.scannedExecutors.length + ' executors over ' + d.lookbackHours + 'h' +
+        ' · via ' + d.rpcUsed.replace(/^https?:\\/\\//, '');
+
+      const execStateText = d.executorStatus.paused === true
+        ? '<span class="state-err">Paused</span>'
+        : d.executorStatus.paused === false
+          ? '<span class="state-ok">Active</span>'
+          : 'Unknown';
+      const opStateText = d.executorStatus.isOperator === true
+        ? 'Operator verified'
+        : d.executorStatus.isOperator === false
+          ? 'Wallet not operator'
+          : 'Operator unknown';
+
+      document.getElementById('myOnchainKpis').innerHTML =
+        '<div class="kpi"><div class="kpi-label">Execution Wallet</div><div class="kpi-value">' + esc(d.executionWallet.ethBalance) + ' ETH</div><div class="kpi-sub">' + esc(fmtUsd(d.executionWallet.ethBalanceUsd)) + ' · ' + esc(d.executionWallet.txCount.toLocaleString('en-US')) + ' txs · <a class="link" href="' + esc(d.executionWallet.explorerUrl) + '" target="_blank" rel="noopener noreferrer">' + esc(shortAddr(d.executionWallet.address)) + '</a></div></div>' +
+        '<div class="kpi"><div class="kpi-label">Owner Profit Wallet</div><div class="kpi-value">' + esc(fmtUsd(d.ownerWallet.totalPortfolioUsd)) + '</div><div class="kpi-sub">' + esc(d.ownerWallet.ethBalance) + ' ETH + ' + esc(fmtUsd(d.ownerWallet.tokensUsd)) + ' tokens · <a class="link" href="' + esc(d.ownerWallet.explorerUrl) + '" target="_blank" rel="noopener noreferrer">' + esc(shortAddr(d.ownerWallet.address)) + '</a></div></div>' +
+        '<div class="kpi"><div class="kpi-label">On-Chain Fills (' + esc(d.lookbackHours) + 'h)</div><div class="kpi-value ' + (d.summary.totalNetUsd > 0 ? 'state-ok' : d.summary.totalNetUsd < 0 ? 'state-err' : '') + '">' + esc(d.summary.executedCount) + ' · ' + esc(fmtUsd(d.summary.totalNetUsd)) + '</div><div class="kpi-sub">Gross ' + esc(fmtUsd(d.summary.totalGrossUsd)) + ' · Gas ' + esc(fmtUsd(d.summary.totalGasUsd)) + '</div></div>' +
+        '<div class="kpi"><div class="kpi-label">Executor Contract</div><div class="kpi-value">' + execStateText + '</div><div class="kpi-sub">' + esc(opStateText) + ' · ' + esc(d.executorStatus.ethBalance) + ' ETH</div></div>';
+
+      document.getElementById('myTradesMeta').textContent =
+        d.trades.length + ' enriched Executed events (blocks #' + Number(d.fromBlock).toLocaleString('en-US') + ' – #' + Number(d.latestBlock).toLocaleString('en-US') + ')';
+
+      const tradesWrap = document.getElementById('myTradesWrap');
+      if (!d.trades.length) {
+        tradesWrap.innerHTML =
+          '<div class="empty"><strong>No Executed events in the last ' + esc(d.lookbackHours) + 'h on ' + esc(d.chainName) + '</strong>' +
+          '<p>Scanned ' + esc(d.addresses.scannedExecutors.length) + ' Arbitron UnifiedExecutor contracts across ' + esc((Number(d.latestBlock) - Number(d.fromBlock)).toLocaleString('en-US')) + ' blocks. Try expanding the window to 3d or 7d, or switching chains.</p></div>';
+      } else {
+        tradesWrap.innerHTML =
+          '<table><thead><tr>' +
+            '<th>Time (UTC)</th><th>Block</th><th>Strategy / Flash</th><th>Route</th><th>Profit</th><th class="num">Gross USD</th><th class="num">Gas USD</th><th class="num">Net USD</th><th>Tx</th>' +
+          '</tr></thead><tbody>' +
+          d.trades.map((t) =>
+            '<tr>' +
+              '<td class="mono">' + esc(fmtTime(t.timestamp)) + '</td>' +
+              '<td class="mono">#' + esc(Number(t.blockNumber).toLocaleString('en-US')) + '</td>' +
+              '<td class="mono" style="font-size:12px">' + esc(t.strategy) + ' · ' + esc(t.flashSource) + '</td>' +
+              '<td class="mono" style="font-size:12px">' + esc(t.route) + '</td>' +
+              '<td class="mono">' + esc(t.profitAmount) + ' ' + esc(t.profitTokenSymbol) + '</td>' +
+              '<td class="num">' + esc(fmtUsd(t.grossUsd)) + '</td>' +
+              '<td class="num">' + esc(fmtUsd(t.gasUsd)) + '</td>' +
+              '<td class="num ' + (t.netUsd >= 0 ? 'state-ok' : 'state-err') + '">' + esc(fmtUsd(t.netUsd)) + '</td>' +
+              '<td style="white-space:nowrap">' +
+                '<button class="btn btn-secondary" style="min-height:26px;padding:2px 8px;font-family:var(--mono);font-size:11px;margin-right:6px" data-oc-inspect-chain="' + esc(d.chain) + '" data-oc-inspect-tx="' + esc(t.txHash) + '">Inspect</button>' +
+                '<a class="link mono" style="font-size:11px" href="' + esc(t.explorerUrl) + '" target="_blank" rel="noopener noreferrer">' + esc(shortHash(t.txHash)) + '</a>' +
+              '</td>' +
+            '</tr>'
+          ).join('') +
+          '</tbody></table>';
+
+        tradesWrap.querySelectorAll('[data-oc-inspect-tx]').forEach((btn) => {
+          btn.addEventListener('click', () => openTxInInspector(btn.dataset.ocInspectChain, btn.dataset.ocInspectTx));
+        });
+      }
+
+      // Owner token balances
+      const tokWrap = document.getElementById('ownerTokensWrap');
+      document.getElementById('ownerTokensMeta').textContent =
+        d.ownerWallet.tokenBalances.length + ' non-zero allowlisted ERC-20s · Total ' + fmtUsd(d.ownerWallet.tokensUsd);
+      if (!d.ownerWallet.tokenBalances.length) {
+        tokWrap.innerHTML = '<div class="empty"><strong>No non-zero ERC-20 token balances on owner wallet</strong><p>Only native ETH (' + esc(d.ownerWallet.ethBalance) + ' ETH) is currently held on ' + esc(d.chainName) + '.</p></div>';
+      } else {
+        tokWrap.innerHTML =
+          '<table><thead><tr><th>Token</th><th class="num">Balance</th><th class="num">Oracle Price</th><th class="num">Value USD</th></tr></thead><tbody>' +
+          d.ownerWallet.tokenBalances.map((tb) =>
+            '<tr>' +
+              '<td><strong>' + esc(tb.symbol) + '</strong></td>' +
+              '<td class="num">' + esc(tb.balance) + '</td>' +
+              '<td class="num">' + (tb.priceUsd !== null ? esc(fmtUsd(tb.priceUsd)) : '—') + '</td>' +
+              '<td class="num">' + esc(fmtUsd(tb.valueUsd)) + '</td>' +
+            '</tr>'
+          ).join('') +
+          '</tbody></table>';
+      }
+
+      // TopUps & scanned contracts
+      const topWrap = document.getElementById('myTopUpsWrap');
+      document.getElementById('myTopUpsMeta').textContent =
+        d.summary.topUpCount + ' TopUp events (' + d.summary.topUpEth + ' ETH) · ' + d.addresses.scannedExecutors.length + ' executors scanned';
+      const rowsHtml = [];
+      for (const tu of d.topUps) {
+        rowsHtml.push(
+          '<tr>' +
+            '<td>TopUp #' + esc(Number(tu.blockNumber).toLocaleString('en-US')) + '</td>' +
+            '<td class="num">' + esc(tu.amountEth) + ' ETH (' + esc(fmtUsd(tu.amountUsd)) + ')</td>' +
+            '<td><a class="link mono" style="font-size:11px" href="' + esc(tu.explorerUrl) + '" target="_blank" rel="noopener noreferrer">' + esc(shortHash(tu.txHash)) + '</a></td>' +
+          '</tr>'
+        );
+      }
+      for (const ex of d.addresses.scannedExecutors) {
+        const isCur = ex.toLowerCase() === d.addresses.currentExecutor.toLowerCase();
+        const exUrl = (d.chain === 'base' ? 'https://basescan.org/address/' : 'https://arbiscan.io/address/') + ex;
+        rowsHtml.push(
+          '<tr>' +
+            '<td>' + (isCur ? '<span class="state-ok">Current Executor</span>' : '<span style="color:var(--muted)">Previous Executor</span>') + '</td>' +
+            '<td class="mono" style="font-size:12px">' + esc(ex) + '</td>' +
+            '<td><a class="link mono" style="font-size:11px" href="' + esc(exUrl) + '" target="_blank" rel="noopener noreferrer">Explorer</a></td>' +
+          '</tr>'
+        );
+      }
+      topWrap.innerHTML =
+        '<table><thead><tr><th>Record</th><th>Detail</th><th>Link</th></tr></thead><tbody>' + rowsHtml.join('') + '</tbody></table>';
+    }
+
+    function renderRivalsOnchain() {
+      const r = state.onchainRivalsData;
+      if (!r) return;
+
+      document.getElementById('rivalsMeta').textContent =
+        r.chainName + ' · Scanned ' + r.blocksScanned.toLocaleString('en-US') + ' blocks (~' + r.lookbackMinutes + 'm)' +
+        ' · ' + r.scanStats.swapLogsScanned.toLocaleString('en-US') + ' swap logs' +
+        ' · ' + r.scanStats.multiPoolTxs.toLocaleString('en-US') + ' multi-pool txs' +
+        ' · ' + r.scanStats.confirmedArbs + ' atomic arbs' +
+        (r.scanStats.truncated ? ' (capped)' : '');
+
+      const s = r.summary;
+      document.getElementById('rivalsKpis').innerHTML =
+        '<div class="kpi"><div class="kpi-label">Atomic Arb Fills</div><div class="kpi-value">' + esc(s.totalArbFills) + '</div><div class="kpi-sub">You: ' + esc(s.ourFills) + ' · Rivals: ' + esc(s.rivalFills) + '</div></div>' +
+        '<div class="kpi"><div class="kpi-label">Share (Me vs Top Rival)</div><div class="kpi-value">' + esc(s.ourSharePct.toFixed(1)) + '% / ' + esc(s.topRivalSharePct.toFixed(1)) + '%</div><div class="kpi-sub">' + esc(s.uniqueOperators) + ' unique operators active</div></div>' +
+        '<div class="kpi"><div class="kpi-label">Captured Arb Gross</div><div class="kpi-value ' + (s.totalNetUsd > 0 ? 'state-ok' : '') + '">' + esc(fmtUsd(s.totalGrossUsd)) + '</div><div class="kpi-sub">Gas ' + esc(fmtUsd(s.totalGasUsd)) + ' · Est. Net ' + esc(fmtUsd(s.totalNetUsd)) + '</div></div>' +
+        '<div class="kpi"><div class="kpi-label">Median Gas Price</div><div class="kpi-value">' + esc(fmtGwei(s.medianGasGwei)) + ' gwei</div><div class="kpi-sub">Head #' + esc(Number(r.latestBlock).toLocaleString('en-US')) + '</div></div>';
+
+      const lbWrap = document.getElementById('rivalsLeaderboardWrap');
+      if (!r.leaderboard.length) {
+        lbWrap.innerHTML =
+          '<div class="empty"><strong>No confirmed multi-pool atomic arbs in this ' + esc(r.lookbackMinutes) + 'm window</strong>' +
+          '<p>Scanned ' + esc(r.blocksScanned.toLocaleString('en-US')) + ' blocks and ' + esc(r.scanStats.swapLogsScanned.toLocaleString('en-US')) + ' swap logs. Try expanding the Rivals window to 15m or syncing again.</p></div>';
+      } else {
+        lbWrap.innerHTML =
+          '<table><thead><tr>' +
+            '<th class="num">#</th><th>Operator (EOA)</th><th class="num">Contracts</th><th class="num">Fills</th><th class="num">Share</th><th class="num">Gross USD</th><th class="num">Gas USD</th><th class="num">Gas %</th><th class="num">Est. Net</th><th class="num">Med. Gwei</th><th>Action</th>' +
+          '</tr></thead><tbody>' +
+          r.leaderboard.map((op) => {
+            const selected = state.onchainOperatorFilter && state.onchainOperatorFilter.toLowerCase() === op.operator.toLowerCase();
+            const labelHtml = op.ours
+              ? '<span class="state-ok" style="font-weight:700">You (Arbitron)</span> <span class="mono" style="font-size:11px;color:var(--muted)">' + esc(shortAddr(op.operator)) + '</span>'
+              : '<a class="link mono" href="' + esc(op.explorerUrl) + '" target="_blank" rel="noopener noreferrer">' + esc(op.operator) + '</a>';
+            return '<tr' + (selected ? ' style="background:var(--surface-2)"' : '') + '>' +
+              '<td class="num">' + esc(op.rank) + '</td>' +
+              '<td>' + labelHtml + '</td>' +
+              '<td class="num">' + esc(op.contracts.length) + '</td>' +
+              '<td class="num">' + esc(op.fills) + '</td>' +
+              '<td class="num">' + esc(op.sharePct.toFixed(1)) + '%</td>' +
+              '<td class="num">' + esc(fmtUsd(op.grossUsd)) + '</td>' +
+              '<td class="num">' + esc(fmtUsd(op.gasUsd)) + '</td>' +
+              '<td class="num">' + esc(op.costPctOfGross.toFixed(1)) + '%</td>' +
+              '<td class="num ' + (op.netUsd >= 0 ? 'state-ok' : 'state-err') + '">' + esc(fmtUsd(op.netUsd)) + '</td>' +
+              '<td class="num">' + esc(fmtGwei(op.medianGwei)) + '</td>' +
+              '<td><button class="btn btn-secondary" style="min-height:26px;padding:2px 8px;font-size:11px" data-filter-op="' + esc(op.operator) + '">' + (selected ? 'Showing' : 'Filter') + '</button></td>' +
+            '</tr>';
+          }).join('') +
+          '</tbody></table>';
+
+        lbWrap.querySelectorAll('[data-filter-op]').forEach((btn) => {
+          btn.addEventListener('click', () => {
+            const op = btn.dataset.filterOp;
+            state.onchainOperatorFilter = state.onchainOperatorFilter.toLowerCase() === op.toLowerCase() ? '' : op;
+            renderRivalsOnchain();
+          });
+        });
+      }
+
+      const clearBtn = document.getElementById('clearOpFilterBtn');
+      clearBtn.style.display = state.onchainOperatorFilter ? 'inline-flex' : 'none';
+      if (state.onchainOperatorFilter) {
+        clearBtn.textContent = 'Clear ' + shortAddr(state.onchainOperatorFilter);
+      }
+
+      const filteredFills = r.fills.filter((f) => {
+        if (state.onchainActorFilter === 'me' && !f.ours) return false;
+        if (state.onchainActorFilter === 'rivals' && f.ours) return false;
+        if (state.onchainOperatorFilter && f.operator.toLowerCase() !== state.onchainOperatorFilter.toLowerCase()) return false;
+        return true;
+      });
+
+      const fillsWrap = document.getElementById('rivalsFillsWrap');
+      if (!filteredFills.length) {
+        fillsWrap.innerHTML =
+          '<div class="empty"><strong>No arb fills match this filter</strong><p>Switch back to All actors or expand the scan window.</p></div>';
+      } else {
+        fillsWrap.innerHTML =
+          '<table><thead><tr>' +
+            '<th>Time (UTC)</th><th>Block</th><th>Actor</th><th class="num">Pools</th><th>Gained</th><th class="num">Gross USD</th><th class="num">Gas USD</th><th class="num">Net USD</th><th class="num">Gwei</th><th>Tx</th>' +
+          '</tr></thead><tbody>' +
+          filteredFills.map((f) =>
+            '<tr>' +
+              '<td class="mono">' + esc(fmtTime(f.timestamp)) + '</td>' +
+              '<td class="mono">#' + esc(Number(f.blockNumber).toLocaleString('en-US')) + '</td>' +
+              '<td>' + (f.ours ? '<span class="state-ok" style="font-weight:700">You (Arbitron)</span>' : '<span class="mono" style="font-size:12px">' + esc(shortAddr(f.operator)) + '</span>') + '</td>' +
+              '<td class="num">' + esc(f.poolsCount) + '</td>' +
+              '<td class="mono" style="font-size:12px">' + esc(f.gainedTokens.join(', ') || '—') + '</td>' +
+              '<td class="num">' + esc(fmtUsd(f.grossUsd)) + '</td>' +
+              '<td class="num">' + esc(fmtUsd(f.gasUsd)) + '</td>' +
+              '<td class="num ' + (f.netUsd >= 0 ? 'state-ok' : 'state-err') + '">' + esc(fmtUsd(f.netUsd)) + '</td>' +
+              '<td class="num">' + esc(fmtGwei(f.gasGwei)) + '</td>' +
+              '<td style="white-space:nowrap">' +
+                '<button class="btn btn-secondary" style="min-height:26px;padding:2px 8px;font-family:var(--mono);font-size:11px;margin-right:6px" data-rf-inspect-chain="' + esc(r.chain) + '" data-rf-inspect-tx="' + esc(f.txHash) + '">Inspect</button>' +
+                '<a class="link mono" style="font-size:11px" href="' + esc(f.explorerUrl) + '" target="_blank" rel="noopener noreferrer">' + esc(shortHash(f.txHash)) + '</a>' +
+              '</td>' +
+            '</tr>'
+          ).join('') +
+          '</tbody></table>';
+
+        fillsWrap.querySelectorAll('[data-rf-inspect-tx]').forEach((btn) => {
+          btn.addEventListener('click', () => openTxInInspector(btn.dataset.rfInspectChain, btn.dataset.rfInspectTx));
+        });
+      }
+    }
+
+    wireSeg('onchainChainSeg', 'chain', (v) => {
+      state.onchainChain = v;
+      state.onchainOperatorFilter = '';
+      populateAddrInputsFromDefaults();
+      loadOnchainAll(false);
+    });
+    wireSeg('onchainHoursSeg', 'hours', (v) => {
+      state.onchainHours = Number(v);
+      loadOnchainAll(false);
+    });
+    wireSeg('onchainMinutesSeg', 'minutes', (v) => {
+      state.onchainMinutes = Number(v);
+      state.onchainOperatorFilter = '';
+      loadOnchainAll(false);
+    });
+    wireSeg('rivalsActorSeg', 'actor', (v) => {
+      state.onchainActorFilter = v;
+      renderRivalsOnchain();
     });
 
-    loadAll();
+    document.getElementById('syncOnchainBtn').addEventListener('click', () => loadOnchainAll(true));
+    document.getElementById('openOnchainViewBtn').addEventListener('click', () => setView('onchain'));
+    document.getElementById('clearOpFilterBtn').addEventListener('click', () => {
+      state.onchainOperatorFilter = '';
+      renderRivalsOnchain();
+    });
+    document.getElementById('toggleAddrConfigBtn').addEventListener('click', () => {
+      const p = document.getElementById('onchainAddrPanel');
+      const open = p.style.display !== 'none';
+      p.style.display = open ? 'none' : 'block';
+      if (!open) populateAddrInputsFromDefaults();
+    });
+    document.getElementById('applyAddrBtn').addEventListener('click', () => {
+      state.onchainCustomAddrs.wallet = document.getElementById('ocWalletInput').value.trim();
+      state.onchainCustomAddrs.owner = document.getElementById('ocOwnerInput').value.trim();
+      state.onchainCustomAddrs.executor = document.getElementById('ocExecutorInput').value.trim();
+      loadOnchainAll(true);
+    });
+    document.getElementById('resetAddrBtn').addEventListener('click', () => {
+      state.onchainCustomAddrs = { wallet: '', owner: '', executor: '' };
+      populateAddrInputsFromDefaults();
+      loadOnchainAll(true);
+    });
+
+    document.getElementById('refreshBtn').addEventListener('click', async () => {
+      await loadAll();
+      await loadOnchainAll(true);
+      notify('State & on-chain data refreshed');
+    });
+
+    loadAll().then(() => {
+      populateAddrInputsFromDefaults();
+      loadOnchainAll(false);
+    });
   </script>
 </body>
 </html>`;

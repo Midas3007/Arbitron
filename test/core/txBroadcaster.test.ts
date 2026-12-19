@@ -379,6 +379,77 @@ describe('TxBroadcaster', () => {
       expect(outs.map((o) => (o.status === 'included' ? o.assessment.fast : o.status))).toEqual([false, false, false, false, false]);
       expect(sims).toBe(5);
     });
+
+    it('falls back to live simulation when dataAgeMs exceeds maxHeadAgeMs', async () => {
+      let sims = 0;
+      const simulator: Simulator = { simulate: async () => (sims++, { ok: true, profit: 10_000_000n, gasUsed: 450_000n }) };
+      const { b, stop } = harness(
+        { includeOnSend: 0 },
+        { feedFastSend: { maxRevertUsdPerDay: 0.5 }, priceCheckToleranceBps: 10 },
+        undefined,
+        { simulator, cached, pendingFor: () => ({ tx, sqrtByPool: new Map() }) },
+      );
+      const out = await b.submit({ ...feedReq, dataAgeMs: chain.maxHeadAgeMs + 1_000 });
+      stop();
+      if (out.status !== 'included') throw new Error(out.status);
+      expect(out.assessment.fast).toBe(false);
+      expect(sims).toBeGreaterThanOrEqual(1);
+    });
+
+    it('simulated path reads live slot0 from primary client instead of stale cached sqrt or lagging scanClient', async () => {
+      const staleSqrt = 10_000_000_000_000_000_000_000n;
+      const liveSqrt = q;
+      let scanReads = 0;
+      const scanClient = {
+        readContract: async () => (scanReads++, staleSqrt),
+        multicall: async () => (scanReads++, [{ status: 'success', result: staleSqrt }]),
+      } as unknown as PublicClient;
+      const { b, stop } = harness(
+        {},
+        { dryRun: true, priceCheckToleranceBps: 10 },
+        undefined,
+        { cached: { ...cached, sqrt: () => staleSqrt }, scanClient },
+      );
+      const out = await b.submit(req);
+      stop();
+      if (out.status !== 'dry-run') throw new Error(out.status);
+      const c = out.assessment.plan.checks.find((x) => x.pool === POOL)!;
+      expect(c.minSqrtPriceX96 < liveSqrt && c.maxSqrtPriceX96 > liveSqrt).toBe(true);
+      expect(scanReads).toBe(0);
+    });
+
+    it('rejects and briefly quarantines routes exceeding maxRouteGas', async () => {
+      let now = 1_800_000_000_000;
+      let sims = 0;
+      const simulator: Simulator = {
+        simulate: async () => (sims++, { ok: true, profit: 10_000_000n, gasUsed: 1_500_000n }),
+      };
+      const { b, stop } = harness(
+        {},
+        { dryRun: true, maxRouteGas: 1_200_000n, badRouteCooldownMs: 60_000 },
+        undefined,
+        { simulator, clock: () => now },
+      );
+      const o1 = await b.submit(req);
+      expect(o1.status).toBe('skipped');
+      expect(o1.status === 'skipped' && o1.reason).toMatch(/MAX_ROUTE_GAS/);
+      expect(b.stats.gasRejected).toBe(1);
+      expect(sims).toBe(1);
+
+      // Inside cooldown: skipped immediately without re-simulating.
+      now += 30_000;
+      const o2 = await b.submit(req);
+      expect(o2.status).toBe('skipped');
+      expect(o2.status === 'skipped' && o2.reason).toMatch(/quarantined/);
+      expect(sims).toBe(1);
+
+      // After cooldown expires: allowed to simulate again.
+      now += 31_000;
+      const o3 = await b.submit(req);
+      stop();
+      expect(o3.status).toBe('skipped');
+      expect(sims).toBe(2);
+    });
   });
 
   it('bid policy: skips where rivals pay too much; contested share sets the tip', async () => {

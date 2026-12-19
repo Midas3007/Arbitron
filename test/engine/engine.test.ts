@@ -185,4 +185,41 @@ describe('engine', () => {
     await new Promise((r) => setImmediate(r));
     expect(sent.length).toBe(1);
   });
+
+  it('notifyWin chases a hot corridor immediately up to chaseMaxPerWin', async () => {
+    const cheap = v2Pool(tok('WETH'), tok('USDC'), 3000, 100);
+    const dear = v2Pool(tok('WETH'), tok('USDC'), 3060, 100);
+    const watcher = makeWatcher([cheap, dear]);
+    watcher.onHead(head(20n));
+    const sent: Parameters<Submitter['submit']>[0][] = [];
+    const flash = fakeFlash({ [`${pm}:${USDC.toLowerCase()}`]: 10n ** 15n, [`${pm}:${WETH.toLowerCase()}`]: 10n ** 24n });
+    await flash.refresh();
+    let now = 1_000;
+    const engine = new Engine({
+      chain: CHAINS.base,
+      watcher,
+      prices,
+      tokens,
+      flash,
+      submitter: { submit: async (r) => (sent.push(r), { status: 'skipped' }) },
+      logger: nullLogger,
+      clock: () => now,
+      cfg: { minProfitUsd: 2, maxTradeUsd: 250_000, crossDex: true, triangular: true, maxCycles: 1000, deadlineSec: 10, gasBase: 150_000, gasPerHop: 130_000, sanityMaxProfitBps: 1_000, maxSubmitPerUpdate: 2, chaseMaxPerWin: 2, chaseCooldownMs: 0 },
+    });
+    engine.start();
+    (watcher as unknown as { changed: Set<string> }).changed.add(cheap.meta.id);
+    watcher.onHead(head(21n));
+    await new Promise((r) => setImmediate(r));
+    expect(sent.length).toBe(1);
+
+    // Same block win: dedup cleared and immediately re-submitted twice, then capped at chaseMaxPerWin=2.
+    engine.notifyWin([cheap.meta.address, dear.meta.address], 21n);
+    now += 100;
+    engine.notifyWin([cheap.meta.address, dear.meta.address], 21n);
+    now += 100;
+    engine.notifyWin([cheap.meta.address, dear.meta.address], 21n);
+    await new Promise((r) => setImmediate(r));
+    expect(engine.stats.chaseTriggered).toBe(2);
+    expect(sent.length).toBe(3);
+  });
 });

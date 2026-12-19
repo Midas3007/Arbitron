@@ -29,6 +29,12 @@ export interface BreakerConfig {
   sanityMaxProfitBps: number;
   /** Minutes before a fault-rate latch clears itself (once per UTC day). 0 = never by itself. */
   faultCooldownMin?: number;
+  /** Consecutive lost races/faults before pausing to stop gas bleed during feed lag. 0/undefined = off. */
+  maxConsecutiveLosses?: number;
+  /** Minutes before a loss-streak pause clears itself. 0/undefined = manual /resume. */
+  lossStreakCooldownMin?: number;
+  /** Single-trade net loss USD ceiling that halts immediately. 0/undefined = off. */
+  maxSingleTradeLossUsd?: number;
   stateFile?: string;
 }
 
@@ -50,6 +56,7 @@ export interface Outcome {
 
 const STATE_VERSION = 2;
 const FAULT_LATCH = 'fault rate';
+const STREAK_LATCH = 'consecutive losses';
 
 interface State {
   v: number;
@@ -59,10 +66,12 @@ interface State {
   /** Last N trades that got past the price check: true = fault. Lost races and cancels are not in here. */
   recent: boolean[];
   latched?: string;
-  /** When a fault-rate latch was set (ms), so it can clear itself after the cool-down. */
+  /** When a fault-rate or loss-streak latch was set (ms), so it can clear itself after the cool-down. */
   latchedAt?: number;
   /** Fault-rate latches today; the second one doesn't clear by itself. */
   faultTripsToday?: number;
+  /** Consecutive lost-race or fault outcomes (resets on a win). */
+  consecutiveLosses?: number;
   /** Today's counts, for /status and the daily summary. */
   lostRaces?: number;
   cancels?: number;
@@ -94,14 +103,23 @@ export class CircuitBreaker {
 
   private coolDown(): void {
     const s = this.state;
-    const mins = this.cfg.faultCooldownMin ?? 0;
-    if (!s.latched?.startsWith(FAULT_LATCH) || mins <= 0 || s.latchedAt === undefined) return;
-    if ((s.faultTripsToday ?? 0) > 1) return; // second latch today: wait for a person
-    if (this.clock() - s.latchedAt < mins * 60_000) return;
-    s.latched = undefined;
-    s.latchedAt = undefined;
-    s.recent = [];
-    this.save();
+    if (!s.latched || s.latchedAt === undefined) return;
+    if (s.latched.startsWith(FAULT_LATCH)) {
+      const mins = this.cfg.faultCooldownMin ?? 0;
+      if (mins <= 0 || (s.faultTripsToday ?? 0) > 1) return; // second latch today: wait for a person
+      if (this.clock() - s.latchedAt < mins * 60_000) return;
+      s.latched = undefined;
+      s.latchedAt = undefined;
+      s.recent = [];
+      this.save();
+    } else if (s.latched.startsWith(STREAK_LATCH)) {
+      const mins = this.cfg.lossStreakCooldownMin ?? 0;
+      if (mins <= 0 || this.clock() - s.latchedAt < mins * 60_000) return;
+      s.latched = undefined;
+      s.latchedAt = undefined;
+      s.consecutiveLosses = 0;
+      this.save();
+    }
   }
 
   /** null if trading is allowed, otherwise the halt reason. */
@@ -132,8 +150,14 @@ export class CircuitBreaker {
   record(o: Outcome): void {
     this.rollDay();
     const s = this.state;
+    const tradeNet = o.profitUsd - o.gasCostUsd;
     s.gasUsd += o.gasCostUsd;
-    s.pnlUsd += o.profitUsd - o.gasCostUsd;
+    s.pnlUsd += tradeNet;
+    if (o.kind === 'won' && tradeNet >= 0) {
+      s.consecutiveLosses = 0;
+    } else if (o.kind === 'lost-race' || o.kind === 'fault') {
+      s.consecutiveLosses = (s.consecutiveLosses ?? 0) + 1;
+    }
     if (o.kind === 'lost-race') s.lostRaces = (s.lostRaces ?? 0) + 1;
     else if (o.kind === 'cancelled') s.cancels = (s.cancels ?? 0) + 1;
     else {
@@ -149,6 +173,18 @@ export class CircuitBreaker {
         }
       }
     }
+    const maxSingle = this.cfg.maxSingleTradeLossUsd ?? 0;
+    if (!s.latched && maxSingle > 0 && tradeNet <= -maxSingle) {
+      s.latched = `single trade loss $${(-tradeNet).toFixed(2)} >= cap $${maxSingle.toFixed(2)}`;
+      s.latchedAt = undefined;
+    }
+    const maxStreak = this.cfg.maxConsecutiveLosses ?? 0;
+    if (!s.latched && maxStreak > 0 && (s.consecutiveLosses ?? 0) >= maxStreak) {
+      const mins = this.cfg.lossStreakCooldownMin ?? 0;
+      const tail = mins > 0 ? ` (pausing ${mins}m)` : '';
+      s.latched = `${STREAK_LATCH}: ${s.consecutiveLosses} straight${tail}`;
+      s.latchedAt = mins > 0 ? this.clock() : undefined;
+    }
     this.save();
   }
 
@@ -163,6 +199,7 @@ export class CircuitBreaker {
     this.state.latched = undefined;
     this.state.latchedAt = undefined;
     this.state.recent = [];
+    this.state.consecutiveLosses = 0;
     this.save();
   }
 

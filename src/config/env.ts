@@ -131,6 +131,12 @@ const engineSchema = z.object({
   CB_DAILY_DRAWDOWN_CAP_USD: usd.default(100),
   /** A fault-rate halt clears itself after this many minutes, once per UTC day (0 = only /resume). */
   CB_FAULT_COOLDOWN_MIN: z.coerce.number().int().min(0).max(1_440).default(60),
+  /** Pause briefly after this many consecutive lost races/faults to stop bleeding gas during lag (0 = off). */
+  CB_MAX_CONSECUTIVE_LOSSES: z.coerce.number().int().min(0).max(100).default(6),
+  /** Minutes before a consecutive-loss pause clears itself (0 = manual /resume). */
+  CB_LOSS_STREAK_COOLDOWN_MIN: z.coerce.number().int().min(0).max(1_440).default(5),
+  /** Halt if a single landed trade loses more than this USD (0 = off). */
+  CB_MAX_SINGLE_TRADE_LOSS_USD: z.coerce.number().min(0).max(1_000).default(2),
   /** Persist breaker counters across restarts (recommended in production). */
   CB_STATE_DIR: z.string().optional(),
 
@@ -259,6 +265,12 @@ const engineSchema = z.object({
   /** Screening gas estimate (the broadcaster uses measured gas): base + per hop. */
   ENGINE_GAS_BASE: z.coerce.number().int().min(21_000).max(2_000_000).default(150_000),
   ENGINE_GAS_PER_HOP: z.coerce.number().int().min(10_000).max(1_000_000).default(130_000),
+  /** Reject simulated routes exceeding this gas (blocks malformed V3 tick-traversal pools; 0 = off). */
+  MAX_ROUTE_GAS: z.coerce.number().int().min(0).max(30_000_000).default(1_200_000),
+  /** Immediate follow-up re-evals on the same corridor after a winning fill (0 = off). */
+  CHASE_MAX_PER_WIN: z.coerce.number().int().min(0).max(20).default(4),
+  /** Minimum delay (ms) between chase follow-up evaluations on the same corridor. */
+  CHASE_COOLDOWN_MS: z.coerce.number().int().min(0).max(10_000).default(250),
 });
 
 export type EngineEnv = z.infer<typeof engineSchema> & {

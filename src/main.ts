@@ -201,6 +201,9 @@ async function startChain(key: ChainKey, env: EngineEnv, log: Logger, alerter: A
       dailyDrawdownCapUsd: env.CB_DAILY_DRAWDOWN_CAP_USD,
       sanityMaxProfitBps: env.SANITY_MAX_PROFIT_BPS,
       faultCooldownMin: env.CB_FAULT_COOLDOWN_MIN,
+      maxConsecutiveLosses: env.CB_MAX_CONSECUTIVE_LOSSES,
+      lossStreakCooldownMin: env.CB_LOSS_STREAK_COOLDOWN_MIN,
+      maxSingleTradeLossUsd: env.CB_MAX_SINGLE_TRADE_LOSS_USD,
       stateFile: env.CB_STATE_DIR ? `${env.CB_STATE_DIR}/breaker-${key}.json` : undefined,
     });
     // revm sidecar (optional) answers simulations locally; eth_call is always the fallback. Never on
@@ -259,6 +262,7 @@ async function startChain(key: ChainKey, env: EngineEnv, log: Logger, alerter: A
     const r = revm;
     stopExtra.push(() => r.close());
   }
+  let engineRef: Engine | undefined;
   const monitor = new TradeMonitor({
     chain: key,
     inner: submitter,
@@ -268,6 +272,7 @@ async function startChain(key: ChainKey, env: EngineEnv, log: Logger, alerter: A
     ledger: ledgerDir ? new TradeLedger(ledgerDir, (e) => clog.warn({ err: e.message }, 'ledger write failed')) : undefined,
     logger: clog,
     headLagMs: () => watcher.headLagMs(),
+    onWin: (pools, block) => engineRef?.notifyWin(pools, block),
     onDayEnd: (d) => {
       alerter.send(`daily:${key}:${d.day}`, 'info', formatDaily(key, mode, d, {
           walletEth,
@@ -303,8 +308,11 @@ async function startChain(key: ChainKey, env: EngineEnv, log: Logger, alerter: A
       gasPerHop: env.ENGINE_GAS_PER_HOP,
       sanityMaxProfitBps: env.SANITY_MAX_PROFIT_BPS,
       maxSubmitPerUpdate: env.MAX_IN_FLIGHT,
+      chaseMaxPerWin: env.CHASE_MAX_PER_WIN,
+      chaseCooldownMs: env.CHASE_COOLDOWN_MS,
     },
   });
+  engineRef = engine;
   if (env.RACE_METER) {
     race = new RaceMeter({
       chain: key,

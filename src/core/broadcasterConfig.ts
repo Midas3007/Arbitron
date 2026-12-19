@@ -26,6 +26,7 @@ export function broadcasterConfigFromEnv(env: EngineEnv): BroadcasterConfig {
     priceCheckToleranceBps: env.PRICE_CHECK_TOLERANCE_BPS,
     uncheckedMaxPriorityFeePerGas: env.UNCHECKED_MAX_PRIORITY_FEE_GWEI === undefined ? undefined : gwei(env.UNCHECKED_MAX_PRIORITY_FEE_GWEI),
     bidPolicy: bidPolicyFromEnv(env),
+    maxRouteGas: env.MAX_ROUTE_GAS > 0 ? BigInt(env.MAX_ROUTE_GAS) : undefined,
     feedFastSend:
       (env.ARBITRUM_FEED_TRADING && env.FEED_FAST_SEND) || env.FAST_SEND_BLOCK
         ? {

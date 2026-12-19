@@ -100,6 +100,8 @@ export interface TradeMonitorOptions {
   onDayEnd?: (d: DayTotals) => void;
   /** Called for every included trade (alerts can use it). */
   onTrade?: (row: LedgerRow) => void;
+  /** Called right after a winning fill with the route's pool addresses and block number. */
+  onWin?: (pools: readonly string[], block?: bigint) => void;
   clock?: () => number;
 }
 
@@ -299,6 +301,8 @@ export class TradeMonitor implements Submitter {
         t.wins++;
         br.wins++;
         if (out.netUsd > t.bestWinUsd) t.bestWinUsd = out.netUsd;
+        const winPools = req.plan.hops.map((h) => h.pool).filter((p) => p !== '0x0000000000000000000000000000000000000000');
+        this.o.onWin?.(winPools, a.timing.blockLanded ?? a.timing.blockAtSend);
       }
       this.o.onTrade?.(row);
     }

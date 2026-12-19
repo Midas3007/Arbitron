@@ -38,6 +38,10 @@ export interface EngineConfig {
   sanityMaxProfitBps: number;
   /** Submit at most this many non-overlapping trades per update. */
   maxSubmitPerUpdate: number;
+  /** Immediate follow-up re-evaluations on the same corridor after a win (0 = off). */
+  chaseMaxPerWin?: number;
+  /** Minimum delay (ms) between follow-up chase evaluations on the same corridor. */
+  chaseCooldownMs?: number;
 }
 
 interface Sighting {
@@ -79,6 +83,7 @@ export interface EngineStats {
   /** Opportunities funded by the Aave fallback (paid flash). */
   viaAave: number;
   submitted: number;
+  chaseTriggered: number;
   lastEvalMs: number;
   bestNetUsd: number;
 }
@@ -97,12 +102,20 @@ export interface EngineOptions {
 
 export class Engine {
   index: CycleIndex;
-  readonly stats: EngineStats = { updates: 0, cyclesChecked: 0, staleSkips: 0, screened: 0, sized: 0, belowMin: 0, insane: 0, noFlash: 0, noPrice: 0, opportunities: 0, viaAave: 0, submitted: 0, lastEvalMs: 0, bestNetUsd: 0 };
+  readonly stats: EngineStats = { updates: 0, cyclesChecked: 0, staleSkips: 0, screened: 0, sized: 0, belowMin: 0, insane: 0, noFlash: 0, noPrice: 0, opportunities: 0, viaAave: 0, submitted: 0, chaseTriggered: 0, lastEvalMs: 0, bestNetUsd: 0 };
   private readonly tok: Map<string, TokenInfo>;
   private readonly submitted = new Set<string>();
+  private readonly poolIdsByAddr = new Map<string, string[]>();
+  private readonly chaseState = new Map<string, { count: number; lastAt: number }>();
 
   constructor(private readonly o: EngineOptions) {
     this.tok = new Map(o.tokens.map((t) => [t.address.toLowerCase(), t]));
+    for (const p of o.watcher.pools.values()) {
+      const k = p.meta.address.toLowerCase();
+      let list = this.poolIdsByAddr.get(k);
+      if (!list) this.poolIdsByAddr.set(k, (list = []));
+      list.push(p.meta.id);
+    }
     const starts = o.tokens.filter((t) => t.hub).map((t) => t.address);
     const crossDexStarts = o.tokens.map((t) => t.address);
     this.index = enumerateCycles([...o.watcher.pools.values()], starts, {
@@ -121,6 +134,59 @@ export class Engine {
 
   start(): void {
     this.o.watcher.onUpdate((changed, head) => this.onUpdate(changed, head));
+  }
+
+  /**
+   * Hot-corridor chase trigger (Skew-style): right after a winning fill on `poolAddresses`,
+   * clear per-block dedup for cycles touching those pools and immediately re-evaluate local state
+   * so any remaining multi-clip liquidity is captured before slower rivals react.
+   */
+  notifyWin(poolAddresses: readonly string[], block?: bigint): void {
+    const maxChase = this.o.cfg.chaseMaxPerWin ?? 0;
+    if (maxChase <= 0 || poolAddresses.length === 0) return;
+    const ids = new Set<string>();
+    for (const a of poolAddresses) {
+      const k = a.toLowerCase();
+      for (const id of this.poolIdsByAddr.get(k) ?? []) ids.add(id);
+      // Fallback if caller passed a pool ID directly (e.g., Uniswap V4 PoolId).
+      if (this.o.watcher.pools.has(k)) ids.add(k);
+    }
+    if (ids.size === 0) return;
+
+    const corridorKey = [...ids].sort().join('|');
+    const now = this.now();
+    const prev = this.chaseState.get(corridorKey);
+    const stale = !prev || now - prev.lastAt > 15_000;
+    const count = stale ? 1 : prev.count + 1;
+    if (count > maxChase) return;
+
+    const cooldownMs = this.o.cfg.chaseCooldownMs ?? 250;
+    const waitMs = !stale && cooldownMs > 0 ? Math.max(0, cooldownMs - (now - prev.lastAt)) : 0;
+    this.chaseState.set(corridorKey, { count, lastAt: now + waitMs });
+    if (this.chaseState.size > 256) this.chaseState.clear();
+
+    const run = () => {
+      const head = this.o.watcher.head;
+      if (!head) return;
+      // Drop dedup keys for cycles on this corridor at the win block and current head block.
+      const cycleIndices = new Set<number>();
+      for (const id of ids) for (const i of this.index.byPool.get(id) ?? []) cycleIndices.add(i);
+      for (const i of cycleIndices) {
+        const key = this.index.cycles[i]!.key;
+        if (block !== undefined) this.submitted.delete(`${key}@${block}`);
+        this.submitted.delete(`${key}@${head.number}`);
+      }
+      this.stats.chaseTriggered++;
+      this.o.logger.info({ corridor: corridorKey, attempt: count, maxChase, block: head.number }, 'hot-corridor chase re-eval');
+      this.onUpdate(ids, head);
+    };
+
+    if (waitMs > 0) {
+      const t = setTimeout(run, waitMs);
+      t.unref?.();
+    } else {
+      run();
+    }
   }
 
   /** Evaluates the loops through `changed` pools; returns the opportunities found (best first). */
