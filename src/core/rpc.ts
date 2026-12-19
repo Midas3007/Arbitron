@@ -66,12 +66,93 @@ export const DEFAULT_PUBLIC_RPC_URLS: Record<ChainKey, readonly string[]> = {
   ],
 };
 
+/** Built-in free public WebSocket feeds so background newHeads/logs never burn paid Alchemy CUs. */
+export const DEFAULT_PUBLIC_WS_URLS: Record<ChainKey, readonly string[]> = {
+  arbitrum: [
+    'wss://arbitrum-one-rpc.publicnode.com',
+    'wss://arbitrum.drpc.org',
+  ],
+  base: [
+    'wss://base-rpc.publicnode.com',
+    'wss://base.drpc.org',
+  ],
+  optimism: [
+    'wss://optimism-rpc.publicnode.com',
+  ],
+  polygon: [
+    'wss://polygon-bor-rpc.publicnode.com',
+  ],
+  avalanche: [
+    'wss://avalanche-c-chain-rpc.publicnode.com',
+  ],
+};
+
+const METERED_PROVIDER_RE =
+  /(?:^|[./])(alchemy\.com|alchemyapi\.io|infura\.io|quiknode\.pro|chainstack\.com|nodereal\.io|blastapi\.io)(?:[:/]|$)/i;
+
+/** True if a URL points to a paid CU-metered RPC provider (Alchemy, Infura, QuickNode, etc.). */
+export function isMeteredProviderUrl(url: string): boolean {
+  return METERED_PROVIDER_RE.test(url);
+}
+
 function normalizeUrl(u: string): string {
   return u.replace(/\/+$/, '').toLowerCase();
 }
 
 function isLocalUrl(u: string): boolean {
-  return /^https?:\/\/(localhost|127\.0\.0\.1|0\.0\.0\.0|\[::1\])(?::\d+)?/i.test(u);
+  return /^(?:https?|wss?):\/\/(localhost|127\.0\.0\.1|0\.0\.0\.0|\[::1\])(?::\d+)?/i.test(u);
+}
+
+/**
+ * Selects WebSocket URLs for ChainWatcher & optional RaceMeter swap stream.
+ *
+ * By default (`allowMeteredWs = false`), paid/metered WebSockets (Alchemy, Infura, QuickNode)
+ * are stripped from background `newHeads`/`logs` streaming — because a single Alchemy WSS on
+ * Base/Arbitrum burns 50-150+ CU/s untracked by HTTP budgets — and seamlessly replaced with
+ * free public WebSockets (`publicnode.com`, `drpc.org`).
+ */
+export function selectWatcherWsUrls(
+  chain: ChainKey,
+  configuredWsUrls: readonly string[],
+  opts?: { allowMeteredWs?: boolean; includeDefaultPublic?: boolean },
+): { wsUrls: string[]; strippedMetered: number; raceSwapWs?: string } {
+  const allowMetered = opts?.allowMeteredWs ?? false;
+  const includePublic = opts?.includeDefaultPublic ?? true;
+
+  const kept: string[] = [];
+  const seen = new Set<string>();
+  let strippedMetered = 0;
+
+  for (const u of configuredWsUrls) {
+    if (!allowMetered && isMeteredProviderUrl(u)) {
+      strippedMetered++;
+      continue;
+    }
+    const k = normalizeUrl(u);
+    if (!seen.has(k)) {
+      seen.add(k);
+      kept.push(u);
+    }
+  }
+
+  // If the user configured metered WS URLs (e.g. Alchemy) and we stripped them, seamlessly
+  // substitute the chain's free public WS feeds so live streaming stays fast at 0 CUs.
+  const hasLocal = configuredWsUrls.some((u) => isLocalUrl(u));
+  if (kept.length === 0 && strippedMetered > 0 && includePublic && !hasLocal) {
+    for (const u of DEFAULT_PUBLIC_WS_URLS[chain] ?? []) {
+      const k = normalizeUrl(u);
+      if (!seen.has(k)) {
+        seen.add(k);
+        kept.push(u);
+      }
+    }
+  }
+
+  // Never run the chain-wide `race-swaps` firehose on a metered WebSocket.
+  const freeWs = kept.filter((u) => !isMeteredProviderUrl(u));
+  const raceSwapWs = freeWs.length > 0 ? freeWs[freeWs.length - 1] : undefined;
+
+  return { wsUrls: kept, strippedMetered, raceSwapWs };
 }
 
 /** Deduplicates user HTTP RPCs and appends the chain's official free sequencer RPC for tx fan-out. */

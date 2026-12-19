@@ -14,7 +14,7 @@ import { existsSync } from 'node:fs';
 import { readdir, readFile, rename, writeFile } from 'node:fs/promises';
 import { createServer, type IncomingMessage, type ServerResponse } from 'node:http';
 import { join, resolve } from 'node:path';
-import { formatUnits, getAddress, isAddress, type Address, type Hex } from 'viem';
+import { formatGwei, formatUnits, getAddress, isAddress, type Address, type Hex } from 'viem';
 import WebSocket from 'ws';
 import { CHAINS } from './config/chains.js';
 import { TOKENS } from './config/registry/tokens.js';
@@ -26,9 +26,15 @@ import {
   resolveDeploymentDefaults,
   type SupportedOnchainChain,
 } from './core/onchainHistory.js';
-import { decodeExecute, FLASH_SOURCE, STRATEGY, VENUE } from './core/planCodec.js';
-import { classifyLandedRevert } from './core/revertCause.js';
-import { makePublicClient, SEQUENCER_TX_URLS } from './core/rpc.js';
+import {
+  archiveRpcUrls,
+  diagnoseRevertedTxTaker,
+  fetchWalletAttemptsAndTakers,
+  replayRevertReason,
+  type GapTakerInfo,
+} from './core/onchainMisses.js';
+import { decodeExecute, FLASH_SOURCE, STRATEGY, VENUE, type Plan } from './core/planCodec.js';
+import { SEQUENCER_TX_URLS } from './core/rpc.js';
 import { RpcBudgetTracker } from './core/rpcBudget.js';
 import { DASHBOARD_HTML } from './dashboardHtml.js';
 import { parseLedgerCsv } from './monitoring/ledger.js';
@@ -188,11 +194,12 @@ function buildOverview() {
       LIVE: process.env.LIVE ?? 'true',
       ENABLED_CHAINS: process.env.ENABLED_CHAINS ?? '',
       ARBITRUM_FEED_TRADING: process.env.ARBITRUM_FEED_TRADING ?? 'false',
-      FEED_LOCAL_ONLY: process.env.FEED_LOCAL_ONLY ?? 'false',
+      FEED_LOCAL_ONLY: process.env.FEED_LOCAL_ONLY ?? 'true',
       FEED_FAST_SEND: process.env.FEED_FAST_SEND ?? 'true',
       FAST_SEND_BLOCK: process.env.FAST_SEND_BLOCK ?? 'false',
       FAST_SEND_ALLOW_UNCHECKED: process.env.FAST_SEND_ALLOW_UNCHECKED ?? 'false',
-      RACE_SWAP_STREAM: process.env.RACE_SWAP_STREAM ?? 'true',
+      RACE_SWAP_STREAM: process.env.RACE_SWAP_STREAM ?? 'false',
+      ALLOW_METERED_WS: process.env.ALLOW_METERED_WS ?? 'false',
       MIN_PROFIT_USD: process.env.MIN_PROFIT_USD ?? '2',
       RPC_MONTHLY_CU_LIMIT: process.env.RPC_MONTHLY_CU_LIMIT ?? '30000000',
       RPC_BUDGET_UTILIZATION: process.env.RPC_BUDGET_UTILIZATION ?? '0.95',
@@ -339,6 +346,7 @@ async function inspectTransaction(chain: 'arbitrum' | 'base', hash: Hex) {
 
   interface RawReceipt {
     blockNumber: Hex;
+    transactionIndex?: Hex;
     status: Hex;
     gasUsed: Hex;
     effectiveGasPrice: Hex;
@@ -360,10 +368,12 @@ async function inspectTransaction(chain: 'arbitrum' | 'base', hash: Hex) {
   if (!receipt || !tx) throw new Error(`Transaction not found on ${chain}`);
 
   const blockNumber = BigInt(receipt.blockNumber);
+  const txIndex = receipt.transactionIndex ? Number(BigInt(receipt.transactionIndex)) : 0;
   const gasUsed = BigInt(receipt.gasUsed);
   const gasUsedForL1 = receipt.gasUsedForL1 ? BigInt(receipt.gasUsedForL1) : null;
   const l2GasUsed = gasUsedForL1 !== null && gasUsed > gasUsedForL1 ? gasUsed - gasUsedForL1 : gasUsed;
   const effectiveGasPrice = BigInt(receipt.effectiveGasPrice);
+  const gasGwei = Number(formatGwei(effectiveGasPrice));
   const l1Fee = receipt.l1Fee ? BigInt(receipt.l1Fee) : 0n;
   const costWei = gasUsed * effectiveGasPrice + l1Fee;
   const status = receipt.status === '0x1' ? 'success' : 'reverted';
@@ -372,6 +382,7 @@ async function inspectTransaction(chain: 'arbitrum' | 'base', hash: Hex) {
   const byAddr = new Map(tokenList.map((t) => [t.address.toLowerCase(), t]));
   const sym = (a: Address) => byAddr.get(a.toLowerCase())?.symbol ?? `${a.slice(0, 6)}…${a.slice(-4)}`;
 
+  let decodedPlanRaw: Plan | null = null;
   let decodedPlan: {
     strategy: string;
     flashSource: string;
@@ -382,6 +393,7 @@ async function inspectTransaction(chain: 'arbitrum' | 'base', hash: Hex) {
   } | null = null;
   try {
     const { strategyId, plan } = decodeExecute(tx.input);
+    decodedPlanRaw = plan;
     const ft = byAddr.get(plan.flashToken.toLowerCase());
     decodedPlan = {
       strategy: STRATEGY_LABEL[strategyId] ?? String(strategyId),
@@ -401,18 +413,37 @@ async function inspectTransaction(chain: 'arbitrum' | 'base', hash: Hex) {
   }
 
   let revertClass: { kind: string; why: string } | null = null;
+  let takenBy: GapTakerInfo | null = null;
   if (status === 'reverted' && tx.to) {
-    const client = makePublicClient(chain, [rpcUrl], 4_000);
-    revertClass = await classifyLandedRevert({
-      client,
-      wallet: tx.from,
-      executor: tx.to,
-      data: tx.input,
-      blockNumber,
-      gasUsed,
-      gasUsedForL1: gasUsedForL1 ?? undefined,
-      gasIncludesL1: chain === 'arbitrum',
-    });
+    const [cls, taker] = await Promise.all([
+      replayRevertReason({
+        chain,
+        from: tx.from,
+        to: tx.to,
+        input: tx.input,
+        blockNumber,
+        gasUsed,
+        gasUsedForL1: gasUsedForL1 ?? undefined,
+        archiveUrls: [...archiveRpcUrls(chain), rpcUrl],
+      }),
+      decodedPlanRaw
+        ? diagnoseRevertedTxTaker({
+            chain,
+            txHash: hash,
+            blockNumber,
+            txIndex,
+            ourGasGwei: gasGwei,
+            plan: decodedPlanRaw,
+            ourWallets: [tx.from],
+            ourExecutors: [tx.to],
+          }).catch(() => null)
+        : Promise.resolve(null),
+    ]);
+    revertClass = {
+      kind: cls.kind === 'missed' ? 'lost-race' : 'fault',
+      why: cls.detail || cls.reason,
+    };
+    takenBy = taker;
   }
 
   return {
@@ -422,13 +453,16 @@ async function inspectTransaction(chain: 'arbitrum' | 'base', hash: Hex) {
     from: tx.from,
     to: tx.to,
     blockNumber: blockNumber.toString(),
+    txIndex,
     gasUsed: gasUsed.toString(),
     gasUsedForL1: gasUsedForL1 !== null ? gasUsedForL1.toString() : null,
     l2GasUsed: l2GasUsed.toString(),
+    gasGwei,
     costEth: Number(formatUnits(costWei, 18)).toFixed(6),
     explorerUrl: `${EXPLORER_TX[chain]}${hash}`,
     plan: decodedPlan,
     revertClass,
+    takenBy,
   };
 }
 
@@ -563,26 +597,57 @@ async function handleRequest(req: IncomingMessage, res: ServerResponse): Promise
 
     const chains: SupportedOnchainChain[] = ['arbitrum', 'base'];
     const settled = await Promise.allSettled(
-      chains.map((chain) =>
-        fetchMyOnchainHistory({
+      chains.map(async (chain) => {
+        const hist = await fetchMyOnchainHistory({
           chain,
           lookbackHours,
           executionWallet: walletParam ? getAddress(walletParam) : undefined,
           ownerWallet: ownerParam ? getAddress(ownerParam) : undefined,
           currentExecutor: executorParam ? getAddress(executorParam) : undefined,
           forceRefresh,
-        }),
-      ),
+        });
+        const attempts = await fetchWalletAttemptsAndTakers({
+          chain,
+          executionWallet: hist.addresses.executionWallet,
+          fromBlock: BigInt(hist.fromBlock),
+          latestBlock: BigInt(hist.latestBlock),
+          avgBlockMs: hist.avgBlockMs,
+          ethPriceUsd: hist.ethPriceUsd,
+          maxTxs: 20,
+          forceRefresh,
+        }).catch(() => []);
+        return { hist, attempts };
+      }),
     );
 
     const rows: Record<string, unknown>[] = [];
     const errors: Record<string, string> = {};
-    const byChain: Record<string, { executedCount: number; totalGrossUsd: number; totalGasUsd: number; totalNetUsd: number; txCount: number; ethBalance: string; latestBlock: string; rpcUsed: string }> = {};
+    const byChain: Record<
+      string,
+      {
+        executedCount: number;
+        missedCount: number;
+        revertedCount: number;
+        totalGrossUsd: number;
+        totalGasUsd: number;
+        totalNetUsd: number;
+        txCount: number;
+        ethBalance: string;
+        latestBlock: string;
+        rpcUsed: string;
+      }
+    > = {};
     let totalGrossUsd = 0;
     let totalGasUsd = 0;
     let totalNetUsd = 0;
     let totalWins = 0;
+    let totalMissed = 0;
+    let totalReverted = 0;
     let totalTxCount = 0;
+    const takerCounts = new Map<
+      string,
+      { operator: string; contractLabel: string; count: number; explorerOperatorUrl: string; chain: string }
+    >();
 
     settled.forEach((resItem, idx) => {
       const chain = chains[idx]!;
@@ -590,29 +655,31 @@ async function handleRequest(req: IncomingMessage, res: ServerResponse): Promise
         errors[chain] = (resItem.reason as Error)?.message ?? 'RPC fetch failed';
         return;
       }
-      const d = resItem.value;
-      byChain[chain] = {
-        executedCount: d.summary.executedCount,
-        totalGrossUsd: d.summary.totalGrossUsd,
-        totalGasUsd: d.summary.totalGasUsd,
-        totalNetUsd: d.summary.totalNetUsd,
-        txCount: d.executionWallet.txCount,
-        ethBalance: d.executionWallet.ethBalance,
-        latestBlock: d.latestBlock,
-        rpcUsed: d.rpcUsed,
-      };
-      totalGrossUsd += d.summary.totalGrossUsd;
-      totalGasUsd += d.summary.totalGasUsd;
-      totalNetUsd += d.summary.totalNetUsd;
-      totalWins += d.summary.executedCount;
-      totalTxCount += d.executionWallet.txCount;
+      const { hist: d, attempts } = resItem.value;
+      const seenHashes = new Set<string>();
+      let chainWins = 0;
+      let chainMissed = 0;
+      let chainReverted = 0;
+      let chainGross = 0;
+      let chainGas = 0;
+      let chainNet = 0;
+
+      // 1. Add confirmed Executed winning trades (exact profit amounts & USD)
       for (const t of d.trades) {
+        const hLc = t.txHash.toLowerCase();
+        seenHashes.add(hLc);
+        chainWins++;
+        chainGross += t.grossUsd;
+        chainGas += t.gasUsd;
+        chainNet += t.netUsd;
         rows.push({
           time: t.timestamp ?? '',
           block: t.blockNumber,
           chain,
           status: 'included',
+          outcome: 'won',
           revert: '',
+          revertDetail: '',
           strategy: t.strategy,
           flashSource: t.flashSource,
           route: t.route || `${t.strategy} (${t.profitTokenSymbol})`,
@@ -625,9 +692,88 @@ async function handleRequest(req: IncomingMessage, res: ServerResponse): Promise
           gasGwei: t.gasGwei,
           tx: t.txHash,
           explorerUrl: t.explorerUrl,
+          takenBy: null,
           source: 'onchain',
         });
       }
+
+      // 2. Merge missed & reverted wallet attempts (and any winning tx not yet in Executed logs)
+      for (const a of attempts) {
+        const hLc = a.txHash.toLowerCase();
+        if (seenHashes.has(hLc)) continue;
+        seenHashes.add(hLc);
+
+        if (a.status === 'won') {
+          chainWins++;
+        } else if (a.status === 'missed') {
+          chainMissed++;
+        } else {
+          chainReverted++;
+        }
+        chainGross += a.grossUsd;
+        chainGas += a.gasUsd;
+        chainNet += a.netUsd;
+
+        if (a.takenBy) {
+          const key = `${chain}:${a.takenBy.operator.toLowerCase()}`;
+          const prev = takerCounts.get(key);
+          if (prev) prev.count++;
+          else {
+            takerCounts.set(key, {
+              operator: a.takenBy.operator,
+              contractLabel: a.takenBy.contractLabel,
+              count: 1,
+              explorerOperatorUrl: a.takenBy.explorerOperatorUrl,
+              chain,
+            });
+          }
+        }
+
+        rows.push({
+          time: a.timestamp ?? '',
+          block: a.blockNumber,
+          txIndex: a.txIndex,
+          chain,
+          status: 'included',
+          outcome: a.status,
+          revert: a.revertReason,
+          revertDetail: a.revertDetail,
+          strategy: a.strategy,
+          flashSource: a.flashSource,
+          route: a.route,
+          profitToken: a.profitTokenSymbol,
+          profitAmount: a.profitAmount,
+          grossUsd: a.grossUsd,
+          gasUsd: a.gasUsd,
+          netUsd: a.netUsd,
+          gasUsed: a.gasUsed,
+          gasGwei: a.gasGwei,
+          tx: a.txHash,
+          explorerUrl: a.explorerUrl,
+          takenBy: a.takenBy,
+          source: 'onchain',
+        });
+      }
+
+      byChain[chain] = {
+        executedCount: chainWins,
+        missedCount: chainMissed,
+        revertedCount: chainReverted,
+        totalGrossUsd: chainGross,
+        totalGasUsd: chainGas,
+        totalNetUsd: chainNet,
+        txCount: d.executionWallet.txCount,
+        ethBalance: d.executionWallet.ethBalance,
+        latestBlock: d.latestBlock,
+        rpcUsed: d.rpcUsed,
+      };
+      totalGrossUsd += chainGross;
+      totalGasUsd += chainGas;
+      totalNetUsd += chainNet;
+      totalWins += chainWins;
+      totalMissed += chainMissed;
+      totalReverted += chainReverted;
+      totalTxCount += d.executionWallet.txCount;
     });
 
     rows.sort((a, b) => {
@@ -637,15 +783,23 @@ async function handleRequest(req: IncomingMessage, res: ServerResponse): Promise
       return Number(BigInt(String(a.block || '0')) - BigInt(String(b.block || '0')));
     });
 
+    const attemptsCount = totalWins + totalMissed + totalReverted;
+    const topTaker = [...takerCounts.values()].sort((a, b) => b.count - a.count)[0] ?? null;
+
     return sendJson(res, 200, {
       fetchedAt: new Date().toISOString(),
       lookbackHours,
       summary: {
         executedCount: totalWins,
+        missedCount: totalMissed,
+        revertedCount: totalReverted,
+        attemptsCount,
+        winRatePct: attemptsCount > 0 ? (totalWins / attemptsCount) * 100 : 0,
         totalGrossUsd,
         totalGasUsd,
         totalNetUsd,
         lifetimeTxCount: totalTxCount,
+        topTaker,
       },
       byChain,
       errors,

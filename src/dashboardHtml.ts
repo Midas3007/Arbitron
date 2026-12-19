@@ -516,7 +516,7 @@ export const DASHBOARD_HTML = `<!doctype html>
     /* Inspector Key/Value grid */
     .kv-grid {
       display: grid;
-      grid-template-columns: repeat(auto-fit, minmax(180px, 1fr));
+      grid-template-columns: repeat(3, minmax(0, 1fr));
       gap: 14px;
       margin-bottom: 18px;
     }
@@ -550,7 +550,11 @@ export const DASHBOARD_HTML = `<!doctype html>
 
     @media (max-width: 1024px) {
       .kpi-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+      .kv-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); }
       .split-2 { grid-template-columns: 1fr; }
+    }
+    @media (max-width: 560px) {
+      .kv-grid { grid-template-columns: 1fr; }
     }
     @media (max-width: 840px) {
       .app { grid-template-columns: 1fr; }
@@ -718,7 +722,7 @@ export const DASHBOARD_HTML = `<!doctype html>
           <div class="view-head">
             <div>
               <h1>Trade Ledger</h1>
-              <p>Live on-chain Arbitron trades from Arbitrum &amp; Base via free public RPCs, plus local/imported Railway CSV logs for reverted attempts and latency.</p>
+              <p>Live on-chain wins, misses, and reverts from Arbitrum &amp; Base with rival attribution (who took each gap and how), plus local/imported Railway CSV logs.</p>
             </div>
             <div class="toolbar-group">
               <button class="btn btn-primary" id="syncLedgerChainBtn">Sync Chain</button>
@@ -729,10 +733,10 @@ export const DASHBOARD_HTML = `<!doctype html>
           </div>
 
           <div class="kpi-grid" id="ledgerKpis">
-            <div class="kpi"><div class="kpi-label">Trades Loaded</div><div class="kpi-value">0</div><div class="kpi-sub">Loading on-chain trades…</div></div>
-            <div class="kpi"><div class="kpi-label">Win Rate</div><div class="kpi-value">—</div><div class="kpi-sub">0 wins / 0 sent</div></div>
+            <div class="kpi"><div class="kpi-label">Trades Loaded</div><div class="kpi-value">0</div><div class="kpi-sub">Loading on-chain attempts…</div></div>
+            <div class="kpi"><div class="kpi-label">Win Rate</div><div class="kpi-value">—</div><div class="kpi-sub">0 wins / 0 attempts</div></div>
             <div class="kpi"><div class="kpi-label">Net PnL</div><div class="kpi-value">$0.00</div><div class="kpi-sub">Gross $0.00 · Gas $0.00</div></div>
-            <div class="kpi"><div class="kpi-label">Median Gas Used</div><div class="kpi-value">—</div><div class="kpi-sub">From chain receipts</div></div>
+            <div class="kpi"><div class="kpi-label">Top Gap Taker</div><div class="kpi-value">—</div><div class="kpi-sub">Analyzing missed races</div></div>
           </div>
 
           <div class="section">
@@ -750,6 +754,7 @@ export const DASHBOARD_HTML = `<!doctype html>
                 <div class="seg" id="ledgerStatusSeg">
                   <button class="active" data-status="all">All</button>
                   <button data-status="won">Won</button>
+                  <button data-status="missed">Missed</button>
                   <button data-status="reverted">Reverted</button>
                   <button data-status="dry-run">Dry Run</button>
                 </div>
@@ -761,7 +766,7 @@ export const DASHBOARD_HTML = `<!doctype html>
                   <option value="168">Last 7d</option>
                 </select>
                 <select id="ledgerDateSelect" aria-label="Ledger UTC date" style="display:none"></select>
-                <input type="text" id="ledgerSearch" placeholder="Filter route, tx, revert…" />
+                <input type="text" id="ledgerSearch" placeholder="Filter route, tx, taker, reason…" />
               </div>
             </div>
 
@@ -1099,7 +1104,9 @@ export const DASHBOARD_HTML = `<!doctype html>
     const esc = (s) => String(s ?? '').replace(/[&<>"']/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
     const fmtUsd = (n) => {
       const v = Number(n) || 0;
-      return (v < 0 ? '-$' : '$') + Math.abs(v).toLocaleString('en-US', { minimumFractionDigits: 2, maximumFractionDigits: 2 });
+      const abs = Math.abs(v);
+      const frac = abs > 0 && abs < 0.01 ? 4 : 2;
+      return (v < 0 ? '-$' : '$') + abs.toLocaleString('en-US', { minimumFractionDigits: frac, maximumFractionDigits: frac });
     };
     const shortHash = (h) => (h && h.length > 14 ? h.slice(0, 10) + '…' + h.slice(-6) : h || '—');
 
@@ -1255,7 +1262,7 @@ export const DASHBOARD_HTML = `<!doctype html>
       const kpiLabel = useOcKpi ? 'On-Chain Trades (' + ocTrades.lookbackHours + 'h)' : 'Local Ledger Today';
       const kpiVal = useOcKpi ? ocTrades.summary.totalNetUsd : netToday;
       const kpiSub = useOcKpi
-        ? ocTrades.summary.executedCount + ' won · ' + ocTrades.summary.lifetimeTxCount + ' lifetime txs sent'
+        ? ocTrades.summary.executedCount + ' won · ' + (ocTrades.summary.missedCount || 0) + ' missed · ' + (ocTrades.summary.revertedCount || 0) + ' rev · ' + ocTrades.summary.lifetimeTxCount + ' lifetime'
         : tel.ledger.summary.wins + ' won / ' + sentToday + ' sent · ' + tel.ledger.summary.dryRuns + ' dry';
 
       document.getElementById('overviewKpis').innerHTML =
@@ -1381,17 +1388,33 @@ export const DASHBOARD_HTML = `<!doctype html>
       syncSeg('ledgerSourceSeg', 'source', state.ledgerSource === 'onchain' ? 'onchain' : 'local');
     }
 
+    function rowOutcomeKind(r) {
+      if (r.status === 'dry-run') return 'dry-run';
+      if (r.outcome === 'won' || r.outcome === 'missed' || r.outcome === 'reverted') return r.outcome;
+      if (r.status === 'included') {
+        if (!r.revert) return 'won';
+        const rev = String(r.revert || '').toLowerCase();
+        if (/gapgone|insufficientprofit|repaymentshortfall|expired|lost-race|lostrace|partialfill|insufficientoutput|statechanged/.test(rev)) return 'missed';
+        return 'reverted';
+      }
+      return 'other';
+    }
+
     function filteredLedgerRows() {
       const q = state.ledgerQuery.trim().toLowerCase();
       return state.ledgerRows.filter((r) => {
         if (state.ledgerChain !== 'all' && (r.chain || '').toLowerCase() !== state.ledgerChain) return false;
-        const isRev = r.status === 'included' && Boolean(r.revert);
-        const isWon = r.status === 'included' && !r.revert;
-        if (state.ledgerStatus === 'won' && !isWon) return false;
-        if (state.ledgerStatus === 'reverted' && !isRev) return false;
-        if (state.ledgerStatus === 'dry-run' && r.status !== 'dry-run') return false;
+        const kind = rowOutcomeKind(r);
+        if (state.ledgerStatus === 'won' && kind !== 'won') return false;
+        if (state.ledgerStatus === 'missed' && kind !== 'missed') return false;
+        if (state.ledgerStatus === 'reverted' && kind !== 'reverted') return false;
+        if (state.ledgerStatus === 'dry-run' && kind !== 'dry-run') return false;
         if (q) {
-          const hay = [r.route, r.tx, r.revert, r.reason, r.chain, r.strategy].join(' ').toLowerCase();
+          const tb = r.takenBy || {};
+          const hay = [
+            r.route, r.tx, r.revert, r.revertDetail, r.reason, r.chain, r.strategy,
+            tb.operator, tb.contract, tb.contractLabel, tb.mechanism, tb.howSummary, tb.txHash,
+          ].join(' ').toLowerCase();
           if (!hay.includes(q)) return false;
         }
         return true;
@@ -1404,13 +1427,19 @@ export const DASHBOARD_HTML = `<!doctype html>
       return Math.round(nums[Math.floor(nums.length / 2)]);
     }
 
+    function shortAddr(a) {
+      return a && a.length > 12 ? a.slice(0, 6) + '…' + a.slice(-4) : (a || '—');
+    }
+
     function renderLedger() {
       const isOc = state.ledgerSource === 'onchain';
       const oc = state.ledgerOnchainData;
       const rows = filteredLedgerRows();
-      let sent = 0, wins = 0, gross = 0, net = 0, gas = 0;
+      let sent = 0, wins = 0, missed = 0, reverted = 0, gross = 0, net = 0, gas = 0;
       const pickLand = [], assess = [], gasArr = [];
+      const takerMap = new Map();
       for (const r of rows) {
+        const kind = rowOutcomeKind(r);
         if (r.status === 'included') {
           sent++;
           const g = Number(r.grossUsd) || 0;
@@ -1418,7 +1447,15 @@ export const DASHBOARD_HTML = `<!doctype html>
           gross += g;
           net += n;
           gas += r.gasUsd !== undefined ? (Number(r.gasUsd) || 0) : (g - n);
-          if (!r.revert) wins++;
+          if (kind === 'won') wins++;
+          else if (kind === 'missed') missed++;
+          else if (kind === 'reverted') reverted++;
+          if (r.takenBy && r.takenBy.operator) {
+            const tk = r.takenBy.operator.toLowerCase();
+            const prev = takerMap.get(tk);
+            if (prev) prev.count++;
+            else takerMap.set(tk, { operator: r.takenBy.operator, label: r.takenBy.contractLabel, url: r.takenBy.explorerOperatorUrl, count: 1 });
+          }
         }
         if (r.pickToLandedMs) pickLand.push(Number(r.pickToLandedMs));
         if (r.assessMs) assess.push(Number(r.assessMs));
@@ -1428,16 +1465,19 @@ export const DASHBOARD_HTML = `<!doctype html>
       const medLand = median(pickLand);
       const medAssess = median(assess);
       const medGas = median(gasArr);
+      const topTaker = [...takerMap.values()].sort((a, b) => b.count - a.count)[0] || null;
 
       if (isOc) {
-        const arbTx = oc?.byChain?.arbitrum?.txCount ?? '—';
-        const baseTx = oc?.byChain?.base?.txCount ?? '—';
         const totalTx = oc?.summary?.lifetimeTxCount ?? '—';
+        const takerKpi = topTaker
+          ? '<div class="kpi"><div class="kpi-label">Top Gap Taker</div><div class="kpi-value" style="font-size:18px"><a class="link" href="' + esc(topTaker.url) + '" target="_blank" rel="noopener noreferrer">' + esc(shortAddr(topTaker.operator)) + '</a></div><div class="kpi-sub">' + esc(topTaker.count) + ' taken · ' + esc(topTaker.label) + '</div></div>'
+          : '<div class="kpi"><div class="kpi-label">Median Gas Used</div><div class="kpi-value">' + (medGas !== null ? esc(medGas.toLocaleString('en-US')) : '—') + '</div><div class="kpi-sub">From on-chain receipts</div></div>';
+
         document.getElementById('ledgerKpis').innerHTML =
-          '<div class="kpi"><div class="kpi-label">On-Chain Wins (' + esc(state.ledgerHours) + 'h)</div><div class="kpi-value">' + esc(rows.length) + '</div><div class="kpi-sub">Source: live RPC (Arb + Base)</div></div>' +
-          '<div class="kpi"><div class="kpi-label">Lifetime Txs Sent</div><div class="kpi-value">' + esc(totalTx) + '</div><div class="kpi-sub">Arb: ' + esc(arbTx) + ' · Base: ' + esc(baseTx) + '</div></div>' +
-          '<div class="kpi"><div class="kpi-label">Net PnL (Executed)</div><div class="kpi-value ' + (net < 0 ? 'state-err' : net > 0 ? 'state-ok' : '') + '">' + esc(fmtUsd(net)) + '</div><div class="kpi-sub">Gross ' + esc(fmtUsd(gross)) + ' · Gas ' + esc(fmtUsd(gas)) + '</div></div>' +
-          '<div class="kpi"><div class="kpi-label">Median Gas Used</div><div class="kpi-value">' + (medGas !== null ? esc(medGas.toLocaleString('en-US')) : '—') + '</div><div class="kpi-sub">From on-chain receipts</div></div>';
+          '<div class="kpi"><div class="kpi-label">On-Chain Attempts (' + esc(state.ledgerHours) + 'h)</div><div class="kpi-value">' + esc(rows.length) + '</div><div class="kpi-sub">' + esc(wins) + ' won · ' + esc(missed) + ' missed · ' + esc(reverted) + ' reverted</div></div>' +
+          '<div class="kpi"><div class="kpi-label">Win Rate</div><div class="kpi-value">' + esc(wr) + '</div><div class="kpi-sub">' + esc(wins) + ' / ' + esc(sent) + ' · ' + esc(totalTx) + ' lifetime txs</div></div>' +
+          '<div class="kpi"><div class="kpi-label">Net PnL (Incl. Miss Gas)</div><div class="kpi-value ' + (net < 0 ? 'state-err' : net > 0 ? 'state-ok' : '') + '">' + esc(fmtUsd(net)) + '</div><div class="kpi-sub">Gross ' + esc(fmtUsd(gross)) + ' · Gas ' + esc(fmtUsd(gas)) + '</div></div>' +
+          takerKpi;
 
         const errParts = Object.entries(oc?.errors || {}).map(([ch, msg]) => ch + ': ' + msg);
         const noteEl = document.getElementById('ledgerSourceNote');
@@ -1447,15 +1487,15 @@ export const DASHBOARD_HTML = `<!doctype html>
           noteEl.textContent = 'Synced ' + (oc.byChain?.arbitrum ? 'Arb #' + Number(oc.byChain.arbitrum.latestBlock).toLocaleString('en-US') : '') +
             (oc.byChain?.arbitrum && oc.byChain?.base ? ' · ' : '') +
             (oc.byChain?.base ? 'Base #' + Number(oc.byChain.base.latestBlock).toLocaleString('en-US') : '') +
-            ' · Public RPCs emit Executed winning logs only; use Tx Inspector or Import Railway CSV for reverted txs.';
+            ' · Showing recent on-chain wins, misses & reverts (up to 20 newest attempts/chain) with prior pool-taker attribution.';
         } else {
-          noteEl.textContent = state.ledgerOnchainLoading ? 'Loading live on-chain trades from Arbitrum & Base…' : '';
+          noteEl.textContent = state.ledgerOnchainLoading ? 'Scanning Arbitrum & Base nonces, revert causes, and who took each missed gap…' : '';
         }
       } else {
         document.getElementById('ledgerSourceNote').textContent = '';
         document.getElementById('ledgerKpis').innerHTML =
           '<div class="kpi"><div class="kpi-label">Filtered Rows</div><div class="kpi-value">' + esc(rows.length) + '</div><div class="kpi-sub">Source: ' + esc(state.ledgerSource) + '</div></div>' +
-          '<div class="kpi"><div class="kpi-label">Win Rate</div><div class="kpi-value">' + esc(wr) + '</div><div class="kpi-sub">' + esc(wins) + ' wins / ' + esc(sent) + ' sent</div></div>' +
+          '<div class="kpi"><div class="kpi-label">Win Rate</div><div class="kpi-value">' + esc(wr) + '</div><div class="kpi-sub">' + esc(wins) + ' won · ' + esc(missed) + ' missed · ' + esc(reverted) + ' rev</div></div>' +
           '<div class="kpi"><div class="kpi-label">Net PnL</div><div class="kpi-value ' + (net < 0 ? 'state-err' : net > 0 ? 'state-ok' : '') + '">' + esc(fmtUsd(net)) + '</div><div class="kpi-sub">Gross ' + esc(fmtUsd(gross)) + ' · Gas ' + esc(fmtUsd(gas)) + '</div></div>' +
           '<div class="kpi"><div class="kpi-label">Median Pick-to-Land</div><div class="kpi-value">' + (medLand !== null ? esc(medLand) + ' ms' : '—') + '</div><div class="kpi-sub">Assess median ' + (medAssess !== null ? esc(medAssess) + ' ms' : '—') + '</div></div>';
       }
@@ -1463,16 +1503,14 @@ export const DASHBOARD_HTML = `<!doctype html>
       const wrap = document.getElementById('ledgerTableWrap');
       if (!rows.length) {
         if (isOc && state.ledgerOnchainLoading) {
-          wrap.innerHTML = '<div class="empty"><strong>Scanning Arbitrum &amp; Base on-chain…</strong><p>Reading Executed logs and wallet nonces from free public RPCs.</p></div>';
+          wrap.innerHTML = '<div class="empty"><strong>Scanning Arbitrum &amp; Base on-chain…</strong><p>Locating recent wallet nonces, replaying reverts, and matching prior pool swaps to see who took each missed gap.</p></div>';
           return;
         }
-        const emptyTitle = isOc && state.ledgerStatus === 'reverted'
-          ? 'Reverted txs need a tx hash or Railway CSV'
-          : isOc
-            ? 'No executed winning trades in the last ' + esc(state.ledgerHours) + 'h'
-            : 'No ledger trades for this filter';
+        const emptyTitle = isOc
+          ? 'No ' + (state.ledgerStatus === 'all' ? 'on-chain attempts' : state.ledgerStatus + ' trades') + ' in the last ' + esc(state.ledgerHours) + 'h'
+          : 'No ledger trades for this filter';
         const emptyBody = isOc
-          ? 'Free public RPCs expose Executed event logs (winning fills) and lifetime tx nonces. To inspect reverted attempts, paste a tx hash in Tx Inspector or import a Railway CSV.'
+          ? 'Try expanding the lookback window to 72h or 7d, switching status filter to All, or importing a Railway CSV.'
           : 'Point LEDGER_DIR or CB_STATE_DIR at your local trade CSVs, or import a trades-YYYY-MM-DD.csv file downloaded from Railway to inspect PnL and latency right here.';
         wrap.innerHTML =
           '<div class="empty">' +
@@ -1495,38 +1533,93 @@ export const DASHBOARD_HTML = `<!doctype html>
         return;
       }
 
-      wrap.innerHTML =
-        '<table><thead><tr>' +
-          '<th>Time (UTC)</th><th>Chain</th><th>Outcome</th><th>Route</th><th class="num">' + (isOc ? 'Gross' : 'Size') + '</th><th class="num">Net USD</th><th class="num">Gas</th><th class="num">' + (isOc ? 'Gwei' : 'Assess') + '</th><th>Tx</th>' +
-        '</tr></thead><tbody>' +
-        rows.slice().reverse().slice(0, 200).map((r) => {
-          const outcome = r.status === 'dry-run'
-            ? '<span style="color:var(--muted)">Dry Run</span>'
-            : r.revert
-              ? '<span class="state-warn">' + esc(r.revert) + '</span>'
-              : '<span class="state-ok">Won</span>';
-          const txCell = r.tx
-            ? '<button class="btn btn-secondary" style="min-height:28px;padding:2px 8px;font-family:var(--mono);font-size:11px" data-inspect-chain="' + esc(r.chain) + '" data-inspect-tx="' + esc(r.tx) + '">' + esc(shortHash(r.tx)) + '</button>'
-            : '—';
-          const sizeOrGross = isOc
-            ? (r.grossUsd !== undefined ? esc(fmtUsd(r.grossUsd)) : '—')
-            : (r.amountUsd ? esc(fmtUsd(r.amountUsd)) : '—');
-          const latencyOrGwei = isOc
-            ? (r.gasGwei !== undefined ? esc(Number(r.gasGwei).toFixed(3)) : '—')
-            : (r.assessMs ? esc(r.assessMs) + ' ms' : '—');
-          return '<tr>' +
-            '<td class="mono">' + esc((r.time || '').slice(5, 19).replace('T', ' ') || (r.block ? '#' + r.block : '—')) + '</td>' +
-            '<td class="' + (r.chain === 'base' ? 'chain-base' : r.chain === 'arbitrum' ? 'chain-arb' : '') + '">' + esc(r.chain || '—') + '</td>' +
-            '<td>' + outcome + '</td>' +
-            '<td class="mono" style="font-size:12px">' + esc(r.route || '—') + '</td>' +
-            '<td class="num">' + sizeOrGross + '</td>' +
-            '<td class="num ' + (Number(r.netUsd) < 0 ? 'state-err' : Number(r.netUsd) > 0 ? 'state-ok' : '') + '">' + esc(fmtUsd(r.netUsd)) + '</td>' +
-            '<td class="num">' + (r.gasUsed ? esc(Number(r.gasUsed).toLocaleString('en-US')) : '—') + '</td>' +
-            '<td class="num">' + latencyOrGwei + '</td>' +
-            '<td>' + txCell + '</td>' +
-          '</tr>';
-        }).join('') +
-        '</tbody></table>';
+      if (isOc) {
+        wrap.innerHTML =
+          '<table><thead><tr>' +
+            '<th>Time (UTC)</th><th>Chain</th><th>Outcome</th><th>Route</th><th class="num">Net USD</th><th>Taken By (Who)</th><th>How (Method &amp; Timing)</th><th>Tx</th>' +
+          '</tr></thead><tbody>' +
+          rows.slice().reverse().slice(0, 200).map((r) => {
+            const kind = rowOutcomeKind(r);
+            const outcomeHtml = kind === 'won'
+              ? '<span class="state-ok">Won</span>'
+              : kind === 'missed'
+                ? '<span class="state-warn">Missed</span>' + (r.revert ? '<div class="mono" style="font-size:11px;color:var(--muted)">' + esc(r.revert) + '</div>' : '')
+                : '<span class="state-err">Reverted</span>' + (r.revert ? '<div class="mono" style="font-size:11px;color:var(--muted)">' + esc(r.revert) + '</div>' : '');
+
+            const tb = r.takenBy;
+            let whoHtml = '<span style="color:var(--dim)">—</span>';
+            let howHtml = '<span style="color:var(--dim)">—</span>';
+            if (kind === 'won') {
+              whoHtml = '<span class="state-ok">You (Arbitron)</span>';
+              howHtml = '<span class="mono" style="font-size:11px;color:var(--muted)">' + esc(r.flashSource || 'FLASH') + ' · ' + (r.gasGwei !== undefined ? esc(Number(r.gasGwei).toFixed(3)) + ' gwei' : '') + '</span>';
+            } else if (tb) {
+              const kindBadge = tb.kind === 'rival-arb'
+                ? '<span class="state-warn" style="font-size:11px">Rival Arb</span>'
+                : tb.kind === 'self-arb'
+                  ? '<span class="state-ok" style="font-size:11px">Self</span>'
+                  : '<span style="color:var(--muted);font-size:11px">Order Flow</span>';
+              whoHtml =
+                '<div><a class="link mono" style="font-size:12px" href="' + esc(tb.explorerOperatorUrl) + '" target="_blank" rel="noopener noreferrer">' + esc(shortAddr(tb.operator)) + '</a> ' + kindBadge + '</div>' +
+                '<div style="font-size:11px;color:var(--muted)">' + esc(tb.contractLabel) + '</div>';
+              howHtml =
+                '<div style="font-size:12px;color:var(--text)">' + esc(tb.mechanism) + '</div>' +
+                '<div class="mono" style="font-size:11px;color:var(--muted)">' + esc(tb.timingDelta) + ' · ' + esc(tb.gasComparison) +
+                ' · <a class="link" href="' + esc(tb.explorerTxUrl) + '" target="_blank" rel="noopener noreferrer">Winner tx ↗</a></div>';
+            } else {
+              whoHtml = '<span style="color:var(--muted);font-size:12px">No prior pool swap</span>';
+              howHtml = '<div style="font-size:11px;color:var(--muted)">' + esc(r.revertDetail || 'Gap gone or state changed before inclusion') + '</div>';
+            }
+
+            const txCell = r.tx
+              ? '<button class="btn btn-secondary" style="min-height:28px;padding:2px 8px;font-family:var(--mono);font-size:11px" data-inspect-chain="' + esc(r.chain) + '" data-inspect-tx="' + esc(r.tx) + '">' + esc(shortHash(r.tx)) + '</button>'
+              : '—';
+            const netSub = kind === 'won'
+              ? 'Gross ' + fmtUsd(r.grossUsd)
+              : 'Gas ' + fmtUsd(-(Number(r.gasUsd) || 0));
+
+            return '<tr>' +
+              '<td class="mono" style="white-space:nowrap">' + esc((r.time || '').slice(5, 19).replace('T', ' ') || (r.block ? '#' + r.block : '—')) + '</td>' +
+              '<td class="' + (r.chain === 'base' ? 'chain-base' : r.chain === 'arbitrum' ? 'chain-arb' : '') + '">' + esc(r.chain || '—') + '</td>' +
+              '<td>' + outcomeHtml + '</td>' +
+              '<td class="mono" style="font-size:12px">' + esc(r.route || '—') + (r.flashSource && r.flashSource !== 'NONE' ? '<div style="font-size:11px;color:var(--dim)">' + esc(r.flashSource) + '</div>' : '') + '</td>' +
+              '<td class="num"><div class="' + (Number(r.netUsd) < 0 ? 'state-err' : Number(r.netUsd) > 0 ? 'state-ok' : '') + '">' + esc(fmtUsd(r.netUsd)) + '</div><div style="font-size:11px;color:var(--dim)">' + esc(netSub) + '</div></td>' +
+              '<td>' + whoHtml + '</td>' +
+              '<td style="max-width:340px">' + howHtml + '</td>' +
+              '<td>' + txCell + '</td>' +
+            '</tr>';
+          }).join('') +
+          '</tbody></table>';
+      } else {
+        wrap.innerHTML =
+          '<table><thead><tr>' +
+            '<th>Time (UTC)</th><th>Chain</th><th>Outcome</th><th>Route</th><th class="num">Size</th><th class="num">Net USD</th><th class="num">Gas</th><th class="num">Assess</th><th>Tx</th>' +
+          '</tr></thead><tbody>' +
+          rows.slice().reverse().slice(0, 200).map((r) => {
+            const kind = rowOutcomeKind(r);
+            const outcome = kind === 'dry-run'
+              ? '<span style="color:var(--muted)">Dry Run</span>'
+              : kind === 'missed'
+                ? '<span class="state-warn">Missed · ' + esc(r.revert) + '</span>'
+                : kind === 'reverted'
+                  ? '<span class="state-err">' + esc(r.revert || 'Reverted') + '</span>'
+                  : '<span class="state-ok">Won</span>';
+            const txCell = r.tx
+              ? '<button class="btn btn-secondary" style="min-height:28px;padding:2px 8px;font-family:var(--mono);font-size:11px" data-inspect-chain="' + esc(r.chain) + '" data-inspect-tx="' + esc(r.tx) + '">' + esc(shortHash(r.tx)) + '</button>'
+              : '—';
+            return '<tr>' +
+              '<td class="mono">' + esc((r.time || '').slice(5, 19).replace('T', ' ') || (r.block ? '#' + r.block : '—')) + '</td>' +
+              '<td class="' + (r.chain === 'base' ? 'chain-base' : r.chain === 'arbitrum' ? 'chain-arb' : '') + '">' + esc(r.chain || '—') + '</td>' +
+              '<td>' + outcome + '</td>' +
+              '<td class="mono" style="font-size:12px">' + esc(r.route || '—') + '</td>' +
+              '<td class="num">' + (r.amountUsd ? esc(fmtUsd(r.amountUsd)) : '—') + '</td>' +
+              '<td class="num ' + (Number(r.netUsd) < 0 ? 'state-err' : Number(r.netUsd) > 0 ? 'state-ok' : '') + '">' + esc(fmtUsd(r.netUsd)) + '</td>' +
+              '<td class="num">' + (r.gasUsed ? esc(Number(r.gasUsed).toLocaleString('en-US')) : '—') + '</td>' +
+              '<td class="num">' + (r.assessMs ? esc(r.assessMs) + ' ms' : '—') + '</td>' +
+              '<td>' + txCell + '</td>' +
+            '</tr>';
+          }).join('') +
+          '</tbody></table>';
+      }
 
       wrap.querySelectorAll('[data-inspect-tx]').forEach((btn) => {
         btn.addEventListener('click', () => {
@@ -1574,8 +1667,27 @@ export const DASHBOARD_HTML = `<!doctype html>
     document.getElementById('exportCsvBtn').addEventListener('click', () => {
       const rows = filteredLedgerRows();
       if (!rows.length) { notify('No rows to export'); return; }
-      const cols = Object.keys(rows[0]);
-      const lines = [cols.join(','), ...rows.map((r) => cols.map((c) => '"' + String(r[c] ?? '').replace(/"/g, '""') + '"').join(','))];
+      const flat = rows.map((r) => {
+        const tb = r.takenBy || null;
+        const out = { ...r };
+        delete out.takenBy;
+        if (tb) {
+          out.takenByOperator = tb.operator;
+          out.takenByContract = tb.contractLabel;
+          out.takenByKind = tb.kind;
+          out.takenByTx = tb.txHash;
+          out.takenByHow = tb.howSummary;
+        } else {
+          out.takenByOperator = '';
+          out.takenByContract = '';
+          out.takenByKind = '';
+          out.takenByTx = '';
+          out.takenByHow = '';
+        }
+        return out;
+      });
+      const cols = Object.keys(flat[0]);
+      const lines = [cols.join(','), ...flat.map((r) => cols.map((c) => '"' + String(r[c] ?? '').replace(/"/g, '""') + '"').join(','))];
       const blob = new Blob([lines.join('\\n')], { type: 'text/csv;charset=utf-8' });
       const a = document.createElement('a');
       a.href = URL.createObjectURL(blob);
@@ -1701,6 +1813,23 @@ export const DASHBOARD_HTML = `<!doctype html>
 
         if (d.revertClass) {
           html += '<div class="panel" style="margin-bottom:16px"><strong>Revert Analysis:</strong> <span class="mono">' + esc(d.revertClass.why) + '</span></div>';
+        }
+
+        if (d.takenBy) {
+          const tb = d.takenBy;
+          html +=
+            '<div class="panel" style="margin-bottom:16px">' +
+              '<div class="section-head" style="margin-bottom:12px"><h2>Who Took This Gap &amp; How</h2>' +
+              '<span class="' + (tb.kind === 'rival-arb' ? 'state-warn' : 'mono') + '">' + esc(tb.kind === 'rival-arb' ? 'Rival Atomic Arb' : tb.kind === 'self-arb' ? 'Self' : 'Order Flow / Swap') + '</span></div>' +
+              '<div class="kv-grid" style="margin-bottom:0">' +
+                '<div class="kv-item"><div class="k">Operator (Who)</div><div class="v"><a class="link" href="' + esc(tb.explorerOperatorUrl) + '" target="_blank" rel="noopener noreferrer">' + esc(shortAddr(tb.operator)) + '</a></div></div>' +
+                '<div class="kv-item"><div class="k">Bot / Router Contract</div><div class="v">' + esc(tb.contractLabel) + '</div></div>' +
+                '<div class="kv-item"><div class="k">Execution Method</div><div class="v" style="font-size:13px">' + esc(tb.mechanism) + '</div></div>' +
+                '<div class="kv-item"><div class="k">Timing Advantage</div><div class="v" style="font-size:13px">' + esc(tb.timingDelta) + '</div></div>' +
+                '<div class="kv-item"><div class="k">Gas Comparison</div><div class="v" style="font-size:13px">' + esc(tb.gasComparison) + '</div></div>' +
+                '<div class="kv-item"><div class="k">Winning Tx</div><div class="v"><a class="link" href="' + esc(tb.explorerTxUrl) + '" target="_blank" rel="noopener noreferrer">' + esc(shortHash(tb.txHash)) + ' ↗</a></div></div>' +
+              '</div>' +
+            '</div>';
         }
 
         if (d.plan) {

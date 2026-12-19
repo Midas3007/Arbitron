@@ -204,9 +204,10 @@ const engineSchema = z.object({
   FEED_FAST_SEND: bool.default(true),
   /**
    * Pure zero-RPC local feed prediction: decode sequencer feed swaps locally and never call
-   * eth_simulateV1 on the RPC. Ideal on free RPCs that don't support eth_simulateV1 or rate-limit.
+   * eth_simulateV1 on the RPC. Defaults to true so Arbitrum feed trading uses 0 Alchemy CUs
+   * (set FEED_LOCAL_ONLY=false only if you want paid eth_simulateV1 fallback for aggregator txs).
    */
-  FEED_LOCAL_ONLY: bool.default(false),
+  FEED_LOCAL_ONLY: bool.default(true),
   /**
    * Skip pre-flight eth_call simulation on block-triggered opportunities too (sends on exact local
    * math with on-chain price checks + minProfit floor, bounded by FEED_FAST_MAX_REVERT_USD_PER_DAY).
@@ -219,9 +220,13 @@ const engineSchema = z.object({
   FAST_SEND_ALLOW_UNCHECKED: bool.default(false),
   /** Feed swaps replayed at once; more are skipped while busy (14 Dec: ~1/3 skipped at 4). */
   FEED_MAX_IN_FLIGHT: z.coerce.number().int().min(1).max(64).default(12),
+  /** Hard rate cap on paid eth_simulateV1 fallback calls/min when FEED_LOCAL_ONLY=false (0 = unlimited). */
+  FEED_MAX_SIMS_PER_MIN: z.coerce.number().int().min(0).max(600).default(15),
   FEED_FAST_MAX_REVERT_USD_PER_DAY: z.coerce.number().min(0).max(100).default(0.5),
-  /** Open a separate chain-wide swap WebSocket for RaceMeter (false saves ~90% WS load on free RPCs). */
-  RACE_SWAP_STREAM: bool.default(true),
+  /** Open a separate chain-wide swap WebSocket for RaceMeter (false by default to avoid heavy WS load). */
+  RACE_SWAP_STREAM: bool.default(false),
+  /** Allow metered provider WebSockets (Alchemy/Infura/QuickNode) for ChainWatcher; false diverts to free public WSS. */
+  ALLOW_METERED_WS: bool.default(false),
   /** Receipt reads per minute for the race meter (it never competes with trading beyond this). */
   RACE_MAX_RECEIPTS_PER_MIN: z.coerce.number().int().min(1).max(3_000).default(120),
   /** Rival fills at or above this gross USD get a missed-gap record. */

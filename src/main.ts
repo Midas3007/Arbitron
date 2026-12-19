@@ -26,7 +26,7 @@ import { MorphoWorker } from './workers/morphoWorker.js';
 import { OpL1FeeCache } from './core/gas.js';
 import { makeKillSwitch } from './core/killSwitch.js';
 import { NonceManager } from './core/nonceManager.js';
-import { makePublicClient, makeTieredClients, mergeTxUrls, SEQUENCER_TX_URLS, startSequencerWarmer } from './core/rpc.js';
+import { makePublicClient, makeTieredClients, mergeTxUrls, selectWatcherWsUrls, SEQUENCER_TX_URLS, startSequencerWarmer } from './core/rpc.js';
 import { RpcBudgetTracker } from './core/rpcBudget.js';
 import { TxBroadcaster, type ExecutionRequest } from './core/txBroadcaster.js';
 import { Engine, type Submitter } from './engine/engine.js';
@@ -87,7 +87,18 @@ async function startChain(key: ChainKey, env: EngineEnv, log: Logger, alerter: A
   const client = rpc.critical;
   const scanClient = rpc.scan;
   const bgClient = rpc.background;
-  const secondaryWs = rt.wsUrls.length > 0 ? rt.wsUrls[rt.wsUrls.length - 1] : undefined;
+  const wsSelection = selectWatcherWsUrls(key, rt.wsUrls, {
+    allowMeteredWs: env.ALLOW_METERED_WS,
+    includeDefaultPublic: env.RPC_INCLUDE_PUBLIC_FALLBACKS,
+  });
+  const watcherWsUrls = wsSelection.wsUrls;
+  const secondaryWs = wsSelection.raceSwapWs;
+  if (wsSelection.strippedMetered > 0) {
+    clog.info(
+      { strippedMeteredWs: wsSelection.strippedMetered, publicWsFeeds: watcherWsUrls.length },
+      'metered WebSocket(s) diverted to free public WS feeds to protect CU quota (set ALLOW_METERED_WS=true to override)',
+    );
+  }
   // Only what the deployed executor allows: registry additions wait for the owner's setTokens /
   // setVenue call, then go live on the next restart.
   const gate = await applyExecutorGate(bgClient, rt.executor, TOKENS[key], getProtocols(key));
@@ -136,7 +147,7 @@ async function startChain(key: ChainKey, env: EngineEnv, log: Logger, alerter: A
     reconcileMs: env.RECONCILE_MS,
     reconcileFullMs: env.RECONCILE_FULL_MS,
     makeFeeds: (handlers) => {
-      const feeds: Feed[] = rt.wsUrls.map(
+      const feeds: Feed[] = watcherWsUrls.map(
         (url, i) => new WsFeed({ url, label: `ws${i}`, handlers, logger: clog, staleMs: Math.max(cfg.maxHeadAgeMs, 3_000) }),
       );
       if (feeds.length === 0) {
@@ -375,6 +386,7 @@ async function startChain(key: ChainKey, env: EngineEnv, log: Logger, alerter: A
         localDecoder,
         localOnly: env.FEED_LOCAL_ONLY,
         maxInFlight: env.FEED_MAX_IN_FLIGHT,
+        maxSimsPerMin: env.FEED_MAX_SIMS_PER_MIN,
         logger: clog.child({ part: 'feed-trading' }),
       });
     }

@@ -119,13 +119,56 @@ describe('feed trading: speculative pool state', () => {
     expect(rpcCalls[0]!.method).toBe('eth_simulateV1');
     const payload = (rpcCalls[0]!.params as unknown[])[0] as {
       validation?: boolean;
-      blockStateCalls: { blockOverrides?: { baseFeePerGas?: string }; calls: { maxFeePerGas?: string; maxPriorityFeePerGas?: string }[] }[];
+      blockStateCalls: {
+        blockOverrides?: { baseFeePerGas?: string };
+        stateOverrides?: Record<string, { balance?: string }>;
+        calls: { maxFeePerGas?: string; maxPriorityFeePerGas?: string }[];
+      }[];
     };
     expect(payload.validation).toBe(false);
     expect(payload.blockStateCalls[0]!.blockOverrides?.baseFeePerGas).toBe('0x0');
+    expect(Object.keys(payload.blockStateCalls[0]!.stateOverrides ?? {})).toHaveLength(1);
     expect(payload.blockStateCalls[0]!.calls[0]!.maxFeePerGas).toBe('0x0');
     expect(payload.blockStateCalls[0]!.calls[0]!.maxPriorityFeePerGas).toBe('0x0');
     expect(s.stats.simulated).toBe(1);
     expect(s.stats.rpcErrors).toBe(0);
+  });
+
+  it('enforces maxSimsPerMin sliding-window cap on paid eth_simulateV1 fallback calls', async () => {
+    let now = 1_000_000;
+    let simCount = 0;
+    const s = new FeedSpeculator({
+      client: {} as never,
+      logger: nullLogger,
+      watcher: { applySpeculative: () => [] },
+      maxSimsPerMin: 2,
+      clock: () => now,
+      simulate: async () => {
+        simCount++;
+        return { ok: true, logs: [] };
+      },
+    });
+    const { privateKeyToAccount } = await import('viem/accounts');
+    const raw = await privateKeyToAccount(`0x${'11'.repeat(32)}`).signTransaction({
+      chainId: 42161,
+      type: 'eip1559',
+      to: `0x${'cc'.repeat(20)}`,
+      data: '0x1234',
+      nonce: 0,
+      gas: 200_000n,
+      maxFeePerGas: 1n,
+      maxPriorityFeePerGas: 0n,
+    });
+    const rawBytes = Buffer.from(raw.slice(2), 'hex');
+    await s.onFlagged({ seq: 1, hash: `0x${'01'.repeat(32)}`, raw: rawBytes });
+    await s.onFlagged({ seq: 2, hash: `0x${'02'.repeat(32)}`, raw: rawBytes });
+    await s.onFlagged({ seq: 3, hash: `0x${'03'.repeat(32)}`, raw: rawBytes });
+    expect(simCount).toBe(2);
+    expect(s.stats.dropped).toBe(1);
+
+    // After 60s window slides past, next simulation is allowed again
+    now += 61_000;
+    await s.onFlagged({ seq: 4, hash: `0x${'04'.repeat(32)}`, raw: rawBytes });
+    expect(simCount).toBe(3);
   });
 });

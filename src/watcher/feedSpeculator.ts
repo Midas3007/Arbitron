@@ -35,6 +35,8 @@ export interface FeedSpeculatorOptions {
   localOnly?: boolean;
   /** Simulations in flight at once; flagged txs beyond this are dropped (counted). */
   maxInFlight?: number;
+  /** Hard cap on eth_simulateV1 RPC calls per 60s window (0 = unlimited). Protects paid CU quotas. */
+  maxSimsPerMin?: number;
   /** Re-read a speculatively updated pool if its real logs haven't arrived after this long. */
   ttlMs?: number;
   clock?: () => number;
@@ -67,6 +69,7 @@ export class FeedSpeculator {
   };
   private inFlight = 0;
   private simMs: number[] = [];
+  private simTimestamps: number[] = [];
   private rpcSimUnsupported = false;
   private consecutiveUnsupported = 0;
   private readonly clock: () => number;
@@ -126,6 +129,16 @@ export class FeedSpeculator {
       this.stats.dropped++;
       return;
     }
+    const cap = this.o.maxSimsPerMin ?? 0;
+    if (cap > 0) {
+      const cutoff = t0 - 60_000;
+      while (this.simTimestamps.length && this.simTimestamps[0]! < cutoff) this.simTimestamps.shift();
+      if (this.simTimestamps.length >= cap) {
+        this.stats.dropped++;
+        return;
+      }
+      this.simTimestamps.push(t0);
+    }
     this.inFlight++;
     try {
       let tx: PendingTx;
@@ -175,6 +188,9 @@ export class FeedSpeculator {
       blocks: [
         {
           blockOverrides: { baseFeePerGas: 0n },
+          // Top up the simulated swapper's virtual ETH balance so eth_simulateV1 never fails
+          // with "total cost (gas * gas fee + value) exceeds balance" when RPC head lags behind feed.
+          stateOverrides: tx.from && tx.from !== zeroAddress ? [{ address: tx.from, balance: 10n ** 22n }] : undefined,
           calls: [
             {
               account: tx.from,
