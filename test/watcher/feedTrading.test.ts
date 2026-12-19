@@ -79,4 +79,53 @@ describe('feed trading: speculative pool state', () => {
     await s.onFlagged({ seq: 1, hash: `0x${'dd'.repeat(32)}`, raw: Buffer.from(raw.slice(2), 'hex') });
     expect(s.summaryLine()).toContain('NOT WORKING');
   });
+
+  it('default eth_simulateV1 call disables validation and zeroes gas fees so low-ETH senders still simulate', async () => {
+    const rpcCalls: { method: string; params: unknown }[] = [];
+    const mockClient = {
+      request: async (req: { method: string; params: unknown }) => {
+        rpcCalls.push(req);
+        return [
+          {
+            number: '0x64',
+            hash: `0x${'00'.repeat(32)}`,
+            timestamp: '0x65000000',
+            gasLimit: '0x1c9c380',
+            gasUsed: '0x5208',
+            baseFeePerGas: '0x0',
+            calls: [{ status: '0x1', gasUsed: '0x5208', returnData: '0x', logs: [] }],
+          },
+        ];
+      },
+    };
+    const s = new FeedSpeculator({
+      client: mockClient as never,
+      logger: nullLogger,
+      watcher: { applySpeculative: () => [] },
+    });
+    const { privateKeyToAccount } = await import('viem/accounts');
+    const raw = await privateKeyToAccount(`0x${'11'.repeat(32)}`).signTransaction({
+      chainId: 42161,
+      type: 'eip1559',
+      to: `0x${'cc'.repeat(20)}`,
+      data: '0x1234',
+      nonce: 0,
+      gas: 300_000n,
+      maxFeePerGas: 10_000_000_000n,
+      maxPriorityFeePerGas: 1_000_000_000n,
+    });
+    await s.onFlagged({ seq: 1, hash: `0x${'dd'.repeat(32)}`, raw: Buffer.from(raw.slice(2), 'hex') });
+    expect(rpcCalls).toHaveLength(1);
+    expect(rpcCalls[0]!.method).toBe('eth_simulateV1');
+    const payload = (rpcCalls[0]!.params as unknown[])[0] as {
+      validation?: boolean;
+      blockStateCalls: { blockOverrides?: { baseFeePerGas?: string }; calls: { maxFeePerGas?: string; maxPriorityFeePerGas?: string }[] }[];
+    };
+    expect(payload.validation).toBe(false);
+    expect(payload.blockStateCalls[0]!.blockOverrides?.baseFeePerGas).toBe('0x0');
+    expect(payload.blockStateCalls[0]!.calls[0]!.maxFeePerGas).toBe('0x0');
+    expect(payload.blockStateCalls[0]!.calls[0]!.maxPriorityFeePerGas).toBe('0x0');
+    expect(s.stats.simulated).toBe(1);
+    expect(s.stats.rpcErrors).toBe(0);
+  });
 });

@@ -15,7 +15,7 @@ import { nullLogger } from '../../src/utils/logger.js';
 import { amountOut, simulatePoolSwap, type Pool } from '../../src/venues/pools.js';
 import { swapExactInWithState } from '../../src/venues/math/v3math.js';
 import { FeedSpeculator } from '../../src/watcher/feedSpeculator.js';
-import { decodeV3Path, LocalSwapDecoder } from '../../src/watcher/localSwapDecoder.js';
+import { decodeAlgebraPath, decodeV3Path, LocalSwapDecoder } from '../../src/watcher/localSwapDecoder.js';
 import { flagTx } from '../../src/watcher/sequencerFeed.js';
 import { v4PoolId } from '../../src/watcher/stateReader.js';
 import { head, makeWatcher, tok, USDC, WETH } from '../engine/helpers.js';
@@ -431,5 +431,108 @@ describe('LocalSwapDecoder & zero-RPC feed speculation', () => {
     expect(decoder.predict({ to: '0x9999999999999999999999999999999999999999', data: '0x12345678', value: 0n })).toEqual({
       kind: 'unsupported',
     });
+  });
+
+  it('decodes Camelot V3 (Algebra) exactInputSingle, exactInput packed paths, and registers its router', () => {
+    const algPath = encodePacked(['address', 'address', 'address'], [arbWeth, arbUsdc, WETH]);
+    const tokens = decodeAlgebraPath(algPath);
+    expect(tokens).toHaveLength(3);
+    expect(decodeAlgebraPath('0x1234')).toBeNull();
+
+    const camelotFactory = protocols.camelotV3!.factory;
+    const camelotRouter = protocols.camelotV3!.swapRouter;
+    const basePool = makeV3Pool('0x4444444444444444444444444444444444444444' as Address, arbWeth, arbUsdc, 0, camelotFactory);
+    const algPool: Pool = {
+      ...basePool,
+      meta: { ...basePool.meta, kind: 'algebra', venue: VENUE.ALGEBRA, feeTier: 0 },
+      state: { ...(basePool.state as Extract<Pool['state'], { type: 'cl' }>), fee: 500n, fee0to1: 500n, fee1to0: 500n },
+    };
+    const decoder = new LocalSwapDecoder([algPool], protocols, arbWeth);
+    expect(decoder.knownRoutersNoPrefix().has(camelotRouter.toLowerCase().slice(2))).toBe(true);
+
+    const ALG_ABI = parseAbi([
+      'function exactInputSingle((address tokenIn, address tokenOut, address recipient, uint256 deadline, uint256 amountIn, uint256 amountOutMinimum, uint160 limitSqrtPrice) params)',
+      'function exactInput((bytes path, address recipient, uint256 deadline, uint256 amountIn, uint256 amountOutMinimum) params)',
+    ]);
+    const amountIn = 3n * 10n ** 19n;
+    const singleData = encodeFunctionData({
+      abi: ALG_ABI,
+      functionName: 'exactInputSingle',
+      args: [
+        {
+          tokenIn: algPool.meta.token0,
+          tokenOut: algPool.meta.token1,
+          recipient: '0x3333333333333333333333333333333333333333',
+          deadline: 9999999999n,
+          amountIn,
+          amountOutMinimum: 1n,
+          limitSqrtPrice: 0n,
+        },
+      ],
+    });
+    const res1 = decoder.predict({ to: camelotRouter, data: singleData, value: 0n });
+    expect(res1.kind).toBe('predicted');
+    if (res1.kind === 'predicted') {
+      expect(res1.updates.get(algPool.meta.id)).toEqual(simulatePoolSwap(algPool, true, amountIn)!.nextState);
+    }
+
+    const pathData = encodeFunctionData({
+      abi: ALG_ABI,
+      functionName: 'exactInput',
+      args: [
+        {
+          path: encodePacked(['address', 'address'], [algPool.meta.token0, algPool.meta.token1]),
+          recipient: '0x3333333333333333333333333333333333333333',
+          deadline: 9999999999n,
+          amountIn,
+          amountOutMinimum: 1n,
+        },
+      ],
+    });
+    const res2 = decoder.predict({ to: camelotRouter, data: pathData, value: 0n });
+    expect(res2.kind).toBe('predicted');
+    if (res2.kind === 'predicted') {
+      expect(res2.updates.get(algPool.meta.id)).toEqual(simulatePoolSwap(algPool, true, amountIn)!.nextState);
+    }
+  });
+
+  it('decodes Aerodrome Slipstream exactInputSingle keyed by int24 tickSpacing', () => {
+    const baseProtocols = getProtocols('base');
+    const slipFactory = baseProtocols.slipstream!.factories[0]!;
+    const slipRouter = baseProtocols.slipstream!.swapRouter;
+    const basePool = makeV3Pool('0x5555555555555555555555555555555555555555' as Address, arbWeth, arbUsdc, 0, slipFactory);
+    const slipPool: Pool = {
+      ...basePool,
+      meta: { ...basePool.meta, kind: 'slipstream', venue: VENUE.SLIPSTREAM, feeTier: 0, tickSpacing: 100 },
+      state: { ...(basePool.state as Extract<Pool['state'], { type: 'cl' }>), fee: 500n, fee0to1: 500n, fee1to0: 500n, tickSpacing: 100 },
+    };
+    const decoder = new LocalSwapDecoder([slipPool], baseProtocols, arbWeth);
+    expect(decoder.knownRoutersNoPrefix().has(slipRouter.toLowerCase().slice(2))).toBe(true);
+
+    const SLIP_ABI = parseAbi([
+      'function exactInputSingle((address tokenIn, address tokenOut, int24 tickSpacing, address recipient, uint256 deadline, uint256 amountIn, uint256 amountOutMinimum, uint160 sqrtPriceLimitX96) params)',
+    ]);
+    const amountIn = 2n * 10n ** 19n;
+    const data = encodeFunctionData({
+      abi: SLIP_ABI,
+      functionName: 'exactInputSingle',
+      args: [
+        {
+          tokenIn: slipPool.meta.token0,
+          tokenOut: slipPool.meta.token1,
+          tickSpacing: 100,
+          recipient: '0x3333333333333333333333333333333333333333',
+          deadline: 9999999999n,
+          amountIn,
+          amountOutMinimum: 1n,
+          sqrtPriceLimitX96: 0n,
+        },
+      ],
+    });
+    const res = decoder.predict({ to: slipRouter, data, value: 0n });
+    expect(res.kind).toBe('predicted');
+    if (res.kind === 'predicted') {
+      expect(res.updates.get(slipPool.meta.id)).toEqual(simulatePoolSwap(slipPool, true, amountIn)!.nextState);
+    }
   });
 });

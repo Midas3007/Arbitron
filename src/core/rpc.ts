@@ -390,6 +390,37 @@ export async function sendRawTransaction(url: string, rawTx: Hex, timeoutMs = 2_
 }
 
 /**
+ * Periodically sends a tiny `eth_chainId` ping to free sequencer endpoints so Node's HTTP
+ * keep-alive pool holds warm TCP+TLS sockets (avoids 60-120 ms cold handshakes when sending
+ * after idle stretches). Only pass free public/sequencer URLs — never burns paid Alchemy CUs.
+ */
+export function startSequencerWarmer(
+  urls: readonly string[],
+  intervalMs = 15_000,
+  pingFn?: (url: string) => Promise<void>,
+): () => void {
+  const unique = [...new Set(urls.filter(Boolean))];
+  if (unique.length === 0 || intervalMs <= 0) return () => undefined;
+  const ping =
+    pingFn ??
+    (async (url: string) => {
+      await fetch(url, {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body: '{"jsonrpc":"2.0","id":1,"method":"eth_chainId","params":[]}',
+        signal: AbortSignal.timeout(2_000),
+      }).then((r) => r.body?.cancel());
+    });
+  const tick = () => {
+    for (const u of unique) void ping(u).catch(() => undefined);
+  };
+  tick();
+  const timer = setInterval(tick, intervalMs);
+  timer.unref?.();
+  return () => clearInterval(timer);
+}
+
+/**
  * Primary-first transaction broadcast (`critical` tier):
  *  - Always tries the main node (Alchemy) first even when the daily CU share is used up,
  *    unless the main node is currently in its 60-second failure cooldown.

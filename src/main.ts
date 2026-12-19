@@ -26,7 +26,7 @@ import { MorphoWorker } from './workers/morphoWorker.js';
 import { OpL1FeeCache } from './core/gas.js';
 import { makeKillSwitch } from './core/killSwitch.js';
 import { NonceManager } from './core/nonceManager.js';
-import { makePublicClient, makeTieredClients, mergeTxUrls } from './core/rpc.js';
+import { makePublicClient, makeTieredClients, mergeTxUrls, SEQUENCER_TX_URLS, startSequencerWarmer } from './core/rpc.js';
 import { RpcBudgetTracker } from './core/rpcBudget.js';
 import { TxBroadcaster, type ExecutionRequest } from './core/txBroadcaster.js';
 import { Engine, type Submitter } from './engine/engine.js';
@@ -261,6 +261,10 @@ async function startChain(key: ChainKey, env: EngineEnv, log: Logger, alerter: A
   if (revm) {
     const r = revm;
     stopExtra.push(() => r.close());
+  }
+  const seqTxUrl = SEQUENCER_TX_URLS[key];
+  if (!env.DRY_RUN && seqTxUrl) {
+    stopExtra.push(startSequencerWarmer([seqTxUrl], 15_000));
   }
   let engineRef: Engine | undefined;
   const monitor = new TradeMonitor({

@@ -637,8 +637,24 @@ export class TxBroadcaster {
     if (this.d.send) return this.d.send(rawTx);
     const publicUrls = this.d.publicTxUrls ?? [];
     const sequencer = this.d.chain.ordering !== 'public-mempool';
-    const urls = this.d.privateTxUrl ? (sequencer ? [this.d.privateTxUrl, ...publicUrls] : [this.d.privateTxUrl]) : publicUrls;
+    const rawUrls = this.d.privateTxUrl ? (sequencer ? [this.d.privateTxUrl, ...publicUrls] : [this.d.privateTxUrl]) : publicUrls;
+    const urls = [...new Set(rawUrls.filter(Boolean))];
     if (urls.length === 0) throw new Error('no submission endpoint configured');
+    // On sequencer chains (Arbitrum, Base, OP) there is no public mempool to leak to:
+    // race every configured endpoint + official sequencer in parallel so the fastest node wins.
+    if (sequencer) {
+      const budget = this.d.rpcBudget;
+      const primaryUrl = publicUrls[0];
+      const skipPrimary = Boolean(budget && primaryUrl && urls.length > 1 && budget.isPrimaryInCooldown());
+      const raceUrls = skipPrimary ? urls.filter((u) => u !== primaryUrl) : urls;
+      const hash = await Promise.any(raceUrls.map((u) => sendRawTransaction(u, rawTx)));
+      budget?.recordCall({
+        method: 'eth_sendRawTransaction',
+        target: !skipPrimary && primaryUrl ? 'main' : 'public',
+        tier: 'critical',
+      });
+      return hash;
+    }
     if (this.d.rpcBudget && !this.d.privateTxUrl && urls.length > 1) {
       return sendRawTransactionTiered({
         primaryUrl: urls[0]!,

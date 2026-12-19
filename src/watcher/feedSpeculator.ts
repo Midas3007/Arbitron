@@ -171,7 +171,23 @@ export class FeedSpeculator {
 
   private simulate = async (tx: PendingTx): Promise<{ ok: boolean; logs: Pick<RawLog, 'address' | 'topics' | 'data'>[] }> => {
     const [blk] = await simulateBlocks(this.o.client, {
-      blocks: [{ calls: [{ account: tx.from, to: tx.to, data: tx.data, value: tx.value, gas: tx.gas }] }],
+      validation: false,
+      blocks: [
+        {
+          blockOverrides: { baseFeePerGas: 0n },
+          calls: [
+            {
+              account: tx.from,
+              to: tx.to,
+              data: tx.data,
+              value: tx.value,
+              gas: tx.gas,
+              maxFeePerGas: 0n,
+              maxPriorityFeePerGas: 0n,
+            },
+          ],
+        },
+      ],
     });
     const c = blk?.calls[0];
     if (!c || c.status !== 'success') return { ok: false, logs: [] };

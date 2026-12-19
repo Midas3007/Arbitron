@@ -6,7 +6,7 @@ import { encodeFunctionResult, parseAbi, type Address, type Hex, type PublicClie
 import { CHAINS } from '../../src/config/chains.js';
 import { CircuitBreaker } from '../../src/core/circuitBreaker.js';
 import { FLASH_SOURCE, STRATEGY, VENUE, type Plan } from '../../src/core/planCodec.js';
-import { makeTieredClients, sendRawTransactionTiered, splitRpcUrls } from '../../src/core/rpc.js';
+import { makeTieredClients, sendRawTransactionTiered, splitRpcUrls, startSequencerWarmer } from '../../src/core/rpc.js';
 import { RpcBudgetTracker, daysLeftInUtcMonth } from '../../src/core/rpcBudget.js';
 import { TxBroadcaster, type BroadcasterConfig } from '../../src/core/txBroadcaster.js';
 import { nullLogger } from '../../src/utils/logger.js';
@@ -452,5 +452,20 @@ describe('RpcBudgetTracker & tiered failover routing', () => {
     const local = splitRpcUrls('arbitrum', ['http://127.0.0.1:8545']);
     expect(local.primaryUrl).toBe('http://127.0.0.1:8545');
     expect(local.publicUrls).toEqual([]);
+  });
+
+  it('startSequencerWarmer deduplicates URLs, pings immediately on interval, ignores errors, and stops cleanly', async () => {
+    const pings: string[] = [];
+    const stop = startSequencerWarmer([PUB_A, PUB_A, PUB_B, ''], 25, async (url) => {
+      pings.push(url);
+      if (url === PUB_B) throw new Error('transient timeout');
+    });
+    expect(pings).toEqual([PUB_A, PUB_B]);
+    await new Promise((r) => setTimeout(r, 40));
+    expect(pings.length).toBeGreaterThanOrEqual(4);
+    stop();
+    const countAfterStop = pings.length;
+    await new Promise((r) => setTimeout(r, 40));
+    expect(pings.length).toBe(countAfterStop);
   });
 });

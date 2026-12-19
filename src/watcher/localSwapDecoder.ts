@@ -46,9 +46,13 @@ const ROUTER_ABI = parseAbi([
   'function exactInputSingle((address tokenIn, address tokenOut, uint24 fee, address recipient, uint256 amountIn, uint256 amountOutMinimum, uint160 sqrtPriceLimitX96) params)',
   // SwapRouter v1 exactInputSingle (8 fields, with deadline)
   'function exactInputSingle((address tokenIn, address tokenOut, uint24 fee, address recipient, uint256 deadline, uint256 amountIn, uint256 amountOutMinimum, uint160 sqrtPriceLimitX96) params)',
+  // Camelot V3 / Algebra exactInputSingle (7 fields, dynamic fee — no fee param)
+  'function exactInputSingle((address tokenIn, address tokenOut, address recipient, uint256 deadline, uint256 amountIn, uint256 amountOutMinimum, uint160 limitSqrtPrice) params)',
+  // Aerodrome Slipstream exactInputSingle (8 fields, keyed by int24 tickSpacing instead of uint24 fee)
+  'function exactInputSingle((address tokenIn, address tokenOut, int24 tickSpacing, address recipient, uint256 deadline, uint256 amountIn, uint256 amountOutMinimum, uint160 sqrtPriceLimitX96) params)',
   // SwapRouter02 exactInput (4 fields)
   'function exactInput((bytes path, address recipient, uint256 amountIn, uint256 amountOutMinimum) params)',
-  // SwapRouter v1 exactInput (5 fields, with deadline)
+  // SwapRouter v1 / Algebra exactInput (5 fields, with deadline)
   'function exactInput((bytes path, address recipient, uint256 deadline, uint256 amountIn, uint256 amountOutMinimum) params)',
   // SwapRouter02 V2 swap
   'function swapExactTokensForTokens(uint256 amountIn, uint256 amountOutMin, address[] path, address to)',
@@ -56,7 +60,7 @@ const ROUTER_ABI = parseAbi([
   'function swapExactTokensForTokens(uint256 amountIn, uint256 amountOutMin, address[] path, address to, uint256 deadline)',
   'function swapExactETHForTokens(uint256 amountOutMin, address[] path, address to, uint256 deadline)',
   'function swapExactTokensForETH(uint256 amountIn, uint256 amountOutMin, address[] path, address to, uint256 deadline)',
-  // Direct V3-style pool swap
+  // Direct V3-style / Algebra pool swap
   'function swap(address recipient, bool zeroForOne, int256 amountSpecified, uint160 sqrtPriceLimitX96, bytes data)',
 ]);
 
@@ -153,6 +157,17 @@ export function decodeV3Path(path: Hex): V3Hop[] | null {
   return hops;
 }
 
+/** Decodes a packed Algebra/Camelot V3 path: token0 (20B) + token1 (20B) [+ token2 (20B)...]. */
+export function decodeAlgebraPath(path: Hex): Address[] | null {
+  const hex = path.slice(2);
+  if (hex.length < 80 || hex.length % 40 !== 0) return null;
+  const tokens: Address[] = [];
+  for (let off = 0; off < hex.length; off += 40) {
+    tokens.push(`0x${hex.slice(off, off + 40)}` as Address);
+  }
+  return tokens;
+}
+
 export class LocalSwapDecoder {
   private readonly byAddr = new Map<string, Pool>();
   private readonly byV4 = new Map<string, Pool>();
@@ -160,12 +175,18 @@ export class LocalSwapDecoder {
   private readonly v3ByVenue = new Map<string, Pool>();
   /** `${t0}:${t1}:${fee}` -> Pool[] (fallback when router isn't explicitly mapped) */
   private readonly v3ByPairFee = new Map<string, Pool[]>();
+  /** `${venueKey}:${t0}:${t1}` -> Pool (Algebra / Camelot V3 — 1 dynamic-fee pool per pair) */
+  private readonly algebraByVenue = new Map<string, Pool>();
+  /** `${t0}:${t1}` -> Pool[] */
+  private readonly algebraByPair = new Map<string, Pool[]>();
   /** `${venueKey}:${t0}:${t1}` -> Pool */
   private readonly v2ByVenue = new Map<string, Pool>();
   /** `${t0}:${t1}` -> Pool[] */
   private readonly v2ByPair = new Map<string, Pool[]>();
   /** router address -> preferred V3 venueKey (factory/deployer) */
   private readonly routerToV3Venue = new Map<string, string>();
+  /** router address -> preferred Algebra venueKey (factory) */
+  private readonly routerToAlgebraVenue = new Map<string, string>();
   /** router address -> preferred V2 venueKey (factory) */
   private readonly routerToV2Venue = new Map<string, string>();
   private readonly weth: string;
@@ -197,6 +218,10 @@ export class LocalSwapDecoder {
     mapV3Router(protocols.pancakeV3?.swapRouter, protocols.pancakeV3?.poolDeployer);
     mapV3Router(protocols.sushiV3?.swapRouter, protocols.sushiV3?.poolDeployer);
     mapV3Router(protocols.ramsesV3?.swapRouter, protocols.ramsesV3?.poolDeployer);
+    mapV3Router(protocols.slipstream?.swapRouter, protocols.slipstream?.factories[0]);
+    if (protocols.camelotV3?.swapRouter && protocols.camelotV3?.factory && lc(protocols.camelotV3.swapRouter) !== ZERO_ADDR) {
+      this.routerToAlgebraVenue.set(lc(protocols.camelotV3.swapRouter), lc(protocols.camelotV3.factory));
+    }
     mapV2Router(protocols.uniswapV2?.router, protocols.uniswapV2?.factory);
     mapV2Router(protocols.sushiV2?.router, protocols.sushiV2?.factory);
     mapV2Router(protocols.camelotV2?.router, protocols.camelotV2?.factory);
@@ -210,12 +235,18 @@ export class LocalSwapDecoder {
       }
       const pk = pairKey(p.meta.token0, p.meta.token1);
       const vk = lc(p.meta.venueKey);
-      if (p.meta.kind === 'uniV3' || p.meta.kind === 'pancakeV3') {
-        const feeKey = `${pk}:${p.meta.feeTier}`;
+      if (p.meta.kind === 'uniV3' || p.meta.kind === 'pancakeV3' || p.meta.kind === 'slipstream') {
+        const keyParam = p.meta.kind === 'slipstream' ? p.meta.tickSpacing : p.meta.feeTier;
+        const feeKey = `${pk}:${keyParam}`;
         this.v3ByVenue.set(`${vk}:${feeKey}`, p);
         const list = this.v3ByPairFee.get(feeKey) ?? [];
         list.push(p);
         this.v3ByPairFee.set(feeKey, list);
+      } else if (p.meta.kind === 'algebra') {
+        this.algebraByVenue.set(`${vk}:${pk}`, p);
+        const list = this.algebraByPair.get(pk) ?? [];
+        list.push(p);
+        this.algebraByPair.set(pk, list);
       } else if (p.meta.kind === 'uniV2' || p.meta.kind === 'camelotV2') {
         this.v2ByVenue.set(`${vk}:${pk}`, p);
         const list = this.v2ByPair.get(pk) ?? [];
@@ -230,6 +261,7 @@ export class LocalSwapDecoder {
     const out = new Set<string>();
     for (const r of KNOWN_UNIVERSAL_ROUTERS) out.add(r.slice(2));
     for (const r of this.routerToV3Venue.keys()) out.add(r.slice(2));
+    for (const r of this.routerToAlgebraVenue.keys()) out.add(r.slice(2));
     for (const r of this.routerToV2Venue.keys()) out.add(r.slice(2));
     return out;
   }
@@ -269,6 +301,16 @@ export class LocalSwapDecoder {
     const vk = this.routerToV2Venue.get(routerLc);
     if (vk) return this.v2ByVenue.get(`${vk}:${pk}`) ?? null;
     const list = this.v2ByPair.get(pk);
+    if (!list || list.length === 0) return null;
+    if (list.length === 1) return list[0]!;
+    return 'ambiguous';
+  }
+
+  private resolveAlgebra(routerLc: string, tokenIn: Address, tokenOut: Address): Pool | null | 'ambiguous' {
+    const pk = pairKey(tokenIn, tokenOut);
+    const vk = this.routerToAlgebraVenue.get(routerLc);
+    if (vk) return this.algebraByVenue.get(`${vk}:${pk}`) ?? null;
+    const list = this.algebraByPair.get(pk);
     if (!list || list.length === 0) return null;
     if (list.length === 1) return list[0]!;
     return 'ambiguous';
@@ -335,18 +377,25 @@ export class LocalSwapDecoder {
         const p = decoded.args[0] as {
           tokenIn: Address;
           tokenOut: Address;
-          fee: number;
+          fee?: number;
+          tickSpacing?: number;
           amountIn: bigint;
           amountOutMinimum: bigint;
-          sqrtPriceLimitX96: bigint;
+          sqrtPriceLimitX96?: bigint;
+          limitSqrtPrice?: bigint;
         };
         const amtIn = p.amountIn === 0n ? value : p.amountIn;
         if (amtIn <= 0n) return { kind: 'unsupported' };
-        const pool = this.resolveV3(toLc, p.tokenIn, p.tokenOut, Number(p.fee));
+        const feeOrSpacing = p.fee ?? p.tickSpacing;
+        const pool =
+          feeOrSpacing === undefined
+            ? this.resolveAlgebra(toLc, p.tokenIn, p.tokenOut)
+            : this.resolveV3(toLc, p.tokenIn, p.tokenOut, Number(feeOrSpacing));
         if (pool === 'ambiguous') return { kind: 'unsupported' };
         if (!pool) return { kind: 'ok' }; // pool not tracked by us
         const zf1 = directionOf(pool.meta, p.tokenIn);
-        const out = this.applySingleSwap(pool, zf1, amtIn, working, p.sqrtPriceLimitX96);
+        const limit = p.sqrtPriceLimitX96 ?? p.limitSqrtPrice ?? 0n;
+        const out = this.applySingleSwap(pool, zf1, amtIn, working, limit);
         if (out === null) return { kind: 'unsupported' };
         if (out < p.amountOutMinimum) return { kind: 'reverts', reason: 'slippage' };
         return { kind: 'ok', lastOut: out };
@@ -356,6 +405,9 @@ export class LocalSwapDecoder {
         const p = decoded.args[0] as { path: Hex; amountIn: bigint; amountOutMinimum: bigint };
         const amtIn = p.amountIn === 0n ? value : p.amountIn;
         if (amtIn <= 0n) return { kind: 'unsupported' };
+        if (this.routerToAlgebraVenue.has(toLc) || (decodeV3Path(p.path) === null && decodeAlgebraPath(p.path) !== null)) {
+          return this.evalAlgebraPath(toLc, p.path, amtIn, p.amountOutMinimum, working);
+        }
         return this.evalV3Path(toLc, p.path, amtIn, p.amountOutMinimum, working);
       }
 
@@ -409,6 +461,36 @@ export class LocalSwapDecoder {
       cur = out;
     }
     if (cur < amountOutMin) return { kind: 'reverts', reason: 'slippage' };
+    return { kind: 'ok', lastOut: cur };
+  }
+
+  private evalAlgebraPath(
+    routerLc: string,
+    path: Hex,
+    amountIn: bigint,
+    amountOutMin: bigint,
+    working: Map<string, PoolState>,
+  ): { kind: 'ok'; lastOut?: bigint } | { kind: 'reverts'; reason: string } | { kind: 'unsupported' } {
+    const tokens = decodeAlgebraPath(path);
+    if (!tokens || tokens.length < 2) return { kind: 'unsupported' };
+    let cur = amountIn;
+    let touchedTracked = false;
+    for (let i = 0; i < tokens.length - 1; i++) {
+      const tIn = tokens[i]!;
+      const tOut = tokens[i + 1]!;
+      const pool = this.resolveAlgebra(routerLc, tIn, tOut);
+      if (pool === 'ambiguous') return { kind: 'unsupported' };
+      if (!pool) {
+        if (i < tokens.length - 2) return { kind: 'unsupported' };
+        return { kind: 'ok' };
+      }
+      touchedTracked = true;
+      const zf1 = directionOf(pool.meta, tIn);
+      const out = this.applySingleSwap(pool, zf1, cur, working);
+      if (out === null) return { kind: 'unsupported' };
+      cur = out;
+    }
+    if (touchedTracked && cur < amountOutMin) return { kind: 'reverts', reason: 'slippage' };
     return { kind: 'ok', lastOut: cur };
   }
 

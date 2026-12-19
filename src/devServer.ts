@@ -550,6 +550,109 @@ async function handleRequest(req: IncomingMessage, res: ServerResponse): Promise
     }
   }
 
+  if (url.pathname === '/api/onchain/trades' && req.method === 'GET') {
+    const hoursRaw = Number(url.searchParams.get('hours') ?? '24');
+    const lookbackHours = Number.isFinite(hoursRaw) ? Math.max(1, Math.min(168, hoursRaw)) : 24;
+    const walletParam = url.searchParams.get('wallet')?.trim();
+    const ownerParam = url.searchParams.get('owner')?.trim();
+    const executorParam = url.searchParams.get('executor')?.trim();
+    if (walletParam && !isAddress(walletParam)) return sendJson(res, 400, { error: 'Invalid wallet address' });
+    if (ownerParam && !isAddress(ownerParam)) return sendJson(res, 400, { error: 'Invalid owner address' });
+    if (executorParam && !isAddress(executorParam)) return sendJson(res, 400, { error: 'Invalid executor address' });
+    const forceRefresh = url.searchParams.get('refresh') === '1';
+
+    const chains: SupportedOnchainChain[] = ['arbitrum', 'base'];
+    const settled = await Promise.allSettled(
+      chains.map((chain) =>
+        fetchMyOnchainHistory({
+          chain,
+          lookbackHours,
+          executionWallet: walletParam ? getAddress(walletParam) : undefined,
+          ownerWallet: ownerParam ? getAddress(ownerParam) : undefined,
+          currentExecutor: executorParam ? getAddress(executorParam) : undefined,
+          forceRefresh,
+        }),
+      ),
+    );
+
+    const rows: Record<string, unknown>[] = [];
+    const errors: Record<string, string> = {};
+    const byChain: Record<string, { executedCount: number; totalGrossUsd: number; totalGasUsd: number; totalNetUsd: number; txCount: number; ethBalance: string; latestBlock: string; rpcUsed: string }> = {};
+    let totalGrossUsd = 0;
+    let totalGasUsd = 0;
+    let totalNetUsd = 0;
+    let totalWins = 0;
+    let totalTxCount = 0;
+
+    settled.forEach((resItem, idx) => {
+      const chain = chains[idx]!;
+      if (resItem.status === 'rejected') {
+        errors[chain] = (resItem.reason as Error)?.message ?? 'RPC fetch failed';
+        return;
+      }
+      const d = resItem.value;
+      byChain[chain] = {
+        executedCount: d.summary.executedCount,
+        totalGrossUsd: d.summary.totalGrossUsd,
+        totalGasUsd: d.summary.totalGasUsd,
+        totalNetUsd: d.summary.totalNetUsd,
+        txCount: d.executionWallet.txCount,
+        ethBalance: d.executionWallet.ethBalance,
+        latestBlock: d.latestBlock,
+        rpcUsed: d.rpcUsed,
+      };
+      totalGrossUsd += d.summary.totalGrossUsd;
+      totalGasUsd += d.summary.totalGasUsd;
+      totalNetUsd += d.summary.totalNetUsd;
+      totalWins += d.summary.executedCount;
+      totalTxCount += d.executionWallet.txCount;
+      for (const t of d.trades) {
+        rows.push({
+          time: t.timestamp ?? '',
+          block: t.blockNumber,
+          chain,
+          status: 'included',
+          revert: '',
+          strategy: t.strategy,
+          flashSource: t.flashSource,
+          route: t.route || `${t.strategy} (${t.profitTokenSymbol})`,
+          profitToken: t.profitTokenSymbol,
+          profitAmount: t.profitAmount,
+          grossUsd: t.grossUsd,
+          gasUsd: t.gasUsd,
+          netUsd: t.netUsd,
+          gasUsed: t.gasUsed,
+          gasGwei: t.gasGwei,
+          tx: t.txHash,
+          explorerUrl: t.explorerUrl,
+          source: 'onchain',
+        });
+      }
+    });
+
+    rows.sort((a, b) => {
+      const ta = String(a.time || '');
+      const tb = String(b.time || '');
+      if (ta && tb && ta !== tb) return ta.localeCompare(tb);
+      return Number(BigInt(String(a.block || '0')) - BigInt(String(b.block || '0')));
+    });
+
+    return sendJson(res, 200, {
+      fetchedAt: new Date().toISOString(),
+      lookbackHours,
+      summary: {
+        executedCount: totalWins,
+        totalGrossUsd,
+        totalGasUsd,
+        totalNetUsd,
+        lifetimeTxCount: totalTxCount,
+      },
+      byChain,
+      errors,
+      rows,
+    });
+  }
+
   if (url.pathname === '/api/onchain/rivals' && req.method === 'GET') {
     const chainParam = url.searchParams.get('chain') ?? 'arbitrum';
     if (chainParam !== 'arbitrum' && chainParam !== 'base') {

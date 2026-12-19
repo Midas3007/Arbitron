@@ -23,9 +23,10 @@ export const SIGNER_SECRET_VARS = [
   'AWS_SESSION_TOKEN',
 ] as const;
 
-const bool = z
-  .enum(['true', 'false', '1', '0'])
-  .transform((v) => v === 'true' || v === '1');
+const bool = z.preprocess(
+  (v) => (typeof v === 'string' ? v.trim().toLowerCase() : v),
+  z.enum(['true', 'false', '1', '0']).transform((v) => v === 'true' || v === '1'),
+);
 const urlList = z
   .string()
   .transform((s) => s.split(',').map((x) => x.trim()).filter(Boolean))

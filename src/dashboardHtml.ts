@@ -718,9 +718,10 @@ export const DASHBOARD_HTML = `<!doctype html>
           <div class="view-head">
             <div>
               <h1>Trade Ledger</h1>
-              <p>Inspect per-trade execution CSVs from your local ledger directory, or drop a CSV exported from Railway to analyze PnL, revert classes, and latency.</p>
+              <p>Live on-chain Arbitron trades from Arbitrum &amp; Base via free public RPCs, plus local/imported Railway CSV logs for reverted attempts and latency.</p>
             </div>
             <div class="toolbar-group">
+              <button class="btn btn-primary" id="syncLedgerChainBtn">Sync Chain</button>
               <input type="file" id="csvUpload" accept=".csv,text/csv" hidden />
               <button class="btn btn-secondary" id="importCsvBtn">Import Railway CSV</button>
               <button class="btn btn-secondary" id="exportCsvBtn">Download Filtered CSV</button>
@@ -728,15 +729,19 @@ export const DASHBOARD_HTML = `<!doctype html>
           </div>
 
           <div class="kpi-grid" id="ledgerKpis">
-            <div class="kpi"><div class="kpi-label">Trades Loaded</div><div class="kpi-value">0</div><div class="kpi-sub">Included + dry-run</div></div>
+            <div class="kpi"><div class="kpi-label">Trades Loaded</div><div class="kpi-value">0</div><div class="kpi-sub">Loading on-chain trades…</div></div>
             <div class="kpi"><div class="kpi-label">Win Rate</div><div class="kpi-value">—</div><div class="kpi-sub">0 wins / 0 sent</div></div>
             <div class="kpi"><div class="kpi-label">Net PnL</div><div class="kpi-value">$0.00</div><div class="kpi-sub">Gross $0.00 · Gas $0.00</div></div>
-            <div class="kpi"><div class="kpi-label">Median Pick-to-Land</div><div class="kpi-value">—</div><div class="kpi-sub">Assess median —</div></div>
+            <div class="kpi"><div class="kpi-label">Median Gas Used</div><div class="kpi-value">—</div><div class="kpi-sub">From chain receipts</div></div>
           </div>
 
           <div class="section">
             <div class="toolbar">
               <div class="toolbar-group">
+                <div class="seg" id="ledgerSourceSeg">
+                  <button class="active" data-source="onchain">On-Chain (Live)</button>
+                  <button data-source="local">Local CSV</button>
+                </div>
                 <div class="seg" id="ledgerChainSeg">
                   <button class="active" data-chain="all">All Chains</button>
                   <button data-chain="arbitrum">Arbitrum</button>
@@ -750,11 +755,17 @@ export const DASHBOARD_HTML = `<!doctype html>
                 </div>
               </div>
               <div class="toolbar-group">
-                <select id="ledgerDateSelect" aria-label="Ledger UTC date"></select>
+                <select id="ledgerHoursSelect" aria-label="On-chain lookback window">
+                  <option value="24" selected>Last 24h</option>
+                  <option value="72">Last 72h</option>
+                  <option value="168">Last 7d</option>
+                </select>
+                <select id="ledgerDateSelect" aria-label="Ledger UTC date" style="display:none"></select>
                 <input type="text" id="ledgerSearch" placeholder="Filter route, tx, revert…" />
               </div>
             </div>
 
+            <div id="ledgerSourceNote" style="font-size:12px;color:var(--muted);margin-bottom:10px"></div>
             <div class="table-wrap" id="ledgerTableWrap"></div>
           </div>
         </section>
@@ -1098,7 +1109,10 @@ export const DASHBOARD_HTML = `<!doctype html>
       telemetry: null,
       probeResults: null,
       ledgerRows: [],
-      ledgerSource: 'local',
+      ledgerSource: 'onchain',
+      ledgerHours: 24,
+      ledgerOnchainData: null,
+      ledgerOnchainLoading: false,
       ledgerChain: 'all',
       ledgerStatus: 'all',
       ledgerQuery: '',
@@ -1158,6 +1172,37 @@ export const DASHBOARD_HTML = `<!doctype html>
       document.getElementById('sidebar').classList.toggle('open');
     });
 
+    async function loadOnchainTrades(forceRefresh) {
+      if (state.ledgerOnchainLoading) return;
+      state.ledgerOnchainLoading = true;
+      const btn = document.getElementById('syncLedgerChainBtn');
+      if (btn) { btn.disabled = true; btn.textContent = 'Syncing…'; }
+      try {
+        const qs = new URLSearchParams({ hours: String(state.ledgerHours) });
+        if (state.onchainCustomAddrs.wallet) qs.set('wallet', state.onchainCustomAddrs.wallet);
+        if (state.onchainCustomAddrs.owner) qs.set('owner', state.onchainCustomAddrs.owner);
+        if (state.onchainCustomAddrs.executor) qs.set('executor', state.onchainCustomAddrs.executor);
+        if (forceRefresh) qs.set('refresh', '1');
+        const res = await fetch('/api/onchain/trades?' + qs.toString());
+        const data = await res.json();
+        if (!res.ok) throw new Error(data.error || 'Failed to fetch on-chain trades');
+        state.ledgerOnchainData = data;
+        if (state.ledgerSource === 'onchain') {
+          state.ledgerRows = data.rows || [];
+        }
+        renderOverview();
+        renderLedger();
+        if (forceRefresh) notify('Synced ' + (data.rows?.length || 0) + ' on-chain executed trades');
+      } catch (e) {
+        if (state.ledgerSource === 'onchain') {
+          document.getElementById('ledgerSourceNote').textContent = 'On-chain fetch error: ' + (e.message || 'RPC error');
+        }
+      } finally {
+        state.ledgerOnchainLoading = false;
+        if (btn) { btn.disabled = false; btn.textContent = 'Sync Chain'; }
+      }
+    }
+
     async function loadAll(date) {
       const [ovRes, telRes] = await Promise.all([
         fetch('/api/overview'),
@@ -1167,6 +1212,8 @@ export const DASHBOARD_HTML = `<!doctype html>
       state.telemetry = await telRes.json();
       if (state.ledgerSource === 'local') {
         state.ledgerRows = state.telemetry.ledger.rows || [];
+      } else if (state.ledgerSource === 'onchain' && state.ledgerOnchainData) {
+        state.ledgerRows = state.ledgerOnchainData.rows || [];
       }
       renderOverview();
       renderLedgerControls();
@@ -1202,11 +1249,20 @@ export const DASHBOARD_HTML = `<!doctype html>
         haltArea.innerHTML = '';
       }
 
+      const localSent = tel.ledger.summary.sent;
+      const ocTrades = state.ledgerOnchainData;
+      const useOcKpi = localSent === 0 && ocTrades && ocTrades.summary;
+      const kpiLabel = useOcKpi ? 'On-Chain Trades (' + ocTrades.lookbackHours + 'h)' : 'Local Ledger Today';
+      const kpiVal = useOcKpi ? ocTrades.summary.totalNetUsd : netToday;
+      const kpiSub = useOcKpi
+        ? ocTrades.summary.executedCount + ' won · ' + ocTrades.summary.lifetimeTxCount + ' lifetime txs sent'
+        : tel.ledger.summary.wins + ' won / ' + sentToday + ' sent · ' + tel.ledger.summary.dryRuns + ' dry';
+
       document.getElementById('overviewKpis').innerHTML =
         '<div class="kpi"><div class="kpi-label">Configured Chains</div><div class="kpi-value">' + esc(ov.chains.length) + '</div><div class="kpi-sub">Active env: ' + esc(ov.flags.ENABLED_CHAINS || 'base, arbitrum') + '</div></div>' +
         '<div class="kpi"><div class="kpi-label">Allowlisted Tokens</div><div class="kpi-value">' + esc(totalTokens) + '</div><div class="kpi-sub">+' + esc(totalExtra) + ' non-hub 2-hop starts</div></div>' +
         '<div class="kpi"><div class="kpi-label">Circuit Breakers</div><div class="kpi-value ' + (halted.length ? 'state-err' : 'state-ok') + '">' + (halted.length ? halted.length + ' Halted' : 'Nominal') + '</div><div class="kpi-sub">' + (tel.killSwitchActive ? 'Kill switch active' : 'Kill switch clear') + '</div></div>' +
-        '<div class="kpi"><div class="kpi-label">Local Ledger Today</div><div class="kpi-value ' + (netToday < 0 ? 'state-err' : netToday > 0 ? 'state-ok' : '') + '">' + esc(fmtUsd(netToday)) + '</div><div class="kpi-sub">' + esc(tel.ledger.summary.wins) + ' won / ' + esc(sentToday) + ' sent · ' + esc(tel.ledger.summary.dryRuns) + ' dry</div></div>';
+        '<div class="kpi"><div class="kpi-label">' + esc(kpiLabel) + '</div><div class="kpi-value ' + (kpiVal < 0 ? 'state-err' : kpiVal > 0 ? 'state-ok' : '') + '">' + esc(fmtUsd(kpiVal)) + '</div><div class="kpi-sub">' + esc(kpiSub) + '</div></div>';
 
       const f = ov.flags;
       document.getElementById('envMetaLine').textContent =
@@ -1309,10 +1365,20 @@ export const DASHBOARD_HTML = `<!doctype html>
     // ---- TRADE LEDGER ----
     function renderLedgerControls() {
       const sel = document.getElementById('ledgerDateSelect');
+      const hrs = document.getElementById('ledgerHoursSelect');
       const dates = state.telemetry?.ledger?.availableDates || [];
       const cur = state.telemetry?.ledger?.date || new Date().toISOString().slice(0, 10);
       const list = dates.length ? dates : [cur];
       sel.innerHTML = list.map((d) => '<option value="' + esc(d) + '"' + (d === cur ? ' selected' : '') + '>' + esc(d) + ' UTC</option>').join('');
+      if (state.ledgerSource === 'onchain') {
+        sel.style.display = 'none';
+        hrs.style.display = '';
+        hrs.value = String(state.ledgerHours);
+      } else {
+        hrs.style.display = 'none';
+        sel.style.display = '';
+      }
+      syncSeg('ledgerSourceSeg', 'source', state.ledgerSource === 'onchain' ? 'onchain' : 'local');
     }
 
     function filteredLedgerRows() {
@@ -1339,9 +1405,11 @@ export const DASHBOARD_HTML = `<!doctype html>
     }
 
     function renderLedger() {
+      const isOc = state.ledgerSource === 'onchain';
+      const oc = state.ledgerOnchainData;
       const rows = filteredLedgerRows();
       let sent = 0, wins = 0, gross = 0, net = 0, gas = 0;
-      const pickLand = [], assess = [];
+      const pickLand = [], assess = [], gasArr = [];
       for (const r of rows) {
         if (r.status === 'included') {
           sent++;
@@ -1349,37 +1417,87 @@ export const DASHBOARD_HTML = `<!doctype html>
           const n = Number(r.netUsd) || 0;
           gross += g;
           net += n;
-          gas += g - n;
+          gas += r.gasUsd !== undefined ? (Number(r.gasUsd) || 0) : (g - n);
           if (!r.revert) wins++;
         }
         if (r.pickToLandedMs) pickLand.push(Number(r.pickToLandedMs));
         if (r.assessMs) assess.push(Number(r.assessMs));
+        if (r.gasUsed) gasArr.push(Number(r.gasUsed));
       }
       const wr = sent ? ((wins / sent) * 100).toFixed(1) + '%' : '—';
       const medLand = median(pickLand);
       const medAssess = median(assess);
+      const medGas = median(gasArr);
 
-      document.getElementById('ledgerKpis').innerHTML =
-        '<div class="kpi"><div class="kpi-label">Filtered Rows</div><div class="kpi-value">' + esc(rows.length) + '</div><div class="kpi-sub">Source: ' + esc(state.ledgerSource) + '</div></div>' +
-        '<div class="kpi"><div class="kpi-label">Win Rate</div><div class="kpi-value">' + esc(wr) + '</div><div class="kpi-sub">' + esc(wins) + ' wins / ' + esc(sent) + ' sent</div></div>' +
-        '<div class="kpi"><div class="kpi-label">Net PnL</div><div class="kpi-value ' + (net < 0 ? 'state-err' : net > 0 ? 'state-ok' : '') + '">' + esc(fmtUsd(net)) + '</div><div class="kpi-sub">Gross ' + esc(fmtUsd(gross)) + ' · Gas ' + esc(fmtUsd(gas)) + '</div></div>' +
-        '<div class="kpi"><div class="kpi-label">Median Pick-to-Land</div><div class="kpi-value">' + (medLand !== null ? esc(medLand) + ' ms' : '—') + '</div><div class="kpi-sub">Assess median ' + (medAssess !== null ? esc(medAssess) + ' ms' : '—') + '</div></div>';
+      if (isOc) {
+        const arbTx = oc?.byChain?.arbitrum?.txCount ?? '—';
+        const baseTx = oc?.byChain?.base?.txCount ?? '—';
+        const totalTx = oc?.summary?.lifetimeTxCount ?? '—';
+        document.getElementById('ledgerKpis').innerHTML =
+          '<div class="kpi"><div class="kpi-label">On-Chain Wins (' + esc(state.ledgerHours) + 'h)</div><div class="kpi-value">' + esc(rows.length) + '</div><div class="kpi-sub">Source: live RPC (Arb + Base)</div></div>' +
+          '<div class="kpi"><div class="kpi-label">Lifetime Txs Sent</div><div class="kpi-value">' + esc(totalTx) + '</div><div class="kpi-sub">Arb: ' + esc(arbTx) + ' · Base: ' + esc(baseTx) + '</div></div>' +
+          '<div class="kpi"><div class="kpi-label">Net PnL (Executed)</div><div class="kpi-value ' + (net < 0 ? 'state-err' : net > 0 ? 'state-ok' : '') + '">' + esc(fmtUsd(net)) + '</div><div class="kpi-sub">Gross ' + esc(fmtUsd(gross)) + ' · Gas ' + esc(fmtUsd(gas)) + '</div></div>' +
+          '<div class="kpi"><div class="kpi-label">Median Gas Used</div><div class="kpi-value">' + (medGas !== null ? esc(medGas.toLocaleString('en-US')) : '—') + '</div><div class="kpi-sub">From on-chain receipts</div></div>';
+
+        const errParts = Object.entries(oc?.errors || {}).map(([ch, msg]) => ch + ': ' + msg);
+        const noteEl = document.getElementById('ledgerSourceNote');
+        if (errParts.length) {
+          noteEl.textContent = 'Partial RPC issue — ' + errParts.join(' · ');
+        } else if (oc) {
+          noteEl.textContent = 'Synced ' + (oc.byChain?.arbitrum ? 'Arb #' + Number(oc.byChain.arbitrum.latestBlock).toLocaleString('en-US') : '') +
+            (oc.byChain?.arbitrum && oc.byChain?.base ? ' · ' : '') +
+            (oc.byChain?.base ? 'Base #' + Number(oc.byChain.base.latestBlock).toLocaleString('en-US') : '') +
+            ' · Public RPCs emit Executed winning logs only; use Tx Inspector or Import Railway CSV for reverted txs.';
+        } else {
+          noteEl.textContent = state.ledgerOnchainLoading ? 'Loading live on-chain trades from Arbitrum & Base…' : '';
+        }
+      } else {
+        document.getElementById('ledgerSourceNote').textContent = '';
+        document.getElementById('ledgerKpis').innerHTML =
+          '<div class="kpi"><div class="kpi-label">Filtered Rows</div><div class="kpi-value">' + esc(rows.length) + '</div><div class="kpi-sub">Source: ' + esc(state.ledgerSource) + '</div></div>' +
+          '<div class="kpi"><div class="kpi-label">Win Rate</div><div class="kpi-value">' + esc(wr) + '</div><div class="kpi-sub">' + esc(wins) + ' wins / ' + esc(sent) + ' sent</div></div>' +
+          '<div class="kpi"><div class="kpi-label">Net PnL</div><div class="kpi-value ' + (net < 0 ? 'state-err' : net > 0 ? 'state-ok' : '') + '">' + esc(fmtUsd(net)) + '</div><div class="kpi-sub">Gross ' + esc(fmtUsd(gross)) + ' · Gas ' + esc(fmtUsd(gas)) + '</div></div>' +
+          '<div class="kpi"><div class="kpi-label">Median Pick-to-Land</div><div class="kpi-value">' + (medLand !== null ? esc(medLand) + ' ms' : '—') + '</div><div class="kpi-sub">Assess median ' + (medAssess !== null ? esc(medAssess) + ' ms' : '—') + '</div></div>';
+      }
 
       const wrap = document.getElementById('ledgerTableWrap');
       if (!rows.length) {
+        if (isOc && state.ledgerOnchainLoading) {
+          wrap.innerHTML = '<div class="empty"><strong>Scanning Arbitrum &amp; Base on-chain…</strong><p>Reading Executed logs and wallet nonces from free public RPCs.</p></div>';
+          return;
+        }
+        const emptyTitle = isOc && state.ledgerStatus === 'reverted'
+          ? 'Reverted txs need a tx hash or Railway CSV'
+          : isOc
+            ? 'No executed winning trades in the last ' + esc(state.ledgerHours) + 'h'
+            : 'No ledger trades for this filter';
+        const emptyBody = isOc
+          ? 'Free public RPCs expose Executed event logs (winning fills) and lifetime tx nonces. To inspect reverted attempts, paste a tx hash in Tx Inspector or import a Railway CSV.'
+          : 'Point LEDGER_DIR or CB_STATE_DIR at your local trade CSVs, or import a trades-YYYY-MM-DD.csv file downloaded from Railway to inspect PnL and latency right here.';
         wrap.innerHTML =
           '<div class="empty">' +
-            '<strong>No ledger trades for this filter</strong>' +
-            '<p>Point LEDGER_DIR or CB_STATE_DIR at your local trade CSVs, or import a trades-YYYY-MM-DD.csv file downloaded from Railway to inspect PnL and latency right here.</p>' +
-            '<button class="btn btn-primary" id="emptyImportBtn">Import Railway CSV</button>' +
+            '<strong>' + emptyTitle + '</strong>' +
+            '<p>' + emptyBody + '</p>' +
+            '<div style="display:flex;gap:8px;justify-content:center;flex-wrap:wrap">' +
+              (isOc ? '<button class="btn btn-secondary" id="emptyTry7dBtn">Scan Last 7d</button>' : '') +
+              '<button class="btn btn-primary" id="emptyImportBtn">Import Railway CSV</button>' +
+            '</div>' +
           '</div>';
         document.getElementById('emptyImportBtn').addEventListener('click', () => document.getElementById('csvUpload').click());
+        const try7d = document.getElementById('emptyTry7dBtn');
+        if (try7d) {
+          try7d.addEventListener('click', () => {
+            state.ledgerHours = 168;
+            renderLedgerControls();
+            loadOnchainTrades(true);
+          });
+        }
         return;
       }
 
       wrap.innerHTML =
         '<table><thead><tr>' +
-          '<th>Time (UTC)</th><th>Chain</th><th>Outcome</th><th>Route</th><th class="num">Size</th><th class="num">Net USD</th><th class="num">Gas</th><th class="num">Assess</th><th>Tx</th>' +
+          '<th>Time (UTC)</th><th>Chain</th><th>Outcome</th><th>Route</th><th class="num">' + (isOc ? 'Gross' : 'Size') + '</th><th class="num">Net USD</th><th class="num">Gas</th><th class="num">' + (isOc ? 'Gwei' : 'Assess') + '</th><th>Tx</th>' +
         '</tr></thead><tbody>' +
         rows.slice().reverse().slice(0, 200).map((r) => {
           const outcome = r.status === 'dry-run'
@@ -1390,15 +1508,21 @@ export const DASHBOARD_HTML = `<!doctype html>
           const txCell = r.tx
             ? '<button class="btn btn-secondary" style="min-height:28px;padding:2px 8px;font-family:var(--mono);font-size:11px" data-inspect-chain="' + esc(r.chain) + '" data-inspect-tx="' + esc(r.tx) + '">' + esc(shortHash(r.tx)) + '</button>'
             : '—';
+          const sizeOrGross = isOc
+            ? (r.grossUsd !== undefined ? esc(fmtUsd(r.grossUsd)) : '—')
+            : (r.amountUsd ? esc(fmtUsd(r.amountUsd)) : '—');
+          const latencyOrGwei = isOc
+            ? (r.gasGwei !== undefined ? esc(Number(r.gasGwei).toFixed(3)) : '—')
+            : (r.assessMs ? esc(r.assessMs) + ' ms' : '—');
           return '<tr>' +
-            '<td class="mono">' + esc((r.time || '').slice(11, 19) || '—') + '</td>' +
+            '<td class="mono">' + esc((r.time || '').slice(5, 19).replace('T', ' ') || (r.block ? '#' + r.block : '—')) + '</td>' +
             '<td class="' + (r.chain === 'base' ? 'chain-base' : r.chain === 'arbitrum' ? 'chain-arb' : '') + '">' + esc(r.chain || '—') + '</td>' +
             '<td>' + outcome + '</td>' +
             '<td class="mono" style="font-size:12px">' + esc(r.route || '—') + '</td>' +
-            '<td class="num">' + (r.amountUsd ? esc(fmtUsd(r.amountUsd)) : '—') + '</td>' +
+            '<td class="num">' + sizeOrGross + '</td>' +
             '<td class="num ' + (Number(r.netUsd) < 0 ? 'state-err' : Number(r.netUsd) > 0 ? 'state-ok' : '') + '">' + esc(fmtUsd(r.netUsd)) + '</td>' +
             '<td class="num">' + (r.gasUsed ? esc(Number(r.gasUsed).toLocaleString('en-US')) : '—') + '</td>' +
-            '<td class="num">' + (r.assessMs ? esc(r.assessMs) + ' ms' : '—') + '</td>' +
+            '<td class="num">' + latencyOrGwei + '</td>' +
             '<td>' + txCell + '</td>' +
           '</tr>';
         }).join('') +
@@ -1463,6 +1587,15 @@ export const DASHBOARD_HTML = `<!doctype html>
     document.getElementById('ledgerDateSelect').addEventListener('change', (e) => {
       state.ledgerSource = 'local';
       loadAll(e.target.value);
+    });
+    document.getElementById('ledgerHoursSelect').addEventListener('change', (e) => {
+      state.ledgerHours = Number(e.target.value) || 24;
+      loadOnchainTrades(false);
+    });
+    document.getElementById('syncLedgerChainBtn').addEventListener('click', () => {
+      state.ledgerSource = 'onchain';
+      renderLedgerControls();
+      loadOnchainTrades(true);
     });
     document.getElementById('ledgerSearch').addEventListener('input', (e) => {
       state.ledgerQuery = e.target.value;
@@ -2089,14 +2222,29 @@ export const DASHBOARD_HTML = `<!doctype html>
       loadOnchainAll(true);
     });
 
+    wireSeg('ledgerSourceSeg', 'source', (v) => {
+      state.ledgerSource = v;
+      if (v === 'onchain') {
+        state.ledgerRows = state.ledgerOnchainData?.rows || [];
+        renderLedgerControls();
+        renderLedger();
+        if (!state.ledgerOnchainData) loadOnchainTrades(false);
+      } else {
+        state.ledgerRows = state.telemetry?.ledger?.rows || [];
+        renderLedgerControls();
+        renderLedger();
+      }
+    });
+
     document.getElementById('refreshBtn').addEventListener('click', async () => {
       await loadAll();
-      await loadOnchainAll(true);
+      await Promise.all([loadOnchainTrades(true), loadOnchainAll(true)]);
       notify('State & on-chain data refreshed');
     });
 
     loadAll().then(() => {
       populateAddrInputsFromDefaults();
+      loadOnchainTrades(false);
       loadOnchainAll(false);
     });
   </script>
