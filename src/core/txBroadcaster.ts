@@ -34,7 +34,8 @@ import type { NonceManager } from './nonceManager.js';
 import { GasTracker } from './gasTracker.js';
 import { MAX_PRICE_CHECKS, VENUE, encodeExecute, type Plan, type PriceCheck } from './planCodec.js';
 import { nativeWeiToToken, toUsd, tokenToNativeWei, type PriceSource } from './prices.js';
-import { sendRawTransaction } from './rpc.js';
+import { sendRawTransaction, sendRawTransactionTiered } from './rpc.js';
+import type { RpcBudgetTracker } from './rpcBudget.js';
 
 export interface BroadcasterConfig {
   dryRun: boolean;
@@ -78,6 +79,10 @@ export interface BroadcasterConfig {
 export interface BroadcasterDeps {
   chain: ChainConfig;
   client: PublicClient;
+  /** Optional scan-tier client for uncached price-check reads (shifts to public nodes once daily CU budget is spent). */
+  scanClient?: PublicClient;
+  /** Optional shared CU budget & failover tracker (enables primary-first sendRawTransaction with 2-failure 60s failover). */
+  rpcBudget?: RpcBudgetTracker;
   simulator: Simulator;
   prices: PriceSource;
   breaker: CircuitBreaker;
@@ -530,20 +535,50 @@ export class TxBroadcaster {
   }
 
   /**
-   * Builds pre-swap price checks for the V3-style pools on the route from memory first (falling
-   * back to slot0 RPC only if not cached). If any pool has moved more than the tolerance by the
-   * time the tx executes, it reverts with GapGone for ~40k gas instead of ~480k.
+   * Builds pre-swap price checks for the V3-style pools on the route from memory first, batching
+   * any uncached pools into a single Multicall3 eth_call (falling back to single reads only if
+   * multicall is unavailable). If any pool has moved more than the tolerance by the time the tx
+   * executes, it reverts with GapGone for ~40k gas instead of ~480k.
    */
   private async autoPriceChecks(plan: Plan, bps: number, sqrtAfterFeed?: Map<string, bigint>): Promise<readonly PriceCheck[]> {
     if (bps <= 0) return [];
     const pools = [...new Set(plan.hops.filter((h) => V3_LIKE.has(h.venue)).map((h) => h.pool))].slice(0, MAX_PRICE_CHECKS);
     const out: PriceCheck[] = [];
+    const uncached: Address[] = [];
+    for (const pool of pools) {
+      const cachedSqrt = sqrtAfterFeed?.get(pool.toLowerCase()) ?? this.d.cached?.sqrt(pool);
+      if (cachedSqrt !== undefined) {
+        const { min, max } = sqrtBand(cachedSqrt, bps);
+        out.push({ pool, minSqrtPriceX96: min, maxSqrtPriceX96: max });
+      } else {
+        uncached.push(pool);
+      }
+    }
+    if (uncached.length === 0) return out;
+
+    const readClient = this.d.scanClient ?? this.d.client;
+    if (uncached.length > 1 && typeof readClient.multicall === 'function') {
+      try {
+        const res = (await readClient.multicall({
+          contracts: uncached.map((pool) => ({ address: pool, abi: SLOT0_ABI, functionName: 'slot0' })),
+          allowFailure: true,
+        } as never)) as { status: string; result?: bigint }[];
+        res.forEach((r, i) => {
+          if (r.status === 'success' && typeof r.result === 'bigint' && r.result > 0n) {
+            const { min, max } = sqrtBand(r.result, bps);
+            out.push({ pool: uncached[i]!, minSqrtPriceX96: min, maxSqrtPriceX96: max });
+          }
+        });
+        return out;
+      } catch {
+        /* fall through to individual reads below */
+      }
+    }
+
     await Promise.all(
-      pools.map(async (pool) => {
+      uncached.map(async (pool) => {
         try {
-          // Prefer post-feed price, then live in-memory watcher price, then RPC slot0 fallback.
-          const cachedSqrt = sqrtAfterFeed?.get(pool.toLowerCase()) ?? this.d.cached?.sqrt(pool);
-          const sqrtP = cachedSqrt ?? (await this.d.client.readContract({ address: pool, abi: SLOT0_ABI, functionName: 'slot0' }));
+          const sqrtP = await readClient.readContract({ address: pool, abi: SLOT0_ABI, functionName: 'slot0' });
           const { min, max } = sqrtBand(sqrtP, bps);
           out.push({ pool, minSqrtPriceX96: min, maxSqrtPriceX96: max });
         } catch {
@@ -560,6 +595,15 @@ export class TxBroadcaster {
     const sequencer = this.d.chain.ordering !== 'public-mempool';
     const urls = this.d.privateTxUrl ? (sequencer ? [this.d.privateTxUrl, ...publicUrls] : [this.d.privateTxUrl]) : publicUrls;
     if (urls.length === 0) throw new Error('no submission endpoint configured');
+    if (this.d.rpcBudget && !this.d.privateTxUrl && urls.length > 1) {
+      return sendRawTransactionTiered({
+        primaryUrl: urls[0]!,
+        publicUrls: urls.slice(1),
+        rawTx,
+        budget: this.d.rpcBudget,
+        logger: this.d.logger,
+      });
+    }
     return Promise.any(urls.map((u) => sendRawTransaction(u, rawTx)));
   }
 

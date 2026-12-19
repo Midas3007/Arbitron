@@ -54,6 +54,8 @@ export interface Feed {
   start(): void;
   stop(): void;
   setFilters(filters: LogFilter[]): void;
+  /** Optional: wake an adaptive polling feed immediately on external price/trade events. */
+  wake?(): void;
 }
 
 const hexToBig = (h: string | undefined): bigint => (h ? BigInt(h) : 0n);
@@ -248,8 +250,14 @@ export interface PollFeedOptions {
   handlers: FeedHandlers;
   logger: Logger;
   intervalMs: number;
+  /** Back-off polling interval when no pool swaps/logs occur (default 4_000 ms). */
+  quietIntervalMs?: number;
+  /** Quiet window without pool activity before backing off to quietIntervalMs (default 4_000 ms). */
+  quietAfterMs?: number;
   /** Max blocks per eth_getLogs call. */
   maxRange?: bigint;
+  /** Injectable clock for tests. */
+  clock?: () => number;
 }
 
 export class PollFeed implements Feed {
@@ -258,6 +266,8 @@ export class PollFeed implements Feed {
   private filters: LogFilter[] = [];
   private busy = false;
   private connected = false;
+  private stopped = true;
+  private lastActivityAt = 0;
 
   constructor(private readonly o: PollFeedOptions) {}
 
@@ -265,26 +275,57 @@ export class PollFeed implements Feed {
     return this.o.label;
   }
 
+  private now(): number {
+    return (this.o.clock ?? Date.now)();
+  }
+
   setFilters(filters: LogFilter[]): void {
     this.filters = filters;
   }
 
+  /** Current effective interval: fast when active, backed off to quietIntervalMs when market is quiet. */
+  currentIntervalMs(): number {
+    const active = this.o.intervalMs;
+    const quiet = this.o.quietIntervalMs ?? Math.max(active, 4_000);
+    if (quiet <= active) return active;
+    const quietAfter = this.o.quietAfterMs ?? quiet;
+    return this.now() - this.lastActivityAt >= quietAfter ? quiet : active;
+  }
+
+  /** Wakes the poll feed immediately (e.g. on a pool trade, sequencer tx, or oracle price move). */
+  wake(): void {
+    this.lastActivityAt = this.now();
+    if (this.stopped) return;
+    clearTimeout(this.timer);
+    this.timer = undefined;
+    if (!this.busy) void this.tick();
+  }
+
   start(): void {
-    this.timer = setInterval(() => void this.tick(), this.o.intervalMs);
-    this.timer.unref?.();
+    this.stopped = false;
+    this.lastActivityAt = this.now();
     void this.tick();
   }
 
   stop(): void {
-    clearInterval(this.timer);
+    this.stopped = true;
+    clearTimeout(this.timer);
+    this.timer = undefined;
+  }
+
+  private scheduleNext(): void {
+    if (this.stopped) return;
+    clearTimeout(this.timer);
+    this.timer = setTimeout(() => void this.tick(), this.currentIntervalMs());
+    this.timer.unref?.();
   }
 
   private async tick(): Promise<void> {
-    if (this.busy) return;
+    if (this.busy || this.stopped) return;
     this.busy = true;
     try {
       const b = (await this.o.client.request({ method: 'eth_getBlockByNumber', params: ['latest', false] })) as unknown as Record<string, string>;
-      const head = parseHead(b, this.label, Date.now());
+      const head = parseHead(b, this.label, this.now());
       if (!this.connected) {
         this.connected = true;
         this.o.handlers.onConnected(this.label);
@@ -292,11 +333,15 @@ export class PollFeed implements Feed {
       if (this.last !== undefined && head.number <= this.last) return;
       const from = this.last === undefined ? head.number : this.last + 1n;
       const maxRange = this.o.maxRange ?? 500n;
+      let sawLogs = false;
       if (head.number - from < maxRange) {
         for (const f of this.filters) {
-          for (const l of await getLogsChunked(this.o.client, f, from, head.number)) this.o.handlers.onLog(parseLog(l, this.label));
+          const logs = await getLogsChunked(this.o.client, f, from, head.number);
+          if (logs.length > 0) sawLogs = true;
+          for (const l of logs) this.o.handlers.onLog(parseLog(l, this.label));
         }
       }
+      if (sawLogs) this.lastActivityAt = this.now();
       this.last = head.number;
       this.o.handlers.onHead(head);
     } catch (e) {
@@ -306,6 +351,7 @@ export class PollFeed implements Feed {
       }
     } finally {
       this.busy = false;
+      this.scheduleNext();
     }
   }
 }

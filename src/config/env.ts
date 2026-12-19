@@ -236,6 +236,20 @@ const engineSchema = z.object({
   RECONCILE_FULL_MS: z.coerce.number().int().min(5_000).max(3_600_000).default(600_000),
   /** HTTP polling interval when a chain has no WebSocket URL. 0 = the chain's block time. */
   POLL_MS: z.coerce.number().int().min(0).max(60_000).default(0),
+  /** Adaptive quiet-market HTTP polling interval (ms) when no pool activity occurs (default 4 s). */
+  QUIET_POLL_MS: z.coerce.number().int().min(500).max(60_000).default(4_000),
+  /** Main node monthly CU limit (default 30,000,000 for Alchemy Free tier; 0 = unlimited). */
+  RPC_MONTHLY_CU_LIMIT: z.coerce.number().int().min(0).max(10_000_000_000).default(30_000_000),
+  /** Share of remaining monthly CU spread evenly across remaining UTC days in the month (default 0.95). */
+  RPC_BUDGET_UTILIZATION: z.coerce.number().min(0.1).max(1).default(0.95),
+  /** Consecutive main-node failures before switching to public fallback nodes (default 2). */
+  RPC_FAILOVER_THRESHOLD: z.coerce.number().int().min(1).max(20).default(2),
+  /** Cooldown before retrying main node after consecutive failures (default 60,000 ms). */
+  RPC_FAILOVER_COOLDOWN_MS: z.coerce.number().int().min(5_000).max(600_000).default(60_000),
+  /** How often the bot logs the `node budget: ...` line in Railway logs (default 60,000 ms). */
+  RPC_BUDGET_LOG_MS: z.coerce.number().int().min(5_000).max(3_600_000).default(60_000),
+  /** Automatically top up secondary public RPCs from built-in free endpoints per chain (default true). */
+  RPC_INCLUDE_PUBLIC_FALLBACKS: bool.default(true),
   FLASH_REFRESH_MS: z.coerce.number().int().min(5_000).max(3_600_000).default(60_000),
   PRICE_REFRESH_MS: z.coerce.number().int().min(5_000).max(3_600_000).default(60_000),
   STATUS_EVERY_MS: z.coerce.number().int().min(1_000).max(3_600_000).default(30_000),

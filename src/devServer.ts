@@ -23,6 +23,7 @@ import type { ChainKey, TokenInfo } from './config/types.js';
 import { decodeExecute, FLASH_SOURCE, STRATEGY, VENUE } from './core/planCodec.js';
 import { classifyLandedRevert } from './core/revertCause.js';
 import { makePublicClient, SEQUENCER_TX_URLS } from './core/rpc.js';
+import { RpcBudgetTracker } from './core/rpcBudget.js';
 import { DASHBOARD_HTML } from './dashboardHtml.js';
 import { parseLedgerCsv } from './monitoring/ledger.js';
 
@@ -183,6 +184,11 @@ function buildOverview() {
       FAST_SEND_ALLOW_UNCHECKED: process.env.FAST_SEND_ALLOW_UNCHECKED ?? 'false',
       RACE_SWAP_STREAM: process.env.RACE_SWAP_STREAM ?? 'true',
       MIN_PROFIT_USD: process.env.MIN_PROFIT_USD ?? '2',
+      RPC_MONTHLY_CU_LIMIT: process.env.RPC_MONTHLY_CU_LIMIT ?? '30000000',
+      RPC_BUDGET_UTILIZATION: process.env.RPC_BUDGET_UTILIZATION ?? '0.95',
+      RPC_FAILOVER_THRESHOLD: process.env.RPC_FAILOVER_THRESHOLD ?? '2',
+      RPC_FAILOVER_COOLDOWN_MS: process.env.RPC_FAILOVER_COOLDOWN_MS ?? '60000',
+      QUIET_POLL_MS: process.env.QUIET_POLL_MS ?? '4000',
     },
   };
 }
@@ -266,11 +272,25 @@ async function readTelemetry(requestedDate?: string) {
     }
   }
 
+  const budgetFile = stateDir ? join(stateDir, 'rpc-budget.json') : undefined;
+  const budgetTracker = new RpcBudgetTracker({
+    monthlyLimitCu: Number(process.env.RPC_MONTHLY_CU_LIMIT ?? 30_000_000),
+    utilization: Number(process.env.RPC_BUDGET_UTILIZATION ?? 0.95),
+    failoverThreshold: Number(process.env.RPC_FAILOVER_THRESHOLD ?? 2),
+    failoverCooldownMs: Number(process.env.RPC_FAILOVER_COOLDOWN_MS ?? 60_000),
+    stateFile: budgetFile && existsSync(budgetFile) ? budgetFile : undefined,
+  });
+
   return {
     stateDir: stateDir ?? null,
     ledgerDir: ledgerDir ?? null,
     killSwitchActive,
     breakers,
+    rpcBudget: {
+      present: Boolean(budgetFile && existsSync(budgetFile)),
+      logLine: budgetTracker.formatLogLine(),
+      snapshot: budgetTracker.snapshot(),
+    },
     ledger: {
       date: safeDate,
       availableDates,

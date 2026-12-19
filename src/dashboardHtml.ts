@@ -651,6 +651,29 @@ export const DASHBOARD_HTML = `<!doctype html>
 
           <div class="section">
             <div class="section-head">
+              <h2>Node CU Budget &amp; Tiered RPC Routing</h2>
+              <div class="meta-line" id="budgetMetaLine">Daily allowance resets at 00:00 UTC (01:00 Lagos)</div>
+            </div>
+            <div class="panel">
+              <pre class="code" id="budgetLogLine" style="margin:0 0 16px;padding:12px 14px">node budget: loading…</pre>
+              <div class="table-wrap">
+                <table>
+                  <thead>
+                    <tr>
+                      <th>Traffic Tier</th>
+                      <th>Primary Target</th>
+                      <th>Failover / Budget Behavior</th>
+                      <th class="num">Today Calls</th>
+                    </tr>
+                  </thead>
+                  <tbody id="budgetTierBody"></tbody>
+                </table>
+              </div>
+            </div>
+          </div>
+
+          <div class="section">
+            <div class="section-head">
               <h2>Circuit Breaker Status</h2>
               <div class="meta-line" id="breakerDirMeta">Persisted per chain in CB_STATE_DIR</div>
             </div>
@@ -1044,6 +1067,39 @@ export const DASHBOARD_HTML = `<!doctype html>
         '</tr>';
       }).join('');
 
+      const rb = tel.rpcBudget;
+      if (rb && rb.snapshot) {
+        const s = rb.snapshot;
+        const fmtM = (n) => (n / 1_000_000).toFixed(2) + 'M';
+        document.getElementById('budgetLogLine').textContent = rb.logLine;
+        document.getElementById('budgetMetaLine').textContent =
+          'Month ' + esc(s.month) + ' · ' + s.daysLeftInMonth + ' days left · ' +
+          fmtM(s.todayUsedCu) + ' / ' + fmtM(s.dailyAllowanceCu) + ' today (resets 00:00 UTC / 01:00 Lagos)' +
+          (rb.present ? '' : ' · no local rpc-budget.json yet');
+        const scanTarget = s.scanningOnMain
+          ? '<span class="state-ok">Main Node (Alchemy)</span>'
+          : '<span style="color:var(--amber)">Public Nodes</span>';
+        document.getElementById('budgetTierBody').innerHTML =
+          '<tr>' +
+            '<td><strong>Critical Execution</strong><div style="font-size:12px;color:var(--muted)">Pre-send check (eth_call / estimateGas) &amp; tx send</div></td>' +
+            '<td><span class="state-ok">Main Node (Always)</span></td>' +
+            '<td>Stays on main node even after daily budget ends; 2 consecutive errors → 60s public cooldown</td>' +
+            '<td class="num">' + esc(s.criticalCallsToday) + '</td>' +
+          '</tr>' +
+          '<tr>' +
+            '<td><strong>Price Scanning &amp; Quotes</strong><div style="font-size:12px;color:var(--muted)">Multicall3 batched reads &amp; feed speculation</div></td>' +
+            '<td>' + scanTarget + '</td>' +
+            '<td>Uses main node while within 95% daily allowance, then shifts to public nodes until 00:00 UTC</td>' +
+            '<td class="num">' + esc(s.scanCallsToday) + '</td>' +
+          '</tr>' +
+          '<tr>' +
+            '<td><strong>Background Watchers</strong><div style="font-size:12px;color:var(--muted)">Pool watcher, 3-way reconcile, safety checks, 4s quiet poll</div></td>' +
+            '<td><span style="color:var(--arb)">Free Public Nodes</span></td>' +
+            '<td>Always public-first + Multicall3 batching; quiet backoff 1s → ' + esc(f.QUIET_POLL_MS || '4000') + ' ms</td>' +
+            '<td class="num">' + esc(s.backgroundCallsToday) + '</td>' +
+          '</tr>';
+      }
+
       document.getElementById('breakerDirMeta').textContent = tel.stateDir
         ? 'Reading ' + tel.stateDir + ' (remote Railway halts are cleared via Telegram /resume)'
         : 'No local CB_STATE_DIR detected (remote Railway halts are cleared via Telegram /resume)';
@@ -1416,6 +1472,12 @@ export const DASHBOARD_HTML = `<!doctype html>
       lines.push('FEED_FAST_MAX_REVERT_USD_PER_DAY=0.50');
       lines.push('MIN_PROFIT_USD=' + minProfit);
       lines.push('RACE_SWAP_STREAM=' + (optNoRaceWs ? 'false' : 'true'));
+      lines.push('QUIET_POLL_MS=4000');
+      lines.push('RPC_MONTHLY_CU_LIMIT=30000000');
+      lines.push('RPC_BUDGET_UTILIZATION=0.95');
+      lines.push('RPC_FAILOVER_THRESHOLD=2');
+      lines.push('RPC_FAILOVER_COOLDOWN_MS=60000');
+      lines.push('RPC_BUDGET_LOG_MS=60000');
       document.getElementById('builderOutput').textContent = lines.join('\\n');
     }
 

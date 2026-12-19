@@ -186,6 +186,11 @@ export class ChainWatcher {
     for (const f of this.feeds) f.stop();
   }
 
+  /** Wakes any adaptive polling feeds immediately (e.g. on a pool swap or external price update). */
+  wake(): void {
+    for (const f of this.feeds) f.wake?.();
+  }
+
   headAgeMs(): number {
     return this.head ? this.now() - this.head.receivedAt : Number.POSITIVE_INFINITY;
   }

@@ -26,7 +26,8 @@ import { MorphoWorker } from './workers/morphoWorker.js';
 import { OpL1FeeCache } from './core/gas.js';
 import { makeKillSwitch } from './core/killSwitch.js';
 import { NonceManager } from './core/nonceManager.js';
-import { makeBackgroundClient, makePublicClient, mergeTxUrls } from './core/rpc.js';
+import { makePublicClient, makeTieredClients, mergeTxUrls } from './core/rpc.js';
+import { RpcBudgetTracker } from './core/rpcBudget.js';
 import { TxBroadcaster, type ExecutionRequest } from './core/txBroadcaster.js';
 import { Engine, type Submitter } from './engine/engine.js';
 import { FlashBook } from './engine/flash.js';
@@ -68,14 +69,24 @@ interface Running {
   stop(): void;
 }
 
-async function startChain(key: ChainKey, env: EngineEnv, log: Logger, alerter: Alerter): Promise<Running> {
+async function startChain(key: ChainKey, env: EngineEnv, log: Logger, alerter: Alerter, rpcBudget: RpcBudgetTracker): Promise<Running> {
   const cfg = CHAINS[key];
   const rt = env.chains[key]!;
   const clog = log.child({ chain: key });
-  // Split free RPC traffic: hotClient ranks endpoints by latency for trading/sim/nonces;
-  // bgClient rotates secondary RPCs first so reconcile, race meter & liquidations don't throttle trading.
-  const client = makePublicClient(key, rt.httpUrls, 3_500, { rank: true });
-  const bgClient = makeBackgroundClient(key, rt.httpUrls, 8_000);
+  // Tiered RPC routing:
+  //  - critical (client): pre-send simulation, nonces, and tx broadcast always try the main node first.
+  //  - scan (scanClient): price scans & feed speculation use main node while daily CU budget remains, then public nodes.
+  //  - background (bgClient): pool watcher, safety checks, discovery, reconcile, race meter, and liquidations use free public nodes.
+  const rpc = makeTieredClients({
+    chain: key,
+    urls: rt.httpUrls,
+    budget: rpcBudget,
+    includeDefaultPublic: env.RPC_INCLUDE_PUBLIC_FALLBACKS,
+    logger: clog,
+  });
+  const client = rpc.critical;
+  const scanClient = rpc.scan;
+  const bgClient = rpc.background;
   const secondaryWs = rt.wsUrls.length > 0 ? rt.wsUrls[rt.wsUrls.length - 1] : undefined;
   // Only what the deployed executor allows: registry additions wait for the owner's setTokens /
   // setVenue call, then go live on the next restart.
@@ -95,11 +106,11 @@ async function startChain(key: ChainKey, env: EngineEnv, log: Logger, alerter: A
   const tokens: readonly TokenInfo[] = only ? gate.tokens.filter((t) => only.has(t.symbol.toLowerCase())) : gate.tokens;
   if (only) clog.info({ tokens: tokens.map((t) => t.symbol) }, 'token list narrowed by env');
   // 4-hop loops only if the deployed executor accepts them (older ones reject anything but 3 hops).
-  const fourHop = env.STRATEGY_4HOP && (await executorAcceptsFourHop(client, rt.executor, rt.executionWallet, tokens));
+  const fourHop = env.STRATEGY_4HOP && (await executorAcceptsFourHop(bgClient, rt.executor, rt.executionWallet, tokens));
   if (env.STRATEGY_4HOP && !fourHop) clog.warn('4-hop loops off: the executor does not accept them (redeploy needed)');
 
   const universe = await buildUniverse({
-    client,
+    client: bgClient,
     protocols,
     // A narrowed chain still prices the wrapped native token (gas costs), without watching its pools.
     tokens: only && !tokens.some((t) => t.address.toLowerCase() === cfg.wrappedNative.toLowerCase())
@@ -129,7 +140,16 @@ async function startChain(key: ChainKey, env: EngineEnv, log: Logger, alerter: A
         (url, i) => new WsFeed({ url, label: `ws${i}`, handlers, logger: clog, staleMs: Math.max(cfg.maxHeadAgeMs, 3_000) }),
       );
       if (feeds.length === 0) {
-        feeds.push(new PollFeed({ client: bgClient, label: 'http-poll', handlers, logger: clog, intervalMs: env.POLL_MS || cfg.blockTimeMs }));
+        feeds.push(
+          new PollFeed({
+            client: bgClient,
+            label: 'http-poll',
+            handlers,
+            logger: clog,
+            intervalMs: env.POLL_MS || cfg.blockTimeMs,
+            quietIntervalMs: env.QUIET_POLL_MS,
+          }),
+        );
       }
       return feeds;
     },
@@ -213,6 +233,8 @@ async function startChain(key: ChainKey, env: EngineEnv, log: Logger, alerter: A
       },
       chain: cfg,
       client,
+      scanClient,
+      rpcBudget,
       simulator,
       prices,
       breaker,
@@ -223,7 +245,7 @@ async function startChain(key: ChainKey, env: EngineEnv, log: Logger, alerter: A
       signer,
       nonces,
       privateTxUrl: rt.privateTxUrl,
-      publicTxUrls: mergeTxUrls(key, rt.httpUrls),
+      publicTxUrls: mergeTxUrls(key, [rpc.primaryUrl, ...rpc.publicUrls]),
       killSwitch: makeKillSwitch(process.env, env.KILL_SWITCH_FILE),
     });
     submitter = broadcaster;
@@ -240,7 +262,7 @@ async function startChain(key: ChainKey, env: EngineEnv, log: Logger, alerter: A
   const monitor = new TradeMonitor({
     chain: key,
     inner: submitter,
-    client,
+    client: bgClient,
     executor: rt.executor,
     wallet: rt.executionWallet,
     ledger: ledgerDir ? new TradeLedger(ledgerDir, (e) => clog.warn({ err: e.message }, 'ledger write failed')) : undefined,
@@ -335,7 +357,7 @@ async function startChain(key: ChainKey, env: EngineEnv, log: Logger, alerter: A
     if (protocols.uniswapV4?.poolManager) feedPoolSet.add(strip(protocols.uniswapV4.poolManager));
     if (env.ARBITRUM_FEED_TRADING) {
       feedSpec = new FeedSpeculator({
-        client,
+        client: scanClient,
         watcher,
         localDecoder,
         localOnly: env.FEED_LOCAL_ONLY,
@@ -345,7 +367,12 @@ async function startChain(key: ChainKey, env: EngineEnv, log: Logger, alerter: A
     }
     const spec = feedSpec;
     const m = new SequencerFeedMeter({
-      onFlagged: spec ? (t) => void spec.onFlagged(t) : undefined,
+      onFlagged: spec
+        ? (t) => {
+            watcher.wake();
+            void spec.onFlagged(t);
+          }
+        : undefined,
       url: env.ARBITRUM_SEQUENCER_FEED_URL,
       logger: clog.child({ part: 'seq-feed' }),
       pools: () => feedPoolSet,
@@ -439,7 +466,16 @@ async function startChain(key: ChainKey, env: EngineEnv, log: Logger, alerter: A
         label: 'oracle-updates',
         logger: clog,
         staleMs: 60_000,
-        handlers: { onHead: () => undefined, onLog: () => (w.onPriceUpdate(), morphoW?.onPriceUpdate()), onConnected: () => undefined, onDisconnected: () => undefined },
+        handlers: {
+          onHead: () => undefined,
+          onLog: () => {
+            watcher.wake();
+            w.onPriceUpdate();
+            morphoW?.onPriceUpdate();
+          },
+          onConnected: () => undefined,
+          onDisconnected: () => undefined,
+        },
       });
       prices.setFilters([LiquidationWorker.priceUpdateFilter()]);
       prices.start();
@@ -544,6 +580,7 @@ async function startChain(key: ChainKey, env: EngineEnv, log: Logger, alerter: A
         ...(feedSpec ? [feedSpec.summaryLine(broadcaster?.stats, env.FEED_FAST_SEND ? env.FEED_FAST_MAX_REVERT_USD_PER_DAY : undefined)] : []),
         halt ? `Circuit breaker: HALTED (${halt})` : 'Circuit breaker: ok',
         breakerCounts(breaker),
+        rpcBudget.formatLogLine(),
       ].join('\n');
     },
   };
@@ -591,16 +628,32 @@ async function main(): Promise<void> {
   process.on('uncaughtException', (e) => fatal('uncaught exception', e));
   process.on('unhandledRejection', (e) => fatal('unhandled rejection', e));
 
+  const rpcBudget = new RpcBudgetTracker({
+    monthlyLimitCu: env.RPC_MONTHLY_CU_LIMIT,
+    utilization: env.RPC_BUDGET_UTILIZATION,
+    failoverThreshold: env.RPC_FAILOVER_THRESHOLD,
+    failoverCooldownMs: env.RPC_FAILOVER_COOLDOWN_MS,
+    stateFile: env.CB_STATE_DIR ? `${env.CB_STATE_DIR}/rpc-budget.json` : undefined,
+  });
+
   log.info({ chains: Object.keys(env.chains), dryRun: env.DRY_RUN, alerts: alerter.enabled, heartbeat: Boolean(env.HEARTBEAT_URL) }, 'arbitron engine starting');
   let running: Running[];
   try {
-    running = await Promise.all((Object.keys(env.chains) as ChainKey[]).map((k) => startChain(k, env, log, alerter)));
+    running = await Promise.all((Object.keys(env.chains) as ChainKey[]).map((k) => startChain(k, env, log, alerter, rpcBudget)));
   } catch (e) {
     alerter.send('startfail', 'critical', `engine failed to start: ${(e as Error).message.slice(0, 200)}`, { force: true });
     await new Promise((r) => setTimeout(r, 1_500));
     throw e;
   }
   alerter.send('started', 'info', `started: ${running.map((r) => `${r.key} ${r.mode}, ${r.pools} pools`).join('; ')}`, { force: true });
+  // Once-a-minute Railway log line showing daily & monthly CU budget + active price-scanning target.
+  log.info(rpcBudget.formatLogLine());
+  const budgetTimer = setInterval(() => {
+    rpcBudget.flush();
+    log.info(rpcBudget.formatLogLine());
+  }, env.RPC_BUDGET_LOG_MS);
+  budgetTimer.unref?.();
+
   let control: TelegramControl | undefined;
   if (env.TELEGRAM_CONTROL && env.TELEGRAM_BOT_TOKEN && env.TELEGRAM_CHAT_ID) {
     control = new TelegramControl({
@@ -620,6 +673,8 @@ async function main(): Promise<void> {
   const shutdown = (sig: string) => {
     log.info({ sig }, 'shutting down');
     alerter.send('stopped', 'warn', `stopping (${sig}): redeploy or manual stop`, { force: true });
+    clearInterval(budgetTimer);
+    rpcBudget.flush();
     stopHeartbeat();
     control?.stop();
     for (const r of running) r.stop();
