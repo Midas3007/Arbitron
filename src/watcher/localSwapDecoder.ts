@@ -62,6 +62,34 @@ const ROUTER_ABI = parseAbi([
   'function swapExactTokensForETH(uint256 amountIn, uint256 amountOutMin, address[] path, address to, uint256 deadline)',
   // Direct V3-style / Algebra pool swap
   'function swap(address recipient, bool zeroForOne, int256 amountSpecified, uint160 sqrtPriceLimitX96, bytes data)',
+  // Benign SwapRouter02 / PeripheryPayments inner multicall helpers (never mutate pool state)
+  'function wrapETH(uint256 value)',
+  'function unwrapWETH9(uint256 amountMinimum)',
+  'function unwrapWETH9(uint256 amountMinimum, address recipient)',
+  'function unwrapWETH9WithFee(uint256 amountMinimum, address recipient, uint256 feeBips, address feeRecipient)',
+  'function refundETH()',
+  'function sweepToken(address token, uint256 amountMinimum)',
+  'function sweepToken(address token, uint256 amountMinimum, address recipient)',
+  'function sweepTokenWithFee(address token, uint256 amountMinimum, address recipient, uint256 feeBips, address feeRecipient)',
+  'function pull(address token, uint256 value)',
+  'function selfPermit(address token, uint256 value, uint256 deadline, uint8 v, bytes32 r, bytes32 s)',
+  'function selfPermitIfNecessary(address token, uint256 value, uint256 deadline, uint8 v, bytes32 r, bytes32 s)',
+  'function selfPermitAllowed(address token, uint256 nonce, uint256 expiry, uint8 v, bytes32 r, bytes32 s)',
+  'function selfPermitAllowedIfNecessary(address token, uint256 nonce, uint256 expiry, uint8 v, bytes32 r, bytes32 s)',
+]);
+
+const BENIGN_MULTICALL_FNS = new Set<string>([
+  'wrapETH',
+  'unwrapWETH9',
+  'unwrapWETH9WithFee',
+  'refundETH',
+  'sweepToken',
+  'sweepTokenWithFee',
+  'pull',
+  'selfPermit',
+  'selfPermitIfNecessary',
+  'selfPermitAllowed',
+  'selfPermitAllowedIfNecessary',
 ]);
 
 /** Universal Router command IDs (low 5 bits; bit 0x80 is FLAG_ALLOW_REVERT). */
@@ -133,6 +161,25 @@ const KNOWN_UNIVERSAL_ROUTERS = new Set<string>([
   '0xec8b0f7ffe3ae75d7ffab09429e3675bb63503e4', // Arbitrum UniversalRouter v1
   '0x6ff5693b99212da76ad316178a184ab56d299b43', // Base UniversalRouter v2
   '0x3fc91a3afd70395cd496c647d5a6cc9d4b2b7fad', // Base UniversalRouter v1.2
+]);
+
+/** Major DEX aggregators whose large swaps move pools and benefit from selective pre-block eth_simulateV1. */
+export const KNOWN_AGGREGATOR_ROUTERS: ReadonlySet<string> = new Set<string>([
+  '0x111111125421ca6dc452d289314280a0f8842a65', // 1inch v6
+  '0x1111111254eeb25477b68fb85ed929f73a960582', // 1inch v5
+  '0xa669e7a0d4b3e4fa48af2de86bd4cd7126be4e13', // Odos v2 (Arbitrum)
+  '0x19ceead7105607cd444f5ad10dd51356436095a1', // Odos v2 (Base)
+  '0x6131b5fae19ea4f9d964eac0408e4408b66337b5', // KyberSwap MetaRouter
+  '0xdef171fe48cf0115b1d80b88dc8eab59176fee57', // ParaSwap Augustus v5
+  '0x6a000f20005980200259b80c5102003040001068', // ParaSwap Augustus v6
+  '0x0000000000001ff3684f28c67538d4d072c22734', // 0x AllowanceHolder
+  '0xdef1c0ded9bec7f1a1670819833240f027b25eff', // 0x Exchange Proxy
+  '0x1231deb6f5749ef6ce6943a275a1d3e7486f4eae', // LI.FI Diamond
+  '0x000000000022d473030f116ddee9f6b43ac78ba3', // Permit2 / routed swaps
+  '0x68b3465833fb72a70ecdf485e0e4c7bd8665fc45', // Uniswap SwapRouter02 (Arbitrum)
+  '0x2626664c2603336e57b271c5c0b26f421741e481', // Uniswap SwapRouter02 (Base)
+  '0x1f721e2e82f6676fce4ea07a59a7cf0987a89f5b', // Camelot V3 Router
+  '0x1b81d678ffb9c0263b24a97847620c99d213eb14', // PancakeSwap V3 Router
 ]);
 
 interface V3Hop {
@@ -260,9 +307,23 @@ export class LocalSwapDecoder {
   knownRoutersNoPrefix(): Set<string> {
     const out = new Set<string>();
     for (const r of KNOWN_UNIVERSAL_ROUTERS) out.add(r.slice(2));
+    for (const r of KNOWN_AGGREGATOR_ROUTERS) out.add(r.slice(2));
     for (const r of this.routerToV3Venue.keys()) out.add(r.slice(2));
     for (const r of this.routerToAlgebraVenue.keys()) out.add(r.slice(2));
     for (const r of this.routerToV2Venue.keys()) out.add(r.slice(2));
+    return out;
+  }
+
+  /** Known DEX routers, aggregators, and tracked pool addresses (0x-prefixed lowercase) eligible for selective eth_simulateV1. */
+  knownSimTargets(extraTargets?: Iterable<string>): Set<string> {
+    const out = new Set<string>();
+    for (const r of KNOWN_UNIVERSAL_ROUTERS) out.add(r);
+    for (const r of KNOWN_AGGREGATOR_ROUTERS) out.add(r);
+    for (const r of this.routerToV3Venue.keys()) out.add(r);
+    for (const r of this.routerToAlgebraVenue.keys()) out.add(r);
+    for (const r of this.routerToV2Venue.keys()) out.add(r);
+    for (const p of this.byAddr.keys()) out.add(p);
+    if (extraTargets) for (const e of extraTargets) out.add(lc(e));
     return out;
   }
 
@@ -344,6 +405,10 @@ export class LocalSwapDecoder {
       decoded = decodeFunctionData({ abi: ROUTER_ABI, data }) as { functionName: string; args: readonly unknown[] };
     } catch {
       return { kind: 'unsupported' };
+    }
+
+    if (BENIGN_MULTICALL_FNS.has(decoded.functionName)) {
+      return { kind: 'ok' };
     }
 
     switch (decoded.functionName) {

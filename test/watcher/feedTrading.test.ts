@@ -171,4 +171,89 @@ describe('feed trading: speculative pool state', () => {
     await s.onFlagged({ seq: 4, hash: `0x${'04'.repeat(32)}`, raw: rawBytes });
     expect(simCount).toBe(3);
   });
+
+  it('selectiveSim simulates only big known-router/aggregator swaps and respects budget guard', async () => {
+    const odos = '0xa669e7a0d4b3e4fa48af2de86bd4cd7126be4e13' as const;
+    const randomBot = '0xe5af4835c8723a38e5f08833d2a72a5c28f92781' as const;
+    let budgetOk = true;
+    let sims = 0;
+    const s = new FeedSpeculator({
+      client: {} as never,
+      logger: nullLogger,
+      watcher: { applySpeculative: () => [] },
+      selectiveSim: true,
+      simTargetSet: new Set([odos]),
+      minSimEthWei: 250_000_000_000_000_000n, // 0.25 ETH
+      minSimGas: 400_000n,
+      canSimulate: () => budgetOk,
+      simulate: async () => {
+        sims++;
+        return { ok: true, logs: [] };
+      },
+    });
+    const { privateKeyToAccount } = await import('viem/accounts');
+    const acct = privateKeyToAccount(`0x${'11'.repeat(32)}`);
+    const sign = async (to: `0x${string}`, value: bigint, gas: bigint) => {
+      const raw = await acct.signTransaction({
+        chainId: 42161,
+        type: 'eip1559',
+        to,
+        data: '0x1234',
+        value,
+        nonce: 0,
+        gas,
+        maxFeePerGas: 1n,
+        maxPriorityFeePerGas: 0n,
+      });
+      return Buffer.from(raw.slice(2), 'hex');
+    };
+
+    // 1. Unknown contract even with high gas -> skipped
+    await s.onFlagged({ seq: 1, hash: `0x${'01'.repeat(32)}`, raw: await sign(randomBot, 0n, 800_000n) });
+    // 2. Known router (Odos) with tiny value & low gas -> skipped
+    await s.onFlagged({ seq: 2, hash: `0x${'02'.repeat(32)}`, raw: await sign(odos, 10_000_000_000_000_000n, 200_000n) });
+    expect(sims).toBe(0);
+    expect(s.stats.simSkippedSelective).toBe(2);
+
+    // 3. Known router (Odos) with >= 0.25 ETH value -> simulated!
+    await s.onFlagged({ seq: 3, hash: `0x${'03'.repeat(32)}`, raw: await sign(odos, 300_000_000_000_000_000n, 200_000n) });
+    // 4. Known router (Odos) with >= 400k gas (multi-hop ERC20 arb/swap) -> simulated!
+    await s.onFlagged({ seq: 4, hash: `0x${'04'.repeat(32)}`, raw: await sign(odos, 0n, 500_000n) });
+    expect(sims).toBe(2);
+
+    // 5. Daily CU budget exhausted -> skipped!
+    budgetOk = false;
+    await s.onFlagged({ seq: 5, hash: `0x${'05'.repeat(32)}`, raw: await sign(odos, 500_000_000_000_000_000n, 500_000n) });
+    expect(sims).toBe(2);
+    expect(s.stats.simSkippedSelective).toBe(3);
+  });
+
+  it('ChainWatcher.filters() combines normal pools and V4 PoolManager into 1 single log subscription', () => {
+    const p = v2Pool(tok('WETH'), tok('USDC'), 3000, 10);
+    const v4Pool = {
+      ...p,
+      meta: {
+        ...p.meta,
+        id: 'uniV4:0x1111',
+        kind: 'uniV4' as const,
+        address: '0x360e68faccca8ca495c1b759fd9eee466db9fb32' as const,
+        v4: {
+          poolId: `0x${'ab'.repeat(32)}` as Hex,
+          key: {
+            currency0: tok('WETH').address,
+            currency1: tok('USDC').address,
+            fee: 500,
+            tickSpacing: 10,
+            hooks: '0x0000000000000000000000000000000000000000' as const,
+          },
+        },
+      },
+    };
+    const w = makeWatcher([p, v4Pool]);
+    const filters = w.filters();
+    expect(filters).toHaveLength(1);
+    expect(Array.isArray(filters[0]!.address)).toBe(true);
+    expect(filters[0]!.topics).toHaveLength(1);
+    w.stop();
+  });
 });

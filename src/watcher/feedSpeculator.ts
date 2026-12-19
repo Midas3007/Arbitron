@@ -37,6 +37,16 @@ export interface FeedSpeculatorOptions {
   maxInFlight?: number;
   /** Hard cap on eth_simulateV1 RPC calls per 60s window (0 = unlimited). Protects paid CU quotas. */
   maxSimsPerMin?: number;
+  /** When true, only call eth_simulateV1 for likely price-moving DEX/aggregator swaps (major routers + size/gas floor). */
+  selectiveSim?: boolean;
+  /** Lowercase 0x-prefixed router/aggregator/pool addresses eligible when selectiveSim is true. */
+  simTargetSet?: ReadonlySet<string>;
+  /** Minimum native ETH value (wei) that qualifies a swap for selective eth_simulateV1 (default 0.25 ETH). */
+  minSimEthWei?: bigint;
+  /** Minimum gas limit that qualifies an ERC-20 aggregator swap for selective eth_simulateV1 (default 400_000n). */
+  minSimGas?: bigint;
+  /** Optional budget check (e.g. rpcBudget.canScanOnMain) — skips paid eth_simulateV1 once daily CU cap is reached. */
+  canSimulate?: () => boolean;
   /** Re-read a speculatively updated pool if its real logs haven't arrived after this long. */
   ttlMs?: number;
   clock?: () => number;
@@ -65,6 +75,7 @@ export class FeedSpeculator {
     noPoolLogs: 0,
     applied: 0,
     dropped: 0,
+    simSkippedSelective: 0,
     undecodable: 0,
   };
   private inFlight = 0;
@@ -122,8 +133,23 @@ export class FeedSpeculator {
       }
     }
 
-    // ---- Fallback path: eth_simulateV1 (skipped if localOnly or RPC doesn't support it) ----
+    // ---- Fallback path: eth_simulateV1 (skipped if localOnly, budget exhausted, or RPC doesn't support it) ----
     if (this.o.localOnly || this.rpcSimUnsupported) return;
+    if (this.o.canSimulate && !this.o.canSimulate()) {
+      this.stats.simSkippedSelective++;
+      return;
+    }
+    if (this.o.selectiveSim) {
+      const toLc = parsed.to?.toLowerCase();
+      const targetOk = !this.o.simTargetSet || (toLc !== undefined && this.o.simTargetSet.has(toLc));
+      const minEth = this.o.minSimEthWei ?? 250_000_000_000_000_000n; // 0.25 ETH
+      const minGas = this.o.minSimGas ?? 400_000n;
+      const sizeOk = parsed.value >= minEth || parsed.gas >= minGas;
+      if (!targetOk || !sizeOk) {
+        this.stats.simSkippedSelective++;
+        return;
+      }
+    }
 
     if (this.inFlight >= (this.o.maxInFlight ?? 4)) {
       this.stats.dropped++;

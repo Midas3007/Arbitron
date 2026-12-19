@@ -489,18 +489,22 @@ describe('RpcBudgetTracker & tiered failover routing', () => {
     expect(baseOnlyAlchemy.wsUrls.some(isMeteredProviderUrl)).toBe(false);
     expect(baseOnlyAlchemy.raceSwapWs && isMeteredProviderUrl(baseOnlyAlchemy.raceSwapWs)).toBe(false);
 
-    // Arbitrum configured with Alchemy + PublicNode -> keeps PublicNode only
+    // Arbitrum configured with Alchemy + PublicNode -> strips Alchemy and tops up with free dRPC WS
     const arbMixed = selectWatcherWsUrls('arbitrum', [
       'wss://arb-mainnet.g.alchemy.com/v2/secret',
       'wss://arbitrum-one-rpc.publicnode.com',
     ]);
     expect(arbMixed.strippedMetered).toBe(1);
-    expect(arbMixed.wsUrls).toEqual(['wss://arbitrum-one-rpc.publicnode.com']);
-    expect(arbMixed.raceSwapWs).toBe('wss://arbitrum-one-rpc.publicnode.com');
+    expect(arbMixed.wsUrls).toEqual([
+      'wss://arbitrum-one-rpc.publicnode.com',
+      'wss://arbitrum.drpc.org',
+    ]);
+    expect(arbMixed.raceSwapWs).toBe('wss://arbitrum.drpc.org');
 
-    // Opt-in allowMeteredWs=true keeps Alchemy for watcher, still refuses metered raceSwapWs
+    // Opt-in allowMeteredWs=true with includeDefaultPublic=false keeps Alchemy only, still refuses metered raceSwapWs
     const arbAllowed = selectWatcherWsUrls('base', ['wss://base-mainnet.g.alchemy.com/v2/secret'], {
       allowMeteredWs: true,
+      includeDefaultPublic: false,
     });
     expect(arbAllowed.strippedMetered).toBe(0);
     expect(arbAllowed.wsUrls).toEqual(['wss://base-mainnet.g.alchemy.com/v2/secret']);

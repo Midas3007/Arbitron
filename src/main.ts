@@ -380,6 +380,7 @@ async function startChain(key: ChainKey, env: EngineEnv, log: Logger, alerter: A
     }
     if (protocols.uniswapV4?.poolManager) feedPoolSet.add(strip(protocols.uniswapV4.poolManager));
     if (env.ARBITRUM_FEED_TRADING) {
+      const extraTargets = protocols.uniswapV4?.poolManager ? [protocols.uniswapV4.poolManager] : [];
       feedSpec = new FeedSpeculator({
         client: scanClient,
         watcher,
@@ -387,6 +388,11 @@ async function startChain(key: ChainKey, env: EngineEnv, log: Logger, alerter: A
         localOnly: env.FEED_LOCAL_ONLY,
         maxInFlight: env.FEED_MAX_IN_FLIGHT,
         maxSimsPerMin: env.FEED_MAX_SIMS_PER_MIN,
+        selectiveSim: env.FEED_SIM_SELECTIVE,
+        simTargetSet: localDecoder.knownSimTargets(extraTargets),
+        minSimEthWei: BigInt(Math.round(env.FEED_SIM_MIN_ETH * 1e9)) * 1_000_000_000n,
+        minSimGas: BigInt(env.FEED_SIM_MIN_GAS),
+        canSimulate: () => rpcBudget.canScanOnMain(),
         logger: clog.child({ part: 'feed-trading' }),
       });
     }

@@ -46,12 +46,29 @@ export const TOPIC = {
   AERO_SYNC: sig('Sync(uint256,uint256)'),
   V3_SWAP: sig('Swap(address,address,int256,int256,uint160,uint128,int24)'),
   PCS_SWAP: sig('Swap(address,address,int256,int256,uint160,uint128,int24,uint128,uint128)'),
+  V3_MINT: sig('Mint(address,address,int24,int24,uint128,uint256,uint256)'),
+  V3_BURN: sig('Burn(address,int24,int24,uint128,uint256,uint256)'),
   V4_SWAP: sig('Swap(bytes32,address,int128,int128,uint160,uint128,int24,uint24)'),
   V4_MODIFY: sig('ModifyLiquidity(bytes32,address,int24,int24,int256,bytes32)'),
   /** Algebra directional-fee pools (Camelot V3) and single-fee Algebra v1.9. */
   ALGEBRA_FEE2: sig('Fee(uint16,uint16)'),
   ALGEBRA_FEE1: sig('Fee(uint16)'),
+  CAMELOT_V2_FEE: sig('FeePercentUpdated(uint16,uint16)'),
 } as const;
+
+const WATCHED_LOG_TOPICS: Hex[] = [
+  TOPIC.UNIV2_SYNC,
+  TOPIC.AERO_SYNC,
+  TOPIC.V3_SWAP,
+  TOPIC.PCS_SWAP,
+  TOPIC.V3_MINT,
+  TOPIC.V3_BURN,
+  TOPIC.V4_SWAP,
+  TOPIC.V4_MODIFY,
+  TOPIC.ALGEBRA_FEE2,
+  TOPIC.ALGEBRA_FEE1,
+  TOPIC.CAMELOT_V2_FEE,
+];
 
 const word = (data: Hex, i: number): bigint => BigInt(`0x${data.slice(2 + 64 * i, 2 + 64 * (i + 1)) || '0'}`);
 const FETCHED = Number.MAX_SAFE_INTEGER;
@@ -142,14 +159,16 @@ export class ChainWatcher {
   }
 
   filters(): LogFilter[] {
-    const out: LogFilter[] = [];
-    const addrs = [...this.byAddr.values()].map((p) => p.meta.address);
-    if (addrs.length) out.push({ address: addrs });
-    const ids = [...this.byV4.values()].map((p) => p.meta.v4!.poolId);
-    if (ids.length && this.o.protocols.uniswapV4) {
-      out.push({ address: this.o.protocols.uniswapV4.poolManager, topics: [[TOPIC.V4_SWAP, TOPIC.V4_MODIFY], ids] });
+    const addrs: Address[] = [...this.byAddr.values()].map((p) => p.meta.address);
+    const hasV4 = this.byV4.size > 0 && Boolean(this.o.protocols.uniswapV4);
+    if (hasV4) {
+      addrs.push(this.o.protocols.uniswapV4!.poolManager);
     }
-    return out;
+    if (addrs.length === 0) return [];
+    // Single combined log filter keeps every WebSocket at 2 subscriptions total (newHeads + 1 logs),
+    // preventing "Subscription limit exceeded" on free public WS providers (dRPC / PublicNode)
+    // and avoiding multi-topic[1] arrays that fail eth_getLogs during backfill.
+    return [{ address: addrs, topics: [WATCHED_LOG_TOPICS] }];
   }
 
   start(): void {

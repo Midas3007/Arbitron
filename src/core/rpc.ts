@@ -135,10 +135,10 @@ export function selectWatcherWsUrls(
     }
   }
 
-  // If the user configured metered WS URLs (e.g. Alchemy) and we stripped them, seamlessly
-  // substitute the chain's free public WS feeds so live streaming stays fast at 0 CUs.
+  // Top up with the chain's free public WS feeds (deduplicated) so both Base and Arbitrum
+  // always race multiple independent WebSockets in parallel ("first copy wins") at 0 Alchemy CUs.
   const hasLocal = configuredWsUrls.some((u) => isLocalUrl(u));
-  if (kept.length === 0 && strippedMetered > 0 && includePublic && !hasLocal) {
+  if (includePublic && !hasLocal && (configuredWsUrls.length > 0 || strippedMetered > 0)) {
     for (const u of DEFAULT_PUBLIC_WS_URLS[chain] ?? []) {
       const k = normalizeUrl(u);
       if (!seen.has(k)) {
