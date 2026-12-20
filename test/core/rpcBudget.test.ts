@@ -489,7 +489,7 @@ describe('RpcBudgetTracker & tiered failover routing', () => {
     expect(baseOnlyAlchemy.wsUrls.some(isMeteredProviderUrl)).toBe(false);
     expect(baseOnlyAlchemy.raceSwapWs && isMeteredProviderUrl(baseOnlyAlchemy.raceSwapWs)).toBe(false);
 
-    // Arbitrum configured with Alchemy + PublicNode -> strips Alchemy and tops up with free dRPC WS
+    // Arbitrum configured with Alchemy + PublicNode -> strips Alchemy and tops up with free Tenderly WS
     const arbMixed = selectWatcherWsUrls('arbitrum', [
       'wss://arb-mainnet.g.alchemy.com/v2/secret',
       'wss://arbitrum-one-rpc.publicnode.com',
@@ -497,9 +497,9 @@ describe('RpcBudgetTracker & tiered failover routing', () => {
     expect(arbMixed.strippedMetered).toBe(1);
     expect(arbMixed.wsUrls).toEqual([
       'wss://arbitrum-one-rpc.publicnode.com',
-      'wss://arbitrum.drpc.org',
+      'wss://arbitrum.gateway.tenderly.co',
     ]);
-    expect(arbMixed.raceSwapWs).toBe('wss://arbitrum.drpc.org');
+    expect(arbMixed.raceSwapWs).toBe('wss://arbitrum.gateway.tenderly.co');
 
     // Opt-in allowMeteredWs=true with includeDefaultPublic=false keeps Alchemy only, still refuses metered raceSwapWs
     const arbAllowed = selectWatcherWsUrls('base', ['wss://base-mainnet.g.alchemy.com/v2/secret'], {
@@ -509,5 +509,31 @@ describe('RpcBudgetTracker & tiered failover routing', () => {
     expect(arbAllowed.strippedMetered).toBe(0);
     expect(arbAllowed.wsUrls).toEqual(['wss://base-mainnet.g.alchemy.com/v2/secret']);
     expect(arbAllowed.raceSwapWs).toBeUndefined();
+  });
+
+  it('sendRawTransaction reuses a persistent keep-alive TCP socket across calls', async () => {
+    const http = await import('node:http');
+    const { sendRawTransaction } = await import('../../src/core/rpc.js');
+    let sockets = 0;
+    const srv = http.createServer((req, res) => {
+      let raw = '';
+      req.on('data', (c) => (raw += c));
+      req.on('end', () => {
+        res.writeHead(200, { 'content-type': 'application/json', connection: 'keep-alive' });
+        res.end(JSON.stringify({ jsonrpc: '2.0', id: 1, result: `0x${'ab'.repeat(32)}` }));
+      });
+    });
+    srv.on('connection', () => sockets++);
+    await new Promise<void>((r) => srv.listen(0, '127.0.0.1', r));
+    const port = (srv.address() as { port: number }).port;
+    try {
+      const h1 = await sendRawTransaction(`http://127.0.0.1:${port}`, '0x02aa');
+      const h2 = await sendRawTransaction(`http://127.0.0.1:${port}`, '0x02bb');
+      expect(h1).toBe(`0x${'ab'.repeat(32)}`);
+      expect(h2).toBe(`0x${'ab'.repeat(32)}`);
+      expect(sockets).toBe(1);
+    } finally {
+      srv.close();
+    }
   });
 });

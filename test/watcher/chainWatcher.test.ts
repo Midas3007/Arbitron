@@ -207,4 +207,38 @@ describe('reconcile: cheap drift checks, full re-read every reconcileFullMs (13 
     (b as unknown as { ticks: Map<number, bigint> }).ticks = new Map([[10, 5n]]);
     expect(sameHead(a, b)).toBe(true);
   });
+
+  it('backfill skips cleanly when HTTP head lags behind WS head instead of sending fromBlock > toBlock', async () => {
+    const p = v3Pool();
+    let getLogsCalls = 0;
+    const client = {
+      getBlockNumber: async () => 90n, // lags behind WS head 100n
+      request: async () => {
+        getLogsCalls++;
+        throw new Error('Invalid parameters');
+      },
+    } as unknown as PublicClient;
+    let triggerConnect: ((feed: string) => void) | undefined;
+    const w = new ChainWatcher({
+      chain: CHAINS.arbitrum,
+      client,
+      protocols: getProtocols('arbitrum'),
+      pools: [p],
+      makeFeeds: (h) => {
+        triggerConnect = h.onConnected;
+        return [{ label: 'ws0', start: () => undefined, stop: () => undefined, setFilters: () => undefined }];
+      },
+      logger: nullLogger,
+      windowWords: 2,
+      reconcileMs: 0,
+    });
+    w.start();
+    w.onHead(head(100n));
+    triggerConnect!('ws1');
+    await new Promise((r) => setTimeout(r, 20));
+    expect(getLogsCalls).toBe(0);
+    expect(w.stats.backfills).toBe(0);
+    expect(p.dirty).toBe(false);
+    w.stop();
+  });
 });

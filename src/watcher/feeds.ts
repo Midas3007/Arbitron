@@ -212,6 +212,13 @@ export class WsFeed implements Feed {
     this.subs.clear();
     this.pendingSub.clear();
     const subscribeHeads = this.o.subscribeHeads !== false;
+    let notifiedConnected = false;
+    const notifyConnected = () => {
+      if (notifiedConnected || this.ws !== ws) return;
+      notifiedConnected = true;
+      this.backoff = this.o.minBackoffMs ?? 250;
+      this.o.handlers.onConnected(this.label);
+    };
     ws.on('pong', () => {
       this.lastMsgAt = this.now();
     });
@@ -221,8 +228,9 @@ export class WsFeed implements Feed {
       this.lastMsgAt = this.now();
       if (subscribeHeads) this.send('eth_subscribe', ['newHeads'], 'heads');
       for (const f of this.filters) this.send('eth_subscribe', ['logs', f], 'logs');
-      if (this.pendingSub.size === 0) this.backoff = this.o.minBackoffMs ?? 250;
-      this.o.handlers.onConnected(this.label);
+      // Only signal connected immediately when no subscriptions need confirmation; otherwise wait
+      // until every eth_subscribe succeeds so rate-limited rejects don't trigger backfill storms.
+      if (this.pendingSub.size === 0) notifyConnected();
     });
     ws.on('message', (buf: WebSocket.RawData) => {
       this.lastMsgAt = this.now();
@@ -243,7 +251,7 @@ export class WsFeed implements Feed {
           ws.terminate();
         } else if (kind && typeof msg.result === 'string') {
           this.subs.set(msg.result, kind);
-          if (this.pendingSub.size === 0) this.backoff = this.o.minBackoffMs ?? 250;
+          if (this.pendingSub.size === 0) notifyConnected();
         }
         return;
       }
@@ -257,7 +265,7 @@ export class WsFeed implements Feed {
       this.ws = undefined;
       ws.removeAllListeners();
       ws.on('error', () => undefined);
-      this.o.handlers.onDisconnected(this.label, reason);
+      if (notifiedConnected) this.o.handlers.onDisconnected(this.label, reason);
       if (this.stopped) return;
       const wait = this.backoff;
       this.backoff = Math.min(this.backoff * 2, this.o.maxBackoffMs ?? 60_000);

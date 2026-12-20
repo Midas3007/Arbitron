@@ -222,4 +222,40 @@ describe('engine', () => {
     expect(engine.stats.chaseTriggered).toBe(2);
     expect(sent.length).toBe(3);
   });
+
+  it('prunes sub-gas/below-min cycles via exact concave upper bound without invoking sizeCycle', async () => {
+    const { engine, cheap, flash } = build({ [`${pm}:${USDC.toLowerCase()}`]: 10n ** 15n, [`${pm}:${WETH.toLowerCase()}`]: 10n ** 24n }, 1_000_000);
+    await flash.refresh();
+    expect(engine.evaluate([cheap.meta.id], head())).toHaveLength(0);
+    expect(engine.stats.belowMin).toBeGreaterThan(0);
+    // Because (rate - 1) * maxTradeUsd < minProfitUsd ($1M), sizeCycle is skipped entirely.
+    expect(engine.stats.sized).toBe(0);
+  });
+
+  it('stops sizing tail candidates once a top opportunity is found and maxEvalMs is reached', async () => {
+    const p1 = v2Pool(tok('WETH'), tok('USDC'), 3000, 100);
+    const p2 = v2Pool(tok('WETH'), tok('USDC'), 3060, 100);
+    const p3 = v2Pool(tok('WETH'), tok('USDC'), 3045, 100);
+    const watcher = makeWatcher([p1, p2, p3]);
+    watcher.onHead(head());
+    const flash = fakeFlash({ [`${pm}:${USDC.toLowerCase()}`]: 10n ** 15n, [`${pm}:${WETH.toLowerCase()}`]: 10n ** 24n });
+    await flash.refresh();
+    let now = 100;
+    const engine = new Engine({
+      chain: CHAINS.base,
+      watcher,
+      prices,
+      tokens,
+      flash,
+      submitter: { submit: async () => ({ status: 'skipped' }) },
+      logger: nullLogger,
+      // Advance simulated clock by 15ms on each read so after the first sized opp we hit maxEvalMs=10.
+      clock: () => (now += 15),
+      cfg: { minProfitUsd: 2, maxTradeUsd: 250_000, crossDex: true, triangular: false, maxCycles: 100, deadlineSec: 10, gasBase: 150_000, gasPerHop: 130_000, sanityMaxProfitBps: 1_000, maxSubmitPerUpdate: 2, maxEvalMs: 10 },
+    });
+    const opps = engine.evaluate([p1.meta.id], head());
+    expect(opps).toHaveLength(1);
+    expect(engine.stats.sized).toBe(1);
+    expect(opps[0]!.netUsd).toBeGreaterThan(2);
+  });
 });

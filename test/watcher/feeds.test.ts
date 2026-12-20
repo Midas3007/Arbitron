@@ -87,6 +87,8 @@ describe('WsFeed', () => {
       });
     });
 
+    let connects = 0;
+    let disconnects = 0;
     const feed = new WsFeed({
       url: `ws://127.0.0.1:${port}`,
       label: 'rate-limited',
@@ -96,14 +98,17 @@ describe('WsFeed', () => {
       minBackoffMs: 20,
       rateLimitBackoffMs: 300,
       maxBackoffMs: 1_000,
-      handlers: { onHead: () => undefined, onLog: () => undefined, onConnected: () => undefined, onDisconnected: () => undefined },
+      handlers: { onHead: () => undefined, onLog: () => undefined, onConnected: () => connects++, onDisconnected: () => disconnects++ },
     });
     feed.setFilters([{ address: `0x${'2'.repeat(40)}` }]);
     feed.start();
     // Wait 180 ms: if backoff had reset to 20ms on open, it would have reconnected ~8 times;
-    // with rateLimitBackoffMs=300 it must stay at 1 attempt during that window.
+    // with rateLimitBackoffMs=300 it must stay at 1 attempt during that window, and never fire
+    // onConnected/onDisconnected before eth_subscribe succeeds (prevents backfill storms).
     await new Promise((r) => setTimeout(r, 180));
     expect(attempts).toBe(1);
+    expect(connects).toBe(0);
+    expect(disconnects).toBe(0);
     expect(receivedMethods).toEqual(['logs']); // did NOT subscribe to newHeads
     feed.stop();
     wss.close();

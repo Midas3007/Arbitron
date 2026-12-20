@@ -13,6 +13,8 @@
  *    race meter, and liquidations. Always uses free public nodes first so background polling never
  *    burns the main node's monthly CU allowance.
  */
+import httpMod from 'node:http';
+import httpsMod from 'node:https';
 import {
   createPublicClient,
   custom,
@@ -70,11 +72,11 @@ export const DEFAULT_PUBLIC_RPC_URLS: Record<ChainKey, readonly string[]> = {
 export const DEFAULT_PUBLIC_WS_URLS: Record<ChainKey, readonly string[]> = {
   arbitrum: [
     'wss://arbitrum-one-rpc.publicnode.com',
-    'wss://arbitrum.drpc.org',
+    'wss://arbitrum.gateway.tenderly.co',
   ],
   base: [
     'wss://base-rpc.publicnode.com',
-    'wss://base.drpc.org',
+    'wss://base.gateway.tenderly.co',
   ],
   optimism: [
     'wss://optimism-rpc.publicnode.com',
@@ -456,28 +458,71 @@ export function makeBackgroundClient(chain: ChainKey, urls: readonly string[], t
   return makePublicClient(chain, rotated, timeoutMs, { rank: false, multicallBatch: true });
 }
 
-/** Raw eth_sendRawTransaction against one URL (used for private endpoints and fan-out). */
-export async function sendRawTransaction(url: string, rawTx: Hex, timeoutMs = 2_500): Promise<Hex> {
-  const res = await fetch(url, {
-    method: 'POST',
-    headers: { 'content-type': 'application/json' },
-    body: JSON.stringify({ jsonrpc: '2.0', id: 1, method: 'eth_sendRawTransaction', params: [rawTx] }),
-    signal: AbortSignal.timeout(timeoutMs),
+/**
+ * Persistent TCP+TLS keep-alive agents for latency-critical tx broadcast and warmer pings.
+ * Node's global `fetch` (undici) drops idle sockets after 4 s by default, causing 100-180 ms
+ * cold TLS handshakes on trades after short quiet stretches. Dedicated keepAlive agents with
+ * TCP_NODELAY keep sequencer sockets warm across requests with zero extra dependencies.
+ */
+const TX_HTTP_AGENT = new httpMod.Agent({ keepAlive: true, keepAliveMsecs: 10_000, maxSockets: 16, scheduling: 'lifo' });
+const TX_HTTPS_AGENT = new httpsMod.Agent({ keepAlive: true, keepAliveMsecs: 10_000, maxSockets: 16, scheduling: 'lifo' });
+
+function postKeepAlive(url: string, bodyStr: string, timeoutMs: number): Promise<{ status: number; text: string }> {
+  return new Promise((resolve, reject) => {
+    const u = new URL(url);
+    const isHttps = u.protocol === 'https:';
+    const mod = isHttps ? httpsMod : httpMod;
+    const req = mod.request(
+      {
+        hostname: u.hostname,
+        port: u.port || (isHttps ? 443 : 80),
+        path: `${u.pathname}${u.search}`,
+        method: 'POST',
+        agent: isHttps ? TX_HTTPS_AGENT : TX_HTTP_AGENT,
+        timeout: timeoutMs,
+        headers: {
+          'content-type': 'application/json',
+          'content-length': Buffer.byteLength(bodyStr),
+          connection: 'keep-alive',
+        },
+      },
+      (res) => {
+        const chunks: Buffer[] = [];
+        res.on('data', (c: Buffer) => chunks.push(c));
+        res.on('end', () => resolve({ status: res.statusCode ?? 0, text: Buffer.concat(chunks).toString('utf8') }));
+        res.on('error', reject);
+      },
+    );
+    req.on('socket', (sock) => sock.setNoDelay?.(true));
+    req.on('timeout', () => req.destroy(new Error(`RPC request timed out after ${timeoutMs} ms`)));
+    req.on('error', reject);
+    req.end(bodyStr);
   });
-  const body = (await res.json()) as { result?: Hex; error?: { message?: string } };
+}
+
+/** Raw eth_sendRawTransaction against one URL over a warm keep-alive TCP+TLS socket. */
+export async function sendRawTransaction(url: string, rawTx: Hex, timeoutMs = 2_500): Promise<Hex> {
+  const payload = JSON.stringify({ jsonrpc: '2.0', id: 1, method: 'eth_sendRawTransaction', params: [rawTx] });
+  const { status, text } = await postKeepAlive(url, payload, timeoutMs);
+  let body: { result?: Hex; error?: { message?: string } };
+  try {
+    body = JSON.parse(text) as { result?: Hex; error?: { message?: string } };
+  } catch {
+    throw new Error(`eth_sendRawTransaction: invalid JSON (HTTP ${status})`);
+  }
   if (body.error) throw new Error(body.error.message ?? 'eth_sendRawTransaction failed');
-  if (!body.result) throw new Error(`eth_sendRawTransaction: empty result (HTTP ${res.status})`);
+  if (!body.result) throw new Error(`eth_sendRawTransaction: empty result (HTTP ${status})`);
   return body.result;
 }
 
 /**
- * Periodically sends a tiny `eth_chainId` ping to free sequencer endpoints so Node's HTTP
- * keep-alive pool holds warm TCP+TLS sockets (avoids 60-120 ms cold handshakes when sending
- * after idle stretches). Only pass free public/sequencer URLs — never burns paid Alchemy CUs.
+ * Periodically sends a tiny `eth_chainId` ping over the same keep-alive agent used by
+ * `sendRawTransaction` so TCP+TLS sockets to free sequencer/public endpoints stay hot
+ * (eliminating 100-180 ms cold handshakes). Only pass free public/sequencer URLs.
  */
 export function startSequencerWarmer(
   urls: readonly string[],
-  intervalMs = 15_000,
+  intervalMs = 10_000,
   pingFn?: (url: string) => Promise<void>,
 ): () => void {
   const unique = [...new Set(urls.filter(Boolean))];
@@ -485,12 +530,7 @@ export function startSequencerWarmer(
   const ping =
     pingFn ??
     (async (url: string) => {
-      await fetch(url, {
-        method: 'POST',
-        headers: { 'content-type': 'application/json' },
-        body: '{"jsonrpc":"2.0","id":1,"method":"eth_chainId","params":[]}',
-        signal: AbortSignal.timeout(2_000),
-      }).then((r) => r.body?.cancel());
+      await postKeepAlive(url, '{"jsonrpc":"2.0","id":1,"method":"eth_chainId","params":[]}', 2_000);
     });
   const tick = () => {
     for (const u of unique) void ping(u).catch(() => undefined);

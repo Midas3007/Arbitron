@@ -42,6 +42,12 @@ export interface EngineConfig {
   chaseMaxPerWin?: number;
   /** Minimum delay (ms) between follow-up chase evaluations on the same corridor. */
   chaseCooldownMs?: number;
+  /**
+   * Soft latency budget (ms) for sizing lower-ranked tail candidates once at least one profitable
+   * opportunity is already ready to submit (default 12 ms; 0 = unlimited). Prevents 100-300 ms
+   * CPU stalls sizing hundreds of overlapping 4-hop loops while a top arb sits waiting.
+   */
+  maxEvalMs?: number;
 }
 
 interface Sighting {
@@ -230,6 +236,7 @@ export class Engine {
   }
 
   evaluate(changed: Iterable<string>, head: Head): Opportunity[] {
+    const tStart = this.now();
     const idx = new Set<number>();
     for (const id of changed) for (const i of this.index.byPool.get(id) ?? []) idx.add(i);
     // Cache pool freshness and directional spot rates for the duration of this update:
@@ -237,7 +244,12 @@ export class Engine {
     const freshCache = new Map<string, boolean>();
     const rate01 = new Map<string, number>();
     const rate10 = new Map<string, number>();
-    const opps: Opportunity[] = [];
+    const ethUsd = this.o.prices.get(this.o.chain.wrappedNative);
+    const baseFeeNum = Number(head.baseFeePerGas);
+
+    // Phase 1: fast float scan — collect every fresh cycle with spot rate > 1 and rank by
+    // concave profit upper bound (fewer hops win ties so 2-hop/3-hop run before heavy 4-hop).
+    const candidates: { c: Cycle; rate: number; upperUsd: number }[] = [];
     for (const i of idx) {
       const c = this.index.cycles[i]!;
       this.stats.cyclesChecked++;
@@ -274,8 +286,25 @@ export class Engine {
         this.note(c, head.number, undefined, false);
         continue;
       }
+      const t = this.tok.get(c.start.toLowerCase());
+      const capUsd = t ? Math.min(this.o.cfg.maxTradeUsd, t.maxTradeUsd) : this.o.cfg.maxTradeUsd;
+      const gas = this.o.cfg.gasBase + this.o.cfg.gasPerHop * c.legs.length;
+      const gasUsd = ethUsd !== undefined ? ((gas * baseFeeNum) / 1e18) * ethUsd : 0;
+      const upperUsd = (rate - 1) * capUsd - gasUsd;
+      candidates.push({ c, rate, upperUsd });
+    }
+    if (candidates.length > 1) {
+      candidates.sort((a, b) => b.upperUsd - a.upperUsd || a.c.legs.length - b.c.legs.length);
+    }
+
+    // Phase 2: exact BigInt sizing in priority order, stopping tail candidates if we already have
+    // a ready opportunity and hit maxEvalMs so the top arb fires in milliseconds.
+    const maxEvalMs = this.o.cfg.maxEvalMs ?? 12;
+    const opps: Opportunity[] = [];
+    for (const cand of candidates) {
+      if (opps.length > 0 && maxEvalMs > 0 && this.now() - tStart >= maxEvalMs) break;
       this.stats.screened++;
-      const opp = this.price(c, head);
+      const opp = this.price(cand.c, head, cand.rate);
       if (opp) opps.push(opp);
     }
     return opps.sort((a, b) => b.netUsd - a.netUsd);
@@ -342,7 +371,7 @@ export class Engine {
     return this.tok.get(a.toLowerCase())?.symbol ?? a.slice(0, 8);
   }
 
-  private price(c: Cycle, head: Head): Opportunity | null {
+  private price(c: Cycle, head: Head, spotRateRatio?: number): Opportunity | null {
     const t = this.tok.get(c.start.toLowerCase());
     const px = this.o.prices.get(c.start);
     const ethUsd = this.o.prices.get(this.o.chain.wrappedNative);
@@ -352,7 +381,7 @@ export class Engine {
     }
     const unit = 10 ** t.decimals;
     const lo = BigInt(Math.ceil((1 / px) * unit));
-    let hi = BigInt(Math.floor((Math.min(this.o.cfg.maxTradeUsd, t.maxTradeUsd) / px) * unit));
+    const hi = BigInt(Math.floor((Math.min(this.o.cfg.maxTradeUsd, t.maxTradeUsd) / px) * unit));
     // Free sources first; Aave (paid) only where it can lend more than they can, sized net of its
     // fee. Keep whichever nets more.
     const freeCap = (this.o.flash.maxAvailable(c.start) * 99n) / 100n;
@@ -363,10 +392,31 @@ export class Engine {
       this.stats.noFlash++;
       return null;
     }
-    let r = freeHi > lo ? sizeCycle(c, lo, freeHi) : null;
+    const gas = this.o.cfg.gasBase + this.o.cfg.gasPerHop * c.legs.length;
+    const gasUsd = ((gas * Number(head.baseFeePerGas)) / 1e18) * ethUsd;
+    const minGrossUsd = gasUsd + this.o.cfg.minProfitUsd;
+    const aaveFeeBps = this.o.flash.aaveFeeBps ?? 0;
+
+    // Exact concave upper-bound check: AMM output is strictly concave with initial slope `rate`,
+    // so gross profit at any size <= capUsd can never exceed (rate - 1) * capUsd (with 1% safety
+    // slack for float rounding). Skips hopeless sub-gas spreads and pointless Aave fallback runs
+    // with zero false negatives.
+    const edge = spotRateRatio !== undefined ? Math.max(0, spotRateRatio - 1) * 1.01 : Number.POSITIVE_INFINITY;
+    const freeHiUsd = (Number(freeHi) / unit) * px;
+    const aaveHiUsd = (Number(aaveHi) / unit) * px;
+    const canFreeClear = freeHi > lo && edge * freeHiUsd >= minGrossUsd;
+    const aaveEdge = edge - aaveFeeBps / 10_000;
+    const canAaveClear = aaveHi > freeHi && aaveHi > lo && aaveEdge > 0 && aaveEdge * aaveHiUsd >= minGrossUsd;
+    if (!canFreeClear && !canAaveClear) {
+      this.stats.belowMin++;
+      this.note(c, head.number, undefined, false);
+      return null;
+    }
+
+    let r = canFreeClear ? sizeCycle(c, lo, freeHi) : null;
     let viaAave = false;
-    if (aaveHi > freeHi && aaveHi > lo) {
-      const ra = sizeCycle(c, lo, aaveHi, 24, this.o.flash.aaveFeeBps ?? 0);
+    if (canAaveClear) {
+      const ra = sizeCycle(c, lo, aaveHi, 20, aaveFeeBps);
       if (ra && (!r || ra.profit > r.profit)) {
         r = ra;
         viaAave = true;
@@ -379,8 +429,6 @@ export class Engine {
     }
     const amountUsd = (Number(r.amountIn) / unit) * px;
     const profitUsd = (Number(r.profit) / unit) * px;
-    const gas = this.o.cfg.gasBase + this.o.cfg.gasPerHop * c.legs.length;
-    const gasUsd = ((gas * Number(head.baseFeePerGas)) / 1e18) * ethUsd;
     const netUsd = profitUsd - gasUsd;
     this.note(c, head.number, netUsd, false);
     if (netUsd > this.stats.bestNetUsd) this.stats.bestNetUsd = netUsd;

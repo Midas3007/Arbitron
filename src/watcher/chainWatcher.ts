@@ -541,6 +541,7 @@ export class ChainWatcher {
     const from = this.head.number > 2n ? this.head.number - 2n : 0n;
     try {
       const latest = await this.o.client.getBlockNumber();
+      if (latest < from) return;
       if (latest - from > (this.o.maxBackfillBlocks ?? 1_000n)) {
         this.o.logger.warn({ from, latest }, 'gap too large to back-fill; re-reading all pools');
         return this.refetch(this.pools.keys());
