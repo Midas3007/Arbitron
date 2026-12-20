@@ -32,7 +32,12 @@ export interface RawFeedTxInput {
 }
 
 const CONTRACT_BALANCE = 1n << 255n;
+const ONE_FOR_ZERO_MASK = 1n << 255n;
+const ADDR_MASK = (1n << 160n) - 1n;
 const ZERO_ADDR = zeroAddress.toLowerCase();
+/** Universal Router Constants.ADDRESS_THIS sentinel (recipient = router itself). */
+const UR_ADDRESS_THIS = '0x0000000000000000000000000000000000000002';
+const MAX_EVAL_DEPTH = 5;
 
 const ROUTER_ABI = parseAbi([
   // Multicall wrappers (SwapRouter, SwapRouter02, PancakeSmartRouter)
@@ -42,6 +47,21 @@ const ROUTER_ABI = parseAbi([
   // Universal Router
   'function execute(bytes commands, bytes[] inputs, uint256 deadline)',
   'function execute(bytes commands, bytes[] inputs)',
+  // ERC-4337 EntryPoint v0.7 & v0.8 (PackedUserOperation)
+  'function handleOps((address sender, uint256 nonce, bytes initCode, bytes callData, bytes32 accountGasLimits, uint256 preVerificationGas, bytes32 gasFees, bytes paymasterAndData, bytes signature)[] ops, address beneficiary)',
+  // ERC-4337 EntryPoint v0.6 (UserOperation)
+  'function handleOps((address sender, uint256 nonce, bytes initCode, bytes callData, uint256 callGasLimit, uint256 verificationGasLimit, uint256 preVerificationGas, uint256 maxFeePerGas, uint256 maxPriorityFeePerGas, bytes paymasterAndData, bytes signature)[] ops, address beneficiary)',
+  // ERC-7579 Modular Smart Account (Kernel v3, Biconomy Nexus, Safe7579, etc.)
+  'function execute(bytes32 mode, bytes executionCalldata)',
+  // SimpleAccount / LightAccount / Kernel v2 / Coinbase Smart Wallet
+  'function execute(address dest, uint256 value, bytes func)',
+  'function executeBatch(address[] dest, bytes[] func)',
+  'function executeBatch(address[] dest, uint256[] value, bytes[] func)',
+  'function executeBatch((address target, uint256 value, bytes data)[] calls)',
+  // 1inch AggregationRouter V4/V5 direct Uniswap V3 pool swaps
+  'function uniswapV3Swap(uint256 amount, uint256 minReturn, uint256[] pools)',
+  'function uniswapV3SwapTo(address recipient, uint256 amount, uint256 minReturn, uint256[] pools)',
+  'function uniswapV3SwapToWithPermit(address recipient, address srcToken, uint256 amount, uint256 minReturn, uint256[] pools, bytes permit)',
   // SwapRouter02 / PancakeSmartRouter exactInputSingle (7 fields)
   'function exactInputSingle((address tokenIn, address tokenOut, uint24 fee, address recipient, uint256 amountIn, uint256 amountOutMinimum, uint160 sqrtPriceLimitX96) params)',
   // SwapRouter v1 exactInputSingle (8 fields, with deadline)
@@ -62,7 +82,7 @@ const ROUTER_ABI = parseAbi([
   'function swapExactTokensForETH(uint256 amountIn, uint256 amountOutMin, address[] path, address to, uint256 deadline)',
   // Direct V3-style / Algebra pool swap
   'function swap(address recipient, bool zeroForOne, int256 amountSpecified, uint160 sqrtPriceLimitX96, bytes data)',
-  // Benign SwapRouter02 / PeripheryPayments inner multicall helpers (never mutate pool state)
+  // Benign SwapRouter02 / PeripheryPayments / ERC-20 / WETH inner batch helpers (never mutate pool state)
   'function wrapETH(uint256 value)',
   'function unwrapWETH9(uint256 amountMinimum)',
   'function unwrapWETH9(uint256 amountMinimum, address recipient)',
@@ -76,6 +96,16 @@ const ROUTER_ABI = parseAbi([
   'function selfPermitIfNecessary(address token, uint256 value, uint256 deadline, uint8 v, bytes32 r, bytes32 s)',
   'function selfPermitAllowed(address token, uint256 nonce, uint256 expiry, uint8 v, bytes32 r, bytes32 s)',
   'function selfPermitAllowedIfNecessary(address token, uint256 nonce, uint256 expiry, uint8 v, bytes32 r, bytes32 s)',
+  'function approveMax(address token)',
+  'function approveMaxMinusOne(address token)',
+  'function approveZeroThenMax(address token)',
+  'function approveZeroThenMaxMinusOne(address token)',
+  'function approve(address spender, uint256 amount)',
+  'function approve(address token, address spender, uint160 amount, uint48 expiration)',
+  'function transfer(address to, uint256 amount)',
+  'function transferFrom(address from, address to, uint256 amount)',
+  'function deposit()',
+  'function withdraw(uint256 wad)',
 ]);
 
 const BENIGN_MULTICALL_FNS = new Set<string>([
@@ -90,24 +120,36 @@ const BENIGN_MULTICALL_FNS = new Set<string>([
   'selfPermitIfNecessary',
   'selfPermitAllowed',
   'selfPermitAllowedIfNecessary',
+  'approveMax',
+  'approveMaxMinusOne',
+  'approveZeroThenMax',
+  'approveZeroThenMaxMinusOne',
+  'approve',
+  'transfer',
+  'transferFrom',
+  'deposit',
+  'withdraw',
 ]);
 
-/** Universal Router command IDs (low 5 bits; bit 0x80 is FLAG_ALLOW_REVERT). */
+/** Universal Router command IDs (low 6 bits; bit 0x80 is FLAG_ALLOW_REVERT — Uniswap Commands.sol). */
 const UR_CMD = {
   V3_SWAP_EXACT_IN: 0x00,
   V3_SWAP_EXACT_OUT: 0x01,
+  PERMIT2_TRANSFER_FROM: 0x02,
+  PERMIT2_PERMIT_BATCH: 0x03,
   SWEEP: 0x04,
   TRANSFER: 0x05,
   PAY_PORTION: 0x06,
+  PAY_PORTION_FULL_PRECISION: 0x07,
   V2_SWAP_EXACT_IN: 0x08,
   V2_SWAP_EXACT_OUT: 0x09,
   PERMIT2_PERMIT: 0x0a,
   WRAP_ETH: 0x0b,
   UNWRAP_WETH: 0x0c,
-  PERMIT2_TRANSFER_FROM: 0x0d,
-  PERMIT2_PERMIT_BATCH: 0x0e,
-  BALANCE_CHECK_ERC20: 0x0f,
+  PERMIT2_TRANSFER_FROM_BATCH: 0x0d,
+  BALANCE_CHECK_ERC20: 0x0e,
   V4_SWAP: 0x10,
+  EXECUTE_SUB_PLAN: 0x21,
 } as const;
 
 /** Uniswap V4 Universal Router Actions (v4-periphery Actions.sol). */
@@ -124,18 +166,22 @@ const V4_ACTION = {
   TAKE_PORTION: 0x10,
   TAKE_PAIR: 0x11,
   CLOSE_CURRENCY: 0x12,
+  CLEAR_OR_TAKE: 0x13,
   SWEEP: 0x14,
+  WRAP: 0x15,
+  UNWRAP: 0x16,
 } as const;
 
 /** Universal Router benign non-swap commands that don't invalidate local prediction. */
 const BENIGN_UR_CMDS = new Set<number>([
+  UR_CMD.PERMIT2_PERMIT_BATCH,
   UR_CMD.SWEEP,
   UR_CMD.TRANSFER,
   UR_CMD.PAY_PORTION,
+  UR_CMD.PAY_PORTION_FULL_PRECISION,
   UR_CMD.PERMIT2_PERMIT,
   UR_CMD.UNWRAP_WETH,
-  UR_CMD.PERMIT2_TRANSFER_FROM,
-  UR_CMD.PERMIT2_PERMIT_BATCH,
+  UR_CMD.PERMIT2_TRANSFER_FROM_BATCH,
   UR_CMD.BALANCE_CHECK_ERC20,
 ]);
 
@@ -148,7 +194,9 @@ const BENIGN_V4_ACTIONS = new Set<number>([
   V4_ACTION.TAKE_PORTION,
   V4_ACTION.TAKE_PAIR,
   V4_ACTION.CLOSE_CURRENCY,
+  V4_ACTION.CLEAR_OR_TAKE,
   V4_ACTION.SWEEP,
+  V4_ACTION.UNWRAP,
 ]);
 
 const lc = (a: string) => a.toLowerCase();
@@ -157,16 +205,24 @@ const pairKey = (a: string, b: string) => (lc(a) < lc(b) ? `${lc(a)}:${lc(b)}` :
 /** Known Uniswap Universal Router addresses across Arbitrum & Base (v1 + v1.2 + v2). */
 const KNOWN_UNIVERSAL_ROUTERS = new Set<string>([
   '0xa51afafe0263b40edaef0df8781ea9aa03e381a3', // Arbitrum UniversalRouter v2
+  '0x2d01411773c8c24805306e89a41f7855c3c4fe65', // Arbitrum UniversalRouter v2 deployment
   '0x5e325eda8064b456f4781070c0738d849c824258', // Arbitrum UniversalRouter v1.2
   '0xec8b0f7ffe3ae75d7ffab09429e3675bb63503e4', // Arbitrum UniversalRouter v1
   '0x6ff5693b99212da76ad316178a184ab56d299b43', // Base UniversalRouter v2
   '0x3fc91a3afd70395cd496c647d5a6cc9d4b2b7fad', // Base UniversalRouter v1.2
 ]);
 
-/** Major DEX aggregators whose large swaps move pools and benefit from selective pre-block eth_simulateV1. */
+/** Known PancakeSwap V3/SmartRouter addresses across Arbitrum & Base. */
+const KNOWN_PANCAKE_ROUTERS = new Set<string>([
+  '0x32226588378236fd0c7c4053999f88ac0e5cac77', // PancakeSwap SmartRouter (Arbitrum)
+  '0x1b81d678ffb9c0263b24a97847620c99d213eb14', // PancakeSwap V3 SwapRouter
+]);
+
+/** Major DEX aggregators & AA entrypoints whose large swaps move pools and benefit from selective pre-block eth_simulateV1. */
 export const KNOWN_AGGREGATOR_ROUTERS: ReadonlySet<string> = new Set<string>([
   '0x111111125421ca6dc452d289314280a0f8842a65', // 1inch v6
   '0x1111111254eeb25477b68fb85ed929f73a960582', // 1inch v5
+  '0x1111111254fb6c44bac0bed2854e76f90643097d', // 1inch v4
   '0xa669e7a0d4b3e4fa48af2de86bd4cd7126be4e13', // Odos v2 (Arbitrum)
   '0x19ceead7105607cd444f5ad10dd51356436095a1', // Odos v2 (Base)
   '0x6131b5fae19ea4f9d964eac0408e4408b66337b5', // KyberSwap MetaRouter
@@ -174,11 +230,19 @@ export const KNOWN_AGGREGATOR_ROUTERS: ReadonlySet<string> = new Set<string>([
   '0x6a000f20005980200259b80c5102003040001068', // ParaSwap Augustus v6
   '0x0000000000001ff3684f28c67538d4d072c22734', // 0x AllowanceHolder
   '0xdef1c0ded9bec7f1a1670819833240f027b25eff', // 0x Exchange Proxy
+  '0x6352a56caadc4f1e25cd6c75970fa768a3304e64', // OpenOcean v2
+  '0x9dda6ef3d919c9bc8885d5560999a3640431e8e6', // MetaMask Swap Router
+  '0xb300000b72deaeb607a12d5f54773d1c19c7028d', // Arbitrum major DEX router
   '0x1231deb6f5749ef6ce6943a275a1d3e7486f4eae', // LI.FI Diamond
   '0x000000000022d473030f116ddee9f6b43ac78ba3', // Permit2 / routed swaps
+  '0x0000000071727de22e5e9d8baf0edac6f37da032', // ERC-4337 EntryPoint v0.7
+  '0x4337084d9e255ff0702461cf8895ce9e3b5ff108', // ERC-4337 EntryPoint v0.8
+  '0x5ff137d4b0fdcd49dca30c7cf57e578a026d2789', // ERC-4337 EntryPoint v0.6
+  '0x2d01411773c8c24805306e89a41f7855c3c4fe65', // Arbitrum UniversalRouter v2 deployment
   '0x68b3465833fb72a70ecdf485e0e4c7bd8665fc45', // Uniswap SwapRouter02 (Arbitrum)
   '0x2626664c2603336e57b271c5c0b26f421741e481', // Uniswap SwapRouter02 (Base)
   '0x1f721e2e82f6676fce4ea07a59a7cf0987a89f5b', // Camelot V3 Router
+  '0x32226588378236fd0c7c4053999f88ac0e5cac77', // PancakeSwap SmartRouter (Arbitrum)
   '0x1b81d678ffb9c0263b24a97847620c99d213eb14', // PancakeSwap V3 Router
 ]);
 
@@ -263,6 +327,9 @@ export class LocalSwapDecoder {
       this.routerToV3Venue.set('0xe592427a0aece92de3edee1f18e0157c05861564', lc(protocols.uniswapV3.poolDeployer));
     }
     mapV3Router(protocols.pancakeV3?.swapRouter, protocols.pancakeV3?.poolDeployer);
+    for (const pr of KNOWN_PANCAKE_ROUTERS) {
+      if (protocols.pancakeV3?.poolDeployer) this.routerToV3Venue.set(pr, lc(protocols.pancakeV3.poolDeployer));
+    }
     mapV3Router(protocols.sushiV3?.swapRouter, protocols.sushiV3?.poolDeployer);
     mapV3Router(protocols.ramsesV3?.swapRouter, protocols.ramsesV3?.poolDeployer);
     mapV3Router(protocols.slipstream?.swapRouter, protocols.slipstream?.factories[0]);
@@ -398,8 +465,9 @@ export class LocalSwapDecoder {
     value: bigint,
     working: Map<string, PoolState>,
     depth: number,
+    chainedAmt?: bigint,
   ): { kind: 'ok'; lastOut?: bigint } | { kind: 'reverts'; reason: string } | { kind: 'unsupported' } {
-    if (depth > 3 || data.length < 10) return { kind: 'unsupported' };
+    if (depth > MAX_EVAL_DEPTH || data.length < 10) return { kind: 'unsupported' };
     let decoded: { functionName: string; args: readonly unknown[] };
     try {
       decoded = decodeFunctionData({ abi: ROUTER_ABI, data }) as { functionName: string; args: readonly unknown[] };
@@ -408,24 +476,49 @@ export class LocalSwapDecoder {
     }
 
     if (BENIGN_MULTICALL_FNS.has(decoded.functionName)) {
-      return { kind: 'ok' };
+      return { kind: 'ok', lastOut: chainedAmt };
     }
 
     switch (decoded.functionName) {
       case 'multicall': {
         const calls = (decoded.args.length === 1 ? decoded.args[0] : decoded.args[1]) as readonly Hex[];
-        let sawSwap = false;
         let sawUnsupported = false;
+        let lastOut = chainedAmt;
         for (const sub of calls) {
-          const r = this.evalCall(toLc, sub, value, working, depth + 1);
+          const r = this.evalCall(toLc, sub, value, working, depth + 1, lastOut);
           if (r.kind === 'reverts') return r;
-          if (r.kind === 'ok') sawSwap = true;
-          else sawUnsupported = true;
+          if (r.kind === 'ok') {
+            if (r.lastOut !== undefined) lastOut = r.lastOut;
+          } else {
+            sawUnsupported = true;
+          }
         }
-        // Only trust multicall if we didn't encounter an unknown inner swap call after mutating pools
-        // (e.g. wrapETH/unwrapWETH/refundETH inside SwapRouter02 multicall are harmless).
-        if (sawSwap && working.size > 0) return { kind: 'ok' };
-        return sawUnsupported ? { kind: 'unsupported' } : { kind: 'ok' };
+        if (sawUnsupported) return { kind: 'unsupported' };
+        return { kind: 'ok', lastOut };
+      }
+
+      case 'handleOps': {
+        const ops = decoded.args[0] as readonly { sender: Address; callData: Hex }[];
+        return this.evalHandleOps(ops, working, depth);
+      }
+
+      case 'executeBatch': {
+        return this.evalExecuteBatch(decoded.args, working, depth);
+      }
+
+      case 'uniswapV3Swap': {
+        const [amount, minReturn, pools] = decoded.args as [bigint, bigint, readonly bigint[]];
+        return this.eval1inchV3Pools(amount, minReturn, pools, working);
+      }
+
+      case 'uniswapV3SwapTo': {
+        const [, amount, minReturn, pools] = decoded.args as [Address, bigint, bigint, readonly bigint[]];
+        return this.eval1inchV3Pools(amount, minReturn, pools, working);
+      }
+
+      case 'uniswapV3SwapToWithPermit': {
+        const [, , amount, minReturn, pools] = decoded.args as [Address, Address, bigint, bigint, readonly bigint[], Hex];
+        return this.eval1inchV3Pools(amount, minReturn, pools, working);
       }
 
       case 'swap': {
@@ -449,7 +542,7 @@ export class LocalSwapDecoder {
           sqrtPriceLimitX96?: bigint;
           limitSqrtPrice?: bigint;
         };
-        const amtIn = p.amountIn === 0n ? value : p.amountIn;
+        const amtIn = p.amountIn === 0n ? (chainedAmt ?? value) : p.amountIn;
         if (amtIn <= 0n) return { kind: 'unsupported' };
         const feeOrSpacing = p.fee ?? p.tickSpacing;
         const pool =
@@ -468,7 +561,7 @@ export class LocalSwapDecoder {
 
       case 'exactInput': {
         const p = decoded.args[0] as { path: Hex; amountIn: bigint; amountOutMinimum: bigint };
-        const amtIn = p.amountIn === 0n ? value : p.amountIn;
+        const amtIn = p.amountIn === 0n ? (chainedAmt ?? value) : p.amountIn;
         if (amtIn <= 0n) return { kind: 'unsupported' };
         if (this.routerToAlgebraVenue.has(toLc) || (decodeV3Path(p.path) === null && decodeAlgebraPath(p.path) !== null)) {
           return this.evalAlgebraPath(toLc, p.path, amtIn, p.amountOutMinimum, working);
@@ -479,8 +572,9 @@ export class LocalSwapDecoder {
       case 'swapExactTokensForTokens':
       case 'swapExactTokensForETH': {
         const [amountIn, amountOutMin, path] = decoded.args as [bigint, bigint, readonly Address[]];
-        if (amountIn <= 0n) return { kind: 'unsupported' };
-        return this.evalV2Path(toLc, path, amountIn, amountOutMin, working);
+        const amtIn = amountIn === 0n ? (chainedAmt ?? 0n) : amountIn;
+        if (amtIn <= 0n) return { kind: 'unsupported' };
+        return this.evalV2Path(toLc, path, amtIn, amountOutMin, working);
       }
 
       case 'swapExactETHForTokens': {
@@ -490,13 +584,193 @@ export class LocalSwapDecoder {
       }
 
       case 'execute': {
-        const [commands, inputs] = decoded.args as [Hex, readonly Hex[]];
-        return this.evalUniversalRouter(toLc, commands, inputs, value, working);
+        // 1. Universal Router: execute(bytes commands, bytes[] inputs[, uint256 deadline])
+        if (Array.isArray(decoded.args[1])) {
+          const [commands, inputs] = decoded.args as [Hex, readonly Hex[]];
+          return this.evalUniversalRouter(toLc, commands, inputs, value, working, depth);
+        }
+        // 2. SimpleAccount / LightAccount: execute(address dest, uint256 value, bytes func)
+        if (decoded.args.length === 3 && typeof decoded.args[1] === 'bigint') {
+          const [dest, val, func] = decoded.args as [Address, bigint, Hex];
+          return this.evalSingleExecution(dest, val, func, working, depth + 1);
+        }
+        // 3. ERC-7579 Modular Smart Account: execute(bytes32 mode, bytes executionCalldata)
+        if (decoded.args.length === 2 && typeof decoded.args[0] === 'string' && typeof decoded.args[1] === 'string') {
+          const [mode, execData] = decoded.args as [Hex, Hex];
+          return this.evalErc7579Execute(mode, execData, working, depth);
+        }
+        return { kind: 'unsupported' };
       }
 
       default:
         return { kind: 'unsupported' };
     }
+  }
+
+  private evalSingleExecution(
+    target: Address,
+    val: bigint,
+    callData: Hex,
+    working: Map<string, PoolState>,
+    depth: number,
+  ): { kind: 'ok'; lastOut?: bigint } | { kind: 'reverts'; reason: string } | { kind: 'unsupported' } {
+    if (!callData || callData.length < 10) return { kind: 'ok' }; // plain ETH transfer
+    return this.evalCall(lc(target), callData, val, working, depth);
+  }
+
+  private evalHandleOps(
+    ops: readonly { sender: Address; callData: Hex }[],
+    working: Map<string, PoolState>,
+    depth: number,
+  ): { kind: 'ok'; lastOut?: bigint } | { kind: 'reverts'; reason: string } | { kind: 'unsupported' } {
+    if (ops.length === 0) return { kind: 'ok' };
+    let revertedCount = 0;
+    for (const op of ops) {
+      if (!op.callData || op.callData.length < 10) continue;
+      const snap = new Map(working);
+      const r = this.evalCall(lc(op.sender), op.callData, 0n, working, depth + 1);
+      if (r.kind === 'reverts') {
+        working.clear();
+        for (const [k, v] of snap) working.set(k, v);
+        revertedCount++;
+        continue;
+      }
+      if (r.kind === 'unsupported') return { kind: 'unsupported' };
+    }
+    if (revertedCount === ops.length) return { kind: 'reverts', reason: 'userop-revert' };
+    return { kind: 'ok' };
+  }
+
+  private evalErc7579Execute(
+    mode: Hex,
+    executionCalldata: Hex,
+    working: Map<string, PoolState>,
+    depth: number,
+  ): { kind: 'ok'; lastOut?: bigint } | { kind: 'reverts'; reason: string } | { kind: 'unsupported' } {
+    if (mode.length < 6) return { kind: 'unsupported' };
+    const callType = parseInt(mode.slice(2, 4), 16);
+    const execType = parseInt(mode.slice(4, 6), 16);
+    const tryExec = execType === 0x01;
+    if (execType !== 0x00 && execType !== 0x01) return { kind: 'unsupported' };
+
+    // CALLTYPE_SINGLE (0x00): abi.encodePacked(address target (20B), uint256 value (32B), bytes callData)
+    if (callType === 0x00) {
+      const hex = executionCalldata.slice(2);
+      if (hex.length < 104) return { kind: 'unsupported' };
+      const target = `0x${hex.slice(0, 40)}` as Address;
+      const val = BigInt(`0x${hex.slice(40, 104)}`);
+      const callData = `0x${hex.slice(104)}` as Hex;
+      const snap = tryExec ? new Map(working) : undefined;
+      const r = this.evalSingleExecution(target, val, callData, working, depth + 1);
+      if (r.kind === 'reverts' && tryExec && snap) {
+        working.clear();
+        for (const [k, v] of snap) working.set(k, v);
+        return { kind: 'ok' };
+      }
+      return r;
+    }
+
+    // CALLTYPE_BATCH (0x01): abi.encode(Execution[] { target, value, callData })
+    if (callType === 0x01) {
+      let executions: readonly { target: Address; value: bigint; callData: Hex }[];
+      try {
+        [executions] = decodeAbiParameters(
+          [
+            {
+              type: 'tuple[]',
+              components: [
+                { name: 'target', type: 'address' },
+                { name: 'value', type: 'uint256' },
+                { name: 'callData', type: 'bytes' },
+              ],
+            },
+          ],
+          executionCalldata,
+        );
+      } catch {
+        return { kind: 'unsupported' };
+      }
+      for (const ex of executions) {
+        const snap = tryExec ? new Map(working) : undefined;
+        const r = this.evalSingleExecution(ex.target, ex.value, ex.callData, working, depth + 1);
+        if (r.kind === 'reverts') {
+          if (tryExec && snap) {
+            working.clear();
+            for (const [k, v] of snap) working.set(k, v);
+            continue;
+          }
+          return r;
+        }
+        if (r.kind === 'unsupported') return { kind: 'unsupported' };
+      }
+      return { kind: 'ok' };
+    }
+
+    return { kind: 'unsupported' };
+  }
+
+  private evalExecuteBatch(
+    args: readonly unknown[],
+    working: Map<string, PoolState>,
+    depth: number,
+  ): { kind: 'ok'; lastOut?: bigint } | { kind: 'reverts'; reason: string } | { kind: 'unsupported' } {
+    const items: { target: Address; value: bigint; callData: Hex }[] = [];
+    if (args.length === 1) {
+      // Coinbase Smart Wallet: executeBatch((address target, uint256 value, bytes data)[] calls)
+      const calls = args[0] as readonly { target: Address; value: bigint; data: Hex }[];
+      for (const c of calls) items.push({ target: c.target, value: c.value, callData: c.data });
+    } else if (args.length === 2) {
+      // SimpleAccount: executeBatch(address[] dest, bytes[] func)
+      const [dests, funcs] = args as [readonly Address[], readonly Hex[]];
+      if (dests.length !== funcs.length) return { kind: 'unsupported' };
+      for (let i = 0; i < dests.length; i++) items.push({ target: dests[i]!, value: 0n, callData: funcs[i]! });
+    } else if (args.length === 3) {
+      // SimpleAccount v0.7: executeBatch(address[] dest, uint256[] value, bytes[] func)
+      const [dests, vals, funcs] = args as [readonly Address[], readonly bigint[], readonly Hex[]];
+      if (dests.length !== funcs.length || (vals.length !== 0 && vals.length !== dests.length)) {
+        return { kind: 'unsupported' };
+      }
+      for (let i = 0; i < dests.length; i++) {
+        items.push({ target: dests[i]!, value: vals[i] ?? 0n, callData: funcs[i]! });
+      }
+    } else {
+      return { kind: 'unsupported' };
+    }
+    for (const item of items) {
+      const r = this.evalSingleExecution(item.target, item.value, item.callData, working, depth + 1);
+      if (r.kind === 'reverts' || r.kind === 'unsupported') return r;
+    }
+    return { kind: 'ok' };
+  }
+
+  private eval1inchV3Pools(
+    amount: bigint,
+    minReturn: bigint,
+    pools: readonly bigint[],
+    working: Map<string, PoolState>,
+  ): { kind: 'ok'; lastOut?: bigint } | { kind: 'reverts'; reason: string } | { kind: 'unsupported' } {
+    if (amount <= 0n || pools.length === 0) return { kind: 'unsupported' };
+    let cur = amount;
+    let touchedTracked = false;
+    for (let i = 0; i < pools.length; i++) {
+      const packed = pools[i]!;
+      const addr = `0x${(packed & ADDR_MASK).toString(16).padStart(40, '0')}`;
+      const zeroForOne = (packed & ONE_FOR_ZERO_MASK) === 0n;
+      const pool = this.byAddr.get(addr);
+      if (!pool) {
+        if (i < pools.length - 1) return { kind: 'unsupported' };
+        return { kind: 'ok' };
+      }
+      if (pool.meta.kind !== 'uniV3' && pool.meta.kind !== 'pancakeV3' && pool.meta.kind !== 'slipstream' && pool.meta.kind !== 'algebra') {
+        return { kind: 'unsupported' };
+      }
+      touchedTracked = true;
+      const out = this.applySingleSwap(pool, zeroForOne, cur, working);
+      if (out === null) return { kind: 'unsupported' };
+      cur = out;
+    }
+    if (touchedTracked && cur < minReturn) return { kind: 'reverts', reason: 'slippage' };
+    return { kind: 'ok', lastOut: cur };
   }
 
   private evalV3Path(
@@ -594,10 +868,13 @@ export class LocalSwapDecoder {
     inputs: readonly Hex[],
     txValue: bigint,
     working: Map<string, PoolState>,
+    depth: number,
+    initialBalance?: bigint,
   ): { kind: 'ok'; lastOut?: bigint } | { kind: 'reverts'; reason: string } | { kind: 'unsupported' } {
+    if (depth > MAX_EVAL_DEPTH) return { kind: 'unsupported' };
     const cmdBytes = Buffer.from(commandsHex.slice(2), 'hex');
     if (cmdBytes.length !== inputs.length) return { kind: 'unsupported' };
-    let contractBalance: bigint | undefined;
+    let contractBalance: bigint | undefined = initialBalance;
     for (let i = 0; i < cmdBytes.length; i++) {
       const rawCmd = cmdBytes[i]!;
       const allowRevert = (rawCmd & 0x80) !== 0;
@@ -614,6 +891,43 @@ export class LocalSwapDecoder {
         continue;
       }
 
+      if (cmd === UR_CMD.PERMIT2_TRANSFER_FROM) {
+        try {
+          const [, recipient, amount] = decodeAbiParameters(
+            [{ type: 'address' }, { type: 'address' }, { type: 'uint160' }],
+            input,
+          );
+          const recLc = lc(recipient);
+          if (recLc === UR_ADDRESS_THIS || recLc === routerLc) {
+            contractBalance = amount;
+          }
+        } catch {
+          return { kind: 'unsupported' };
+        }
+        continue;
+      }
+
+      if (cmd === UR_CMD.EXECUTE_SUB_PLAN) {
+        try {
+          const [subCommands, subInputs] = decodeAbiParameters([{ type: 'bytes' }, { type: 'bytes[]' }], input);
+          const snap = allowRevert ? new Map(working) : undefined;
+          const r = this.evalUniversalRouter(routerLc, subCommands, subInputs, txValue, working, depth + 1, contractBalance);
+          if (r.kind === 'reverts') {
+            if (allowRevert && snap) {
+              working.clear();
+              for (const [k, v] of snap) working.set(k, v);
+              continue;
+            }
+            return r;
+          }
+          if (r.kind === 'unsupported') return r;
+          if (r.lastOut !== undefined) contractBalance = r.lastOut;
+        } catch {
+          return { kind: 'unsupported' };
+        }
+        continue;
+      }
+
       if (BENIGN_UR_CMDS.has(cmd)) continue;
 
       if (cmd === UR_CMD.V3_SWAP_EXACT_IN) {
@@ -624,9 +938,14 @@ export class LocalSwapDecoder {
           );
           const amtIn = rawAmtIn === CONTRACT_BALANCE ? contractBalance : rawAmtIn;
           if (!amtIn || amtIn <= 0n) return { kind: 'unsupported' };
+          const snap = allowRevert ? new Map(working) : undefined;
           const r = this.evalV3Path(routerLc, path, amtIn, amountOutMin, working);
           if (r.kind === 'reverts') {
-            if (allowRevert) continue;
+            if (allowRevert && snap) {
+              working.clear();
+              for (const [k, v] of snap) working.set(k, v);
+              continue;
+            }
             return r;
           }
           if (r.kind === 'unsupported') return r;
@@ -645,9 +964,14 @@ export class LocalSwapDecoder {
           );
           const amtIn = rawAmtIn === CONTRACT_BALANCE ? contractBalance : rawAmtIn;
           if (!amtIn || amtIn <= 0n) return { kind: 'unsupported' };
+          const snap = allowRevert ? new Map(working) : undefined;
           const r = this.evalV2Path(routerLc, path, amtIn, amountOutMin, working);
           if (r.kind === 'reverts') {
-            if (allowRevert) continue;
+            if (allowRevert && snap) {
+              working.clear();
+              for (const [k, v] of snap) working.set(k, v);
+              continue;
+            }
             return r;
           }
           if (r.kind === 'unsupported') return r;
@@ -659,9 +983,14 @@ export class LocalSwapDecoder {
       }
 
       if (cmd === UR_CMD.V4_SWAP) {
+        const snap = allowRevert ? new Map(working) : undefined;
         const r = this.evalV4Swap(input, txValue, contractBalance, working);
         if (r.kind === 'reverts') {
-          if (allowRevert) continue;
+          if (allowRevert && snap) {
+            working.clear();
+            for (const [k, v] of snap) working.set(k, v);
+            continue;
+          }
           return r;
         }
         if (r.kind === 'unsupported') return r;
@@ -695,6 +1024,20 @@ export class LocalSwapDecoder {
       const act = actions[i]!;
       const p = params[i]!;
       if (BENIGN_V4_ACTIONS.has(act)) continue;
+
+      if (act === V4_ACTION.WRAP) {
+        try {
+          const [amount] = decodeAbiParameters([{ type: 'uint256' }], p);
+          if (amount === 0n || amount === CONTRACT_BALANCE) {
+            if (lastOut === undefined && txValue > 0n) lastOut = txValue;
+          } else {
+            lastOut = amount;
+          }
+        } catch {
+          // Non-standard WRAP param encoding; treat as benign without mutating lastOut
+        }
+        continue;
+      }
 
       if (act === V4_ACTION.SWAP_EXACT_IN_SINGLE) {
         try {

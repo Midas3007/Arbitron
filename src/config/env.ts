@@ -205,7 +205,7 @@ const engineSchema = z.object({
   /**
    * Pure zero-RPC local feed prediction: decode sequencer feed swaps locally and never call
    * eth_simulateV1 on the RPC. Defaults to false now that FEED_SIM_SELECTIVE=true and
-   * FEED_MAX_SIMS_PER_MIN=6 cap Alchemy eth_simulateV1 to ~5-15 CU/s on big aggregator swaps only.
+   * FEED_MAX_SIMS_PER_MIN=15 cap Alchemy eth_simulateV1 on big aggregator swaps only.
    * Set FEED_LOCAL_ONLY=true for strict 0-CU local-only mode.
    */
   FEED_LOCAL_ONLY: bool.default(false),
@@ -216,8 +216,8 @@ const engineSchema = z.object({
   FEED_SIM_SELECTIVE: bool.default(true),
   /** Minimum native ETH value (in ETH) for a swap to qualify for selective eth_simulateV1 (default 0.25 ETH). */
   FEED_SIM_MIN_ETH: z.coerce.number().min(0).max(1_000).default(0.25),
-  /** Minimum gas limit for an ERC-20 aggregator swap to qualify for selective eth_simulateV1 (default 400,000). */
-  FEED_SIM_MIN_GAS: z.coerce.number().int().min(21_000).max(30_000_000).default(400_000),
+  /** Minimum gas limit for an ERC-20 aggregator swap to qualify for selective eth_simulateV1 (default 220,000). */
+  FEED_SIM_MIN_GAS: z.coerce.number().int().min(21_000).max(30_000_000).default(220_000),
   /**
    * Skip pre-flight eth_call simulation on block-triggered opportunities too (sends on exact local
    * math with on-chain price checks + minProfit floor, bounded by FEED_FAST_MAX_REVERT_USD_PER_DAY).
@@ -230,8 +230,8 @@ const engineSchema = z.object({
   FAST_SEND_ALLOW_UNCHECKED: bool.default(false),
   /** Feed swaps replayed at once; more are skipped while busy (14 Dec: ~1/3 skipped at 4). */
   FEED_MAX_IN_FLIGHT: z.coerce.number().int().min(1).max(64).default(12),
-  /** Hard rate cap on paid eth_simulateV1 fallback calls/min (default 6 = <=25 CU/s burst, ~5-12 CU/s avg; 0 = unlimited). */
-  FEED_MAX_SIMS_PER_MIN: z.coerce.number().int().min(0).max(600).default(6),
+  /** Hard rate cap on paid eth_simulateV1 fallback calls/min (default 15 = well within Alchemy daily CU cap; 0 = unlimited). */
+  FEED_MAX_SIMS_PER_MIN: z.coerce.number().int().min(0).max(600).default(15),
   FEED_FAST_MAX_REVERT_USD_PER_DAY: z.coerce.number().min(0).max(100).default(0.5),
   /** Open a separate chain-wide swap WebSocket for RaceMeter (false by default to avoid heavy WS load). */
   RACE_SWAP_STREAM: bool.default(false),

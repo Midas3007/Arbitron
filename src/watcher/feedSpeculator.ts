@@ -143,7 +143,7 @@ export class FeedSpeculator {
       const toLc = parsed.to?.toLowerCase();
       const targetOk = !this.o.simTargetSet || (toLc !== undefined && this.o.simTargetSet.has(toLc));
       const minEth = this.o.minSimEthWei ?? 250_000_000_000_000_000n; // 0.25 ETH
-      const minGas = this.o.minSimGas ?? 400_000n;
+      const minGas = this.o.minSimGas ?? 220_000n;
       const sizeOk = parsed.value >= minEth || parsed.gas >= minGas;
       if (!targetOk || !sizeOk) {
         this.stats.simSkippedSelective++;

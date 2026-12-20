@@ -535,4 +535,305 @@ describe('LocalSwapDecoder & zero-RPC feed speculation', () => {
       expect(res.updates.get(slipPool.meta.id)).toEqual(simulatePoolSwap(slipPool, true, amountIn)!.nextState);
     }
   });
+
+  it('decodes Universal Router PERMIT2_TRANSFER_FROM (0x02), PAY_PORTION_FULL_PRECISION (0x07), and EXECUTE_SUB_PLAN (0x21) with revert rollback', () => {
+    const v3 = makeV3Pool(v3Addr, arbWeth, arbUsdc, 500, uniV3Deployer);
+    const altUr = '0x2d01411773c8c24805306e89a41f7855c3c4fe65' as Address;
+    const decoder = new LocalSwapDecoder([v3], protocols, arbWeth);
+    const amountIn = 4n * 10n ** 19n;
+
+    // 1. PERMIT2_TRANSFER_FROM (0x02) -> V3_SWAP_EXACT_IN (0x00) using CONTRACT_BALANCE -> PAY_PORTION_FULL_PRECISION (0x07) -> SWEEP (0x04)
+    const permitTransferInput = encodeAbiParameters(
+      [{ type: 'address' }, { type: 'address' }, { type: 'uint160' }],
+      [v3.meta.token0, '0x0000000000000000000000000000000000000002', amountIn],
+    );
+    const path = encodePacked(['address', 'uint24', 'address'], [v3.meta.token0, 500, v3.meta.token1]);
+    const v3SwapInput = encodeAbiParameters(
+      [{ type: 'address' }, { type: 'uint256' }, { type: 'uint256' }, { type: 'bytes' }, { type: 'bool' }],
+      ['0x0000000000000000000000000000000000000002', 1n << 255n, 1n, path, false],
+    );
+    const payPortionInput = encodeAbiParameters(
+      [{ type: 'address' }, { type: 'address' }, { type: 'uint256' }],
+      [v3.meta.token1, '0x3333333333333333333333333333333333333333', 25n],
+    );
+    const sweepInput = encodeAbiParameters(
+      [{ type: 'address' }, { type: 'address' }, { type: 'uint256' }],
+      [v3.meta.token1, '0x3333333333333333333333333333333333333333', 1n],
+    );
+    const data = encodeFunctionData({
+      abi: ROUTER_ABI,
+      functionName: 'execute',
+      args: ['0x02000704', [permitTransferInput, v3SwapInput, payPortionInput, sweepInput], 9999999999n],
+    });
+    const res = decoder.predict({ to: altUr, data, value: 0n });
+    expect(res.kind).toBe('predicted');
+    if (res.kind === 'predicted') {
+      expect(res.updates.get(v3.meta.id)).toEqual(simulatePoolSwap(v3, true, amountIn)!.nextState);
+    }
+
+    // 2. EXECUTE_SUB_PLAN (0x21) with FLAG_ALLOW_REVERT (0xa1) reverting on slippage is rolled back cleanly before the valid sub-plan
+    const failingSwapInput = encodeAbiParameters(
+      [{ type: 'address' }, { type: 'uint256' }, { type: 'uint256' }, { type: 'bytes' }, { type: 'bool' }],
+      ['0x3333333333333333333333333333333333333333', amountIn, 10n ** 30n, path, true],
+    );
+    const failingSubPlan = encodeAbiParameters([{ type: 'bytes' }, { type: 'bytes[]' }], ['0x00', [failingSwapInput]]);
+    const validSwapInput = encodeAbiParameters(
+      [{ type: 'address' }, { type: 'uint256' }, { type: 'uint256' }, { type: 'bytes' }, { type: 'bool' }],
+      ['0x3333333333333333333333333333333333333333', amountIn, 1n, path, true],
+    );
+    const validSubPlan = encodeAbiParameters([{ type: 'bytes' }, { type: 'bytes[]' }], ['0x00', [validSwapInput]]);
+    const subPlanData = encodeFunctionData({
+      abi: ROUTER_ABI,
+      functionName: 'execute',
+      args: ['0xa121', [failingSubPlan, validSubPlan], 9999999999n],
+    });
+    const resSub = decoder.predict({ to: universalRouter, data: subPlanData, value: 0n });
+    expect(resSub.kind).toBe('predicted');
+    if (resSub.kind === 'predicted') {
+      expect(resSub.updates.get(v3.meta.id)).toEqual(simulatePoolSwap(v3, true, amountIn)!.nextState);
+    }
+  });
+
+  it('decodes Uniswap V4 actions WRAP (0x15), CLEAR_OR_TAKE (0x13), and UNWRAP (0x16)', () => {
+    const v4 = makeV4EthUsdcPool(uniV4Manager, arbUsdc);
+    const decoder = new LocalSwapDecoder([v4], protocols, arbWeth);
+    const amountIn = 8n * 10n ** 18n;
+
+    const wrapParam = encodeAbiParameters([{ type: 'uint256' }], [amountIn]);
+    const swapParam = encodeAbiParameters(
+      [
+        {
+          type: 'tuple',
+          components: [
+            {
+              type: 'tuple',
+              name: 'poolKey',
+              components: [
+                { type: 'address', name: 'currency0' },
+                { type: 'address', name: 'currency1' },
+                { type: 'uint24', name: 'fee' },
+                { type: 'int24', name: 'tickSpacing' },
+                { type: 'address', name: 'hooks' },
+              ],
+            },
+            { type: 'bool', name: 'zeroForOne' },
+            { type: 'uint128', name: 'amountIn' },
+            { type: 'uint128', name: 'amountOutMinimum' },
+            { type: 'bytes', name: 'hookData' },
+          ],
+        },
+      ],
+      [{ poolKey: v4.meta.v4!.key, zeroForOne: true, amountIn: 0n, amountOutMinimum: 1n, hookData: '0x' }],
+    );
+    const clearParam = encodeAbiParameters([{ type: 'address' }, { type: 'uint256' }], [arbUsdc, 0n]);
+    const unwrapParam = encodeAbiParameters([{ type: 'uint256' }], [0n]);
+
+    // Actions: WRAP (0x15), SWAP_EXACT_IN_SINGLE (0x06), CLEAR_OR_TAKE (0x13), UNWRAP (0x16)
+    const v4Input = encodeAbiParameters(
+      [{ type: 'bytes' }, { type: 'bytes[]' }],
+      ['0x15061316', [wrapParam, swapParam, clearParam, unwrapParam]],
+    );
+    const data = encodeFunctionData({
+      abi: ROUTER_ABI,
+      functionName: 'execute',
+      args: ['0x10', [v4Input], 9999999999n],
+    });
+    const res = decoder.predict({ to: universalRouter, data, value: amountIn });
+    expect(res.kind).toBe('predicted');
+    if (res.kind === 'predicted') {
+      expect(res.updates.get(v4.meta.id)).toEqual(simulatePoolSwap(v4, true, amountIn)!.nextState);
+    }
+  });
+
+  it('unwraps ERC-4337 EntryPoint v0.7 handleOps with ERC-7579 batch/single execute and SimpleAccount calls', () => {
+    const v3 = makeV3Pool(v3Addr, arbWeth, arbUsdc, 500, uniV3Deployer);
+    const decoder = new LocalSwapDecoder([v3], protocols, arbWeth);
+    const entryPointV07 = '0x0000000071727de22e5e9d8baf0edac6f37da032' as Address;
+    const smartAccount = '0x7777777777777777777777777777777777777777' as Address;
+    const amountIn = 3n * 10n ** 19n;
+
+    const AA_ABI = parseAbi([
+      'function handleOps((address sender, uint256 nonce, bytes initCode, bytes callData, bytes32 accountGasLimits, uint256 preVerificationGas, bytes32 gasFees, bytes paymasterAndData, bytes signature)[] ops, address beneficiary)',
+      'function execute(bytes32 mode, bytes executionCalldata)',
+      'function execute(address dest, uint256 value, bytes func)',
+      'function approve(address spender, uint256 amount)',
+    ]);
+
+    const approveData = encodeFunctionData({
+      abi: AA_ABI,
+      functionName: 'approve',
+      args: [uniV3Router, amountIn],
+    });
+    const swapData = encodeFunctionData({
+      abi: ROUTER_ABI,
+      functionName: 'exactInputSingle',
+      args: [
+        {
+          tokenIn: v3.meta.token0,
+          tokenOut: v3.meta.token1,
+          fee: 500,
+          recipient: smartAccount,
+          amountIn,
+          amountOutMinimum: 1n,
+          sqrtPriceLimitX96: 0n,
+        },
+      ],
+    });
+
+    // ERC-7579 CALLTYPE_BATCH (0x01) + EXECTYPE_DEFAULT (0x00)
+    const batchMode = `0x0100${'00'.repeat(30)}` as Hex;
+    const batchExec = encodeAbiParameters(
+      [
+        {
+          type: 'tuple[]',
+          components: [
+            { name: 'target', type: 'address' },
+            { name: 'value', type: 'uint256' },
+            { name: 'callData', type: 'bytes' },
+          ],
+        },
+      ],
+      [
+        [
+          { target: v3.meta.token0, value: 0n, callData: approveData },
+          { target: uniV3Router, value: 0n, callData: swapData },
+        ],
+      ],
+    );
+    const opCallData = encodeFunctionData({
+      abi: AA_ABI,
+      functionName: 'execute',
+      args: [batchMode, batchExec],
+    });
+
+    // Include a failing UserOp first (should be rolled back by EntryPoint) followed by our valid ERC-7579 UserOp
+    const badSwapData = encodeFunctionData({
+      abi: ROUTER_ABI,
+      functionName: 'exactInputSingle',
+      args: [
+        {
+          tokenIn: v3.meta.token0,
+          tokenOut: v3.meta.token1,
+          fee: 500,
+          recipient: smartAccount,
+          amountIn,
+          amountOutMinimum: 10n ** 30n,
+          sqrtPriceLimitX96: 0n,
+        },
+      ],
+    });
+    const badOpCallData = encodeFunctionData({
+      abi: AA_ABI,
+      functionName: 'execute',
+      args: [uniV3Router, 0n, badSwapData],
+    });
+
+    const zero32 = `0x${'00'.repeat(32)}` as Hex;
+    const bundleData = encodeFunctionData({
+      abi: AA_ABI,
+      functionName: 'handleOps',
+      args: [
+        [
+          {
+            sender: smartAccount,
+            nonce: 1n,
+            initCode: '0x',
+            callData: badOpCallData,
+            accountGasLimits: zero32,
+            preVerificationGas: 0n,
+            gasFees: zero32,
+            paymasterAndData: '0x',
+            signature: '0x',
+          },
+          {
+            sender: smartAccount,
+            nonce: 2n,
+            initCode: '0x',
+            callData: opCallData,
+            accountGasLimits: zero32,
+            preVerificationGas: 0n,
+            gasFees: zero32,
+            paymasterAndData: '0x',
+            signature: '0x',
+          },
+        ],
+        smartAccount,
+      ],
+    });
+
+    const res = decoder.predict({ to: entryPointV07, data: bundleData, value: 0n });
+    expect(res.kind).toBe('predicted');
+    if (res.kind === 'predicted') {
+      expect(res.updates.get(v3.meta.id)).toEqual(simulatePoolSwap(v3, true, amountIn)!.nextState);
+    }
+
+    // ERC-7579 CALLTYPE_SINGLE (0x00)
+    const singleMode = `0x0000${'00'.repeat(30)}` as Hex;
+    const singleExec = encodePacked(['address', 'uint256', 'bytes'], [uniV3Router, 0n, swapData]);
+    const singleCall = encodeFunctionData({
+      abi: AA_ABI,
+      functionName: 'execute',
+      args: [singleMode, singleExec],
+    });
+    const resSingle = decoder.predict({ to: smartAccount, data: singleCall, value: 0n });
+    expect(resSingle.kind).toBe('predicted');
+    if (resSingle.kind === 'predicted') {
+      expect(resSingle.updates.get(v3.meta.id)).toEqual(simulatePoolSwap(v3, true, amountIn)!.nextState);
+    }
+  });
+
+  it('decodes 1inch uniswapV3Swap / uniswapV3SwapTo in both directions and treats standalone ERC-20 approve as no-op', () => {
+    const v3 = makeV3Pool(v3Addr, arbWeth, arbUsdc, 500, uniV3Deployer);
+    const decoder = new LocalSwapDecoder([v3], protocols, arbWeth);
+    const oneInchV5 = '0x1111111254eeb25477b68fb85ed929f73a960582' as Address;
+    const amountIn = 2n * 10n ** 19n;
+
+    const ONEINCH_ABI = parseAbi([
+      'function uniswapV3Swap(uint256 amount, uint256 minReturn, uint256[] pools)',
+      'function uniswapV3SwapTo(address recipient, uint256 amount, uint256 minReturn, uint256[] pools)',
+      'function approve(address spender, uint256 amount)',
+    ]);
+
+    const poolUint = BigInt(v3Addr);
+    // zeroForOne = true (bit 255 = 0)
+    const d0 = encodeFunctionData({
+      abi: ONEINCH_ABI,
+      functionName: 'uniswapV3Swap',
+      args: [amountIn, 1n, [poolUint]],
+    });
+    const r0 = decoder.predict({ to: oneInchV5, data: d0, value: 0n });
+    expect(r0.kind).toBe('predicted');
+    if (r0.kind === 'predicted') {
+      expect(r0.updates.get(v3.meta.id)).toEqual(simulatePoolSwap(v3, true, amountIn)!.nextState);
+    }
+
+    // zeroForOne = false (bit 255 = 1 = _ONE_FOR_ZERO_MASK)
+    const d1 = encodeFunctionData({
+      abi: ONEINCH_ABI,
+      functionName: 'uniswapV3SwapTo',
+      args: ['0x3333333333333333333333333333333333333333', amountIn, 1n, [poolUint | (1n << 255n)]],
+    });
+    const r1 = decoder.predict({ to: oneInchV5, data: d1, value: 0n });
+    expect(r1.kind).toBe('predicted');
+    if (r1.kind === 'predicted') {
+      expect(r1.updates.get(v3.meta.id)).toEqual(simulatePoolSwap(v3, false, amountIn)!.nextState);
+    }
+
+    // Slippage revert detected locally
+    const dFail = encodeFunctionData({
+      abi: ONEINCH_ABI,
+      functionName: 'uniswapV3Swap',
+      args: [amountIn, 10n ** 30n, [poolUint]],
+    });
+    expect(decoder.predict({ to: oneInchV5, data: dFail, value: 0n })).toEqual({ kind: 'reverts', reason: 'slippage' });
+
+    // Standalone ERC-20 approve returns no-op (never wastes eth_simulateV1)
+    const approveCall = encodeFunctionData({
+      abi: ONEINCH_ABI,
+      functionName: 'approve',
+      args: [oneInchV5, amountIn],
+    });
+    expect(decoder.predict({ to: arbUsdc, data: approveCall, value: 0n })).toEqual({ kind: 'no-op' });
+  });
 });
+
